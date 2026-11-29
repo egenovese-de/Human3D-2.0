@@ -17,7 +17,7 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
-    QPushButton, QProgressBar, QSlider, QSplitter, QToolBar, QVBoxLayout, QWidget,
+    QPushButton, QProgressBar, QSlider, QSplitter, QStyle, QToolBar, QVBoxLayout, QWidget,
 )
 
 from . import __version__
@@ -26,7 +26,7 @@ from .garments import CATEGORIES
 from .originals import OriginalStore
 from .reconstruction import BASELINE, M6Engine, ReconstructionService, sha_file
 from .session import Session
-from .runtime_feedback import State, inspect_runtime, result_matches, writable_project, ResourceSampler, explain_failure
+from .runtime_feedback import State, inspect_runtime, result_matches, writable_project, ResourceSampler, explain_failure, processing_activity
 from .thumbnails import thumbnail
 
 
@@ -150,6 +150,8 @@ class EmpiricalWindow(QMainWindow):
         self.photo_units = None
         self.last_cpu = None
         self.warning_count = 0
+        self.last_tick = 0.0
+        self.viewport_profile = {"requests": 0, "renders": 0, "cache_hits": 0, "render_seconds": 0.0}
         self.photo_progress = {}
         self.current_attempt = None
         self.latest_success = None
@@ -179,8 +181,17 @@ class EmpiricalWindow(QMainWindow):
             ("Cancel", self.cancel), ("Export 3D", self.export_dialog),
         ]
         self.actions = {}
+        icons = {
+            "New Project": QStyle.StandardPixmap.SP_FileIcon,
+            "Open Project": QStyle.StandardPixmap.SP_DialogOpenButton,
+            "Import Photos": QStyle.StandardPixmap.SP_FileDialogDetailedView,
+            "Generate 3D": QStyle.StandardPixmap.SP_MediaPlay,
+            "Cancel": QStyle.StandardPixmap.SP_MediaStop,
+            "Export 3D": QStyle.StandardPixmap.SP_DialogSaveButton,
+        }
+        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         for text, handler in actions:
-            action = toolbar.addAction(text)
+            action = toolbar.addAction(self.style().standardIcon(icons[text]), text)
             action.triggered.connect(handler)
             self.actions[text] = action
         primary = toolbar.widgetForAction(self.actions["Generate 3D"])
@@ -219,6 +230,9 @@ class EmpiricalWindow(QMainWindow):
         self.summary_label = QLabel("Select photographs to begin.")
         self.summary_label.setWordWrap(True)
         inspect.addWidget(self.summary_label)
+        self.export_status = QLabel("Export: no validated asset")
+        self.export_status.setWordWrap(True)
+        inspect.addWidget(self.export_status)
         self.execution_label = QLabel("")
         self.execution_label.setWordWrap(True)
         inspect.addWidget(self.execution_label)
@@ -369,10 +383,10 @@ class EmpiricalWindow(QMainWindow):
         self.diagnostics_toggle.toggled.connect(self.details.setVisible)
 
         self.clock = QTimer(self)
-        self.clock.setInterval(250)
+        self.clock.setInterval(1000)
         self.clock.timeout.connect(self.tick)
         self.monitor_clock = QTimer(self)
-        self.monitor_clock.setInterval(1500)
+        self.monitor_clock.setInterval(2000)
         self.monitor_clock.timeout.connect(self.sample_resources)
         self.monitor_clock.start()
         self.update_actions()
@@ -436,19 +450,33 @@ class EmpiricalWindow(QMainWindow):
         mib = lambda value: "—" if value is None else f"{value / 1048576:.0f} MiB"
         self.resources.setText(f"Process CPU {cpu:.0f}% · RAM {mib(rss)} · System free {mib(available)}")
 
-    def clear_view(self, label):
-        self.active_result = None
+    def viewport_metrics(self):
+        profile = self.viewport_profile.copy()
         if self.canvas is not None:
+            for key, value in self.canvas.paint_stats.items():
+                profile[key] += value
+        return profile
+
+    def retire_canvas(self):
+        if self.canvas is not None:
+            for key, value in self.canvas.paint_stats.items():
+                self.viewport_profile[key] += value
             self.preview_layout.removeWidget(self.canvas)
             self.canvas.setParent(None)
             self.canvas.deleteLater()
             self.canvas = None
+
+    def clear_view(self, label):
+        self.active_result = None
+        self.retire_canvas()
         self.placeholder.setText(label)
         self.placeholder.show()
         self.result_label.setText(label)
         self.summary_label.setText("Provisional geometry is not exportable." if self.state == State.PROCESSING else "")
 
     def update_photo_state(self, photo_id, state, message=""):
+        if self.photo_progress.get(photo_id) == (state, message):
+            return
         self.photo_progress[photo_id] = (state, message)
         for index in range(self.photos.count()):
             item = self.photos.item(index)
@@ -637,6 +665,9 @@ class EmpiricalWindow(QMainWindow):
         self.actions["Export 3D"].setEnabled(ready and current)
         self.actions["Export 3D"].setToolTip("Export the current validated representation" if current else "Generate a current result first. Historical export is available in advanced settings.")
         self.history_export_button.setEnabled(ready and self.active_result is not None and not current)
+        self.export_status.setText("Export: current validated asset available" if ready and current else
+                                   "Export: historical asset only (advanced settings)" if ready and self.active_result else
+                                   "Export: unavailable during active work" if not ready else "Export: no validated asset")
         self.evidence_button.setEnabled(ready and self.results.count() > 0 and self.results.currentData() is not None)
         self.photos.setEnabled(ready or self.worker is not None)
         self.remove.setEnabled(ready and self.photos.currentItem() is not None)
@@ -658,6 +689,8 @@ class EmpiricalWindow(QMainWindow):
             self.execution_label.clear()
             self.state = State.PROCESSING
             self.clear_view("Starting reconstruction · provisional")
+            self.viewport_profile = {"requests": 0, "renders": 0, "cache_hits": 0, "render_seconds": 0.0}
+            self.last_tick = 0.0
             self.comparison.set_images(QPixmap(), QPixmap())
             self.diagnostics.clear()
             self.completed_stages.clear()
@@ -721,8 +754,8 @@ class EmpiricalWindow(QMainWindow):
         elif event.outcome == "preview" and event.preview is not None and not self.worker.cancel.is_set():
             vertices, faces = event.preview
             self.clear_view(f"PROVISIONAL · {event.stage} · {self.current_attempt[:12]}")
-            mesh = {"vertices": vertices, "faces": [{"corners": [(int(i), 0) for i in row], "group": "body"} for row in faces]}
-            self.canvas = MeshCanvas(mesh, vertices, vertices, minimum=(220, 190))
+            self.canvas = MeshCanvas({"vertices": vertices}, vertices, vertices, minimum=(220, 190),
+                                     face_indices=faces, cache_frames=True)
             self.placeholder.hide()
             self.preview_layout.addWidget(self.canvas, 1)
             self.set_orbit(self.orbit.currentIndex())
@@ -739,7 +772,9 @@ class EmpiricalWindow(QMainWindow):
                 self.photo_units = None
         if event.message:
             self.diagnostics.appendPlainText(f"{event.stage} — {event.message}")
-        self.tick()
+        # Bound repeated label layout during bursts; milestone and photo counts remain immediate.
+        if now - self.last_tick >= .5:
+            self.tick()
 
     def update_stage_history(self):
         short = {
@@ -765,24 +800,15 @@ class EmpiricalWindow(QMainWindow):
         if self.worker is not None:
             label = "Cancellation pending" if self.worker.cancel.is_set() else self.stage
             now = monotonic()
-            self.status.setText(f"{label} · {now - self.started:.1f} s")
-            silence = now - self.last_event
-            checkpoint_age = now - self.last_checkpoint
-            if self.worker.cancel.is_set():
-                note = " · Waiting for a safe checkpoint; the current operation may not be interruptible."
-            elif silence >= 180 and checkpoint_age >= 180 and self.last_cpu is not None and self.last_cpu < 1:
-                note = " · Possible stall: no recent checkpoint and low process CPU; subprocess activity is unmeasured. Not confirmed."
-            elif silence >= 30 and checkpoint_age < 10:
-                note = " · Long-running stage; worker checkpoints remain active."
-            elif silence >= 30:
-                note = " · Long-running stage; measurable progress temporarily unavailable. Not a confirmed stall."
-            else:
-                note = " · Processing active."
+            self.last_tick = now
+            self.status.setText(f"{label} · {now - self.started:.0f} s")
+            note = " · " + processing_activity(now - self.last_event, now - self.last_checkpoint,
+                                                self.last_cpu, self.worker.cancel.is_set())
             stage_seconds = now - self.stage_started
             throughput = (f" · {self.photo_units[0] / max(stage_seconds, .001):.2f} photos/s"
                           if self.photo_units and self.photo_units[0] else "")
             self.progress_heading.setText(f"{self.state.value} · {self.stage}")
-            self.progress_detail.setText(f"Elapsed {now - self.started:.1f} s · Stage {stage_seconds:.1f} s"
+            self.progress_detail.setText(f"Elapsed {now - self.started:.0f} s · Stage {stage_seconds:.0f} s"
                                          f"{throughput} · {self.warning_count} warnings · ETA unavailable{note}")
             self.state_label.setText(self.state.value)
             if self.canvas is None:
@@ -859,11 +885,7 @@ class EmpiricalWindow(QMainWindow):
     def show_result(self, *_):
         selected = self.results.currentData()
         self.active_result = None
-        if self.canvas is not None:
-            self.preview_layout.removeWidget(self.canvas)
-            self.canvas.setParent(None)
-            self.canvas.deleteLater()
-            self.canvas = None
+        self.retire_canvas()
         self.placeholder.setText("No valid reconstruction selected. Generate 3D to create one.")
         self.result_label.setText("No valid reconstruction selected")
         self.summary_label.setText("Import photos, select the target and generate 3D.")
@@ -923,9 +945,10 @@ class EmpiricalWindow(QMainWindow):
         with np.load(path, allow_pickle=False) as preview:
             rest = preview["canonical"]
             posed = preview.get("target", rest)
-            faces = [{"corners": [(index, 0) for index in row], "group": "body"} for row in preview["faces"]]
+            faces = preview["faces"]
             colors = [QColor(*map(int, rgb)) for rgb in preview["colors"]] if "colors" in preview else None
-            self.canvas = MeshCanvas({"vertices": rest, "faces": faces}, rest, posed, colors, minimum=(220, 190))
+            self.canvas = MeshCanvas({"vertices": rest}, rest, posed, colors, minimum=(220, 190),
+                                     face_indices=faces, cache_frames=True)
             if "garment" in preview:
                 self.canvas.garment = preview["garment"], preview["garment_faces"]
                 self.layers.show()

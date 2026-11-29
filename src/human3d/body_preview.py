@@ -1,10 +1,11 @@
 """Interactive orthographic inspection of fitted neutral and posed geometry."""
 from dataclasses import replace
-from math import cos, radians, sin
+from math import ceil, cos, radians, sin
+from time import perf_counter
 
 import numpy as np
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QColor, QPainter, QPolygonF
+from PySide6.QtGui import QColor, QPainter, QPolygonF, QPixmap
 from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton, QSlider, QSpinBox, QVBoxLayout, QWidget
 
 from .frozen_body import deform_vertices
@@ -12,11 +13,11 @@ from .native_rig import foot_height_difference, pose_transforms, validate_pose, 
 
 
 class MeshCanvas(QWidget):
-    def __init__(self, mesh, neutral, posed, face_colors=None, *, minimum=(600, 480)):
+    def __init__(self, mesh, neutral, posed, face_colors=None, *, minimum=(600, 480), face_indices=None, cache_frames=False):
         super().__init__()
         self.setMinimumSize(*minimum)
         self.vertices = (np.asarray(neutral), np.asarray(posed))
-        self.faces = np.asarray([
+        self.faces = np.asarray(face_indices if face_indices is not None else [
             [index for index, _ in face["corners"]] for face in mesh["faces"] if face["group"] == "body"
         ])
         self.face_colors = face_colors
@@ -31,9 +32,49 @@ class MeshCanvas(QWidget):
         self.mode = "Clay"
         self.garment = None
         self.show_garment = True
+        self.cache_frames = cache_frames
+        self._frame = None
+        self._frame_key = None
+        self.paint_stats = {"requests": 0, "renders": 0, "cache_hits": 0, "render_seconds": 0.0}
 
     def paintEvent(self, event):
+        self.paint_stats["requests"] += 1
+        if not self.cache_frames:
+            painter = QPainter(self)
+            try:
+                self._draw_mesh(painter)
+            finally:
+                painter.end()
+            return
+        # Empirical snapshots are immutable for the lifetime of this canvas.
+        # Camera, representation, viewport size and device scale invalidate the frame.
+        scale = self.devicePixelRatioF()
+        key = (self.width(), self.height(), scale, self.angle, self.elevation, self.zoom,
+               self.pan.x(), self.pan.y(), self.posed, self.show_bootstrap, self.mode,
+               self.show_garment, id(self.vertices[0]), id(self.vertices[1]),
+               id(self.bootstrap), id(self.faces), id(self.garment), id(self.face_colors))
+        if self._frame is None or key != self._frame_key:
+            start = perf_counter()
+            frame = QPixmap(max(1, ceil(self.width() * scale)), max(1, ceil(self.height() * scale)))
+            frame.setDevicePixelRatio(scale)
+            frame.fill(QColor("#18222c"))
+            painter = QPainter(frame)
+            try:
+                self._draw_mesh(painter)
+            finally:
+                painter.end()
+            self._frame, self._frame_key = frame, key
+            self.paint_stats["renders"] += 1
+            self.paint_stats["render_seconds"] += perf_counter() - start
+        else:
+            self.paint_stats["cache_hits"] += 1
         painter = QPainter(self)
+        try:
+            painter.drawPixmap(0, 0, self._frame)
+        finally:
+            painter.end()
+
+    def _draw_mesh(self, painter):
         painter.fillRect(self.rect(), QColor("#18222c"))
         if not len(self.faces):
             return
@@ -61,26 +102,40 @@ class MeshCanvas(QWidget):
             points, faces = self.garment
             shells = project(points)[faces]
             layers.append((shells[:, :, 2].mean(axis=1), shells, np.ones(len(shells))))
-        order = sorted((z, layer, index) for layer, (values, _, _) in enumerate(layers)
-                       for index, z in enumerate(values))
+        # Stable depth ordering preserves the old (depth, layer, index) order.
+        coords = []
+        for _, shapes, _ in layers:
+            screen = (shapes[:, :, :2] - center) * ratio
+            screen[:, :, 0] += self.width() / 2 + self.pan.x()
+            screen[:, :, 1] = self.height() / 2 - screen[:, :, 1] + self.pan.y()
+            coords.append(screen)
+        order = np.argsort(np.concatenate([values for values, _, _ in layers]), kind="stable")
         wireframe = self.mode == "Wireframe"
         painter.setPen(QColor("#647685") if wireframe else Qt.PenStyle.NoPen)
-        for _, layer, index in order:
-            _, shapes, light = layers[layer]
-            if wireframe:
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-            elif layer:
-                painter.setBrush(QColor("#546f9d"))
-            elif self.face_colors is not None and self.mode == "Textured":
-                painter.setBrush(self.face_colors[index])
-            else:
-                shade = light[index]
-                painter.setBrush(QColor(int(177 * shade), int(203 * shade), int(216 * shade)))
-            coords = (shapes[index, :, :2] - center) * ratio
-            painter.drawPolygon(QPolygonF([
-                QPointF(float(x) + self.width() / 2 + self.pan.x(),
-                        self.height() / 2 - float(y) + self.pan.y()) for x, y in coords
-            ]))
+        if wireframe:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        clay_colors = {}
+        last_color = None
+        shell_color = QColor("#546f9d")
+        body_count = len(layers[0][0])
+        for ordinal in order:
+            ordinal = int(ordinal)
+            layer, index = (0, ordinal) if ordinal < body_count else (1, ordinal - body_count)
+            if not wireframe:
+                if layer:
+                    color = shell_color
+                elif self.face_colors is not None and self.mode == "Textured":
+                    color = self.face_colors[index]
+                else:
+                    shade = layers[0][2][index]
+                    rgb = (int(177 * shade), int(203 * shade), int(216 * shade))
+                    color = clay_colors.get(rgb)
+                    if color is None:
+                        color = clay_colors[rgb] = QColor(*rgb)
+                if color != last_color:
+                    painter.setBrush(color)
+                    last_color = color
+            painter.drawPolygon(QPolygonF([QPointF(float(x), float(y)) for x, y in coords[layer][index]]))
 
     def reset_camera(self, angle=0):
         self.angle, self.elevation, self.zoom = angle, 0, 1

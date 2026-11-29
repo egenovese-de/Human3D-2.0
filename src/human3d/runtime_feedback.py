@@ -143,3 +143,17 @@ def explain_failure(kind, message):
     if "no usable mask" in lower or "no admissible registration" in lower:
         return "Photographs did not provide usable anatomical or camera evidence." + safe + " Add a clear full-body photo or try Engine A."
     return "Reconstruction failed." + safe + " See Diagnostics & Settings for the cause; retry after addressing it."
+
+
+
+def processing_activity(silence, checkpoint_age, process_cpu, cancelling=False):
+    """Pure conservative classification: elapsed time alone is not a deadlock."""
+    if cancelling:
+        return "Waiting for a safe checkpoint; the current operation may not be interruptible."
+    if silence >= 180 and checkpoint_age >= 180 and process_cpu is not None and process_cpu < 1:
+        return "Possible stall: no recent checkpoint and low process CPU; subprocess activity is unmeasured. Not confirmed."
+    if silence >= 30 and checkpoint_age < 10:
+        return "Long-running stage; worker checkpoints remain active."
+    if silence >= 30:
+        return "Long-running stage; measurable progress temporarily unavailable. Not a confirmed stall."
+    return "Processing active."
