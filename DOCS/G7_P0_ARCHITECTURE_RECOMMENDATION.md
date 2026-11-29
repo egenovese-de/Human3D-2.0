@@ -1,0 +1,2 @@
+# Decision gate — OPEN
+No production recommendation justified by G7-P0 yet. E (regional registration and fusion) is a technically motivated investigation priority, not an experimentally qualified adoption decision. D (hybrid) and B (fallback) remain competing conditions; A remains unchanged in production pending results. F requires geometry capacity evidence from independent subjects and G6. Do not count routed prompts as recovered photographs.

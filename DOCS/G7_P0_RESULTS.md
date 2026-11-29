@@ -1,0 +1,2 @@
+# Results status
+OPEN. Historical M7 CI success 46124003528 and 46124003579 is not a fresh G7 run. No measured G7 downstream geometry, renders or actual VLM inference yet. The admission probe outputs JSON with individual rejection and alignment outcomes; it uses injected observations, not images of people. Report paired independent-topology reconstruction errors and held-out views before claiming a benefit.

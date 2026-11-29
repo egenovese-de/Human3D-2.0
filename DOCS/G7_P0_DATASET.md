@@ -1,0 +1,2 @@
+# Dataset status
+No G7 anatomical assets or rendered photographs generated yet. Injected landmark and mask controls are unit fixtures only. Reuse the pinned G2/G4/G5 cohorts with verified licensing and add independent subjects until >=12; retain exact camera, pose, masks, visibility, image hashes, provenance and seeds. Split by subject before tuning. No source dataset from the Project Lead is required or assumed. Lab Runtime is on lab/render, not inherited by M7; use pinned external checkout rather than merging it into production.

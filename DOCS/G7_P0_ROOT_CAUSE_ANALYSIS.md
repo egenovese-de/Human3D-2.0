@@ -1,0 +1,2 @@
+# Preliminary mechanism analysis
+Code-confirmed mechanisms: candidate absence/multiplicity, conservative feet review, all-anchor region gating, torso-dependent alignment, B yaw/framing rejection, lack of regional contour objective, optional target pose/appearance dependencies. No causal fractions established. Dataset A and B differ in subject; their reported 7/16 and 17/69 contributions cannot establish a dataset-size effect. Oracle comparisons must isolate selection, mask, semantics, registration, geometry and interaction effects.
