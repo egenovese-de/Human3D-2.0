@@ -501,7 +501,7 @@ class EmpiricalWindow(QMainWindow):
             self.guard(lambda: self.ingest(paths))
 
     def ingest(self, paths):
-        if self.worker is not None:
+        if self.busy():
             raise RuntimeError("Wait for the reconstruction to stop before importing.")
         if self.service is None:
             from datetime import datetime

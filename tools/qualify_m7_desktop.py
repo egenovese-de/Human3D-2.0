@@ -2,6 +2,8 @@
 import argparse
 import json
 import os
+import shutil
+from unittest.mock import patch
 from pathlib import Path
 from time import perf_counter, sleep
 from urllib.request import urlopen
@@ -14,6 +16,7 @@ from PySide6.QtWidgets import QApplication
 
 from human3d.empirical_desktop import EmpiricalWindow, configured_engines
 from human3d.reconstruction import BASELINE, sha_file
+from human3d.runtime_feedback import State
 from verify_runtime_assets import peak_process_rss_bytes
 
 FIXTURE_COMMIT = "115cb647b63f0ff289caa221b897780a5d521920"
@@ -90,6 +93,7 @@ def qualify(assets, output, revision, *, geometry=False):
         if cancel:
             window.actions["Cancel"].trigger()
             assert "Cancellation pending" in window.status.text()
+            shot("12-cancelling")
         while window.worker is not None:
             app.processEvents()
             sleep(.025)
@@ -112,6 +116,8 @@ def qualify(assets, output, revision, *, geometry=False):
 
     shot("01-initial")
     window.attach(runtime / "project", create=True)
+    shot("01b-empty-project")
+    assert not window.actions["Generate 3D"].isEnabled()
     start = perf_counter()
     window.ingest([photos / "front.png"])
     profile["single_import_seconds"] = perf_counter() - start
@@ -119,6 +125,11 @@ def qualify(assets, output, revision, *, geometry=False):
     shot("02-imported")
     single = attempt("A single frontal", first=True)
     assert window.active_result.id == single.id and window.canvas is not None
+    assert window.actions["Export 3D"].isEnabled()
+    assert window.planned_stages and window.passed_milestones == set(window.planned_stages)
+    assert (screenshots / "04b-provisional.png").is_file()
+    assert single.metadata["diagnostics"]["photographs"]
+    shot("05b-export-ready")
     shot("05-preview")
     window.pose.setCurrentIndex(0)
     window.orbit.setCurrentIndex(3)
@@ -141,6 +152,7 @@ def qualify(assets, output, revision, *, geometry=False):
     window.ingest([photos / name for name in ("side.png", "threequarter.png")])
     profile["additional_import_seconds"] = perf_counter() - start
     assert window.active_result.id == single.id
+    assert not window.actions["Export 3D"].isEnabled()
     click_target(2)
     assert "TARGET" in window.photos.item(2).text()
     shot("03-target-selected")
@@ -167,6 +179,8 @@ def qualify(assets, output, revision, *, geometry=False):
     kept = window.active_result.id
     retry = attempt("H retry")
     assert retry.id != kept
+    assert window.actions["Export 3D"].isEnabled()
+    shot("13-recovered")
     window.ingest([photos / "blank.png"])
     click_target(3)
     adverse = attempt("D unsupported target with usable references")
@@ -205,6 +219,58 @@ def qualify(assets, output, revision, *, geometry=False):
     profile["stages_observed_by_gui"] = list(dict.fromkeys(stages_seen))
     (output / "qualification.json").write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
     window.close()
+    app.processEvents()
+    # Independent adverse scenarios run after recording performance on the
+    # unchanged M7 scenario sequence.
+    repair_assets = runtime / "repair-assets"
+    shutil.copytree(assets / "makehuman", repair_assets / "makehuman")
+    shutil.copy2(assets / "pose.task", repair_assets / "pose.task")
+    (repair_assets / "makehuman" / "default.mhskel").unlink()
+    (repair_assets / "makehuman" / "default_weights.mhw").write_bytes(b"corrupt")
+    repair_settings = QSettings(str(runtime / "repair.ini"), QSettings.Format.IniFormat)
+    window = EmpiricalWindow(configured_engines(repair_assets), revision, settings=repair_settings,
+                             reopen=False, runtime_root=Path(__file__).resolve().parents[1])
+    window.show()
+    shot("14-first-startup")
+    def wait_readiness():
+        end = perf_counter() + 180
+        while window.runtime_worker is not None and perf_counter() < end:
+            app.processEvents()
+            sleep(.025)
+        assert window.runtime_worker is None, "Readiness timeout"
+
+    wait_readiness()
+    window.attach(runtime / "repair-project", create=True)
+    window.ingest([photos / "front.png"])
+    assert not window.actions["Generate 3D"].isEnabled()
+    issues = window.runtime_issues[BASELINE]
+    assert any("default.mhskel: MISSING" in issue for issue in issues), issues
+    assert any("default_weights.mhw: DIGEST_MISMATCH" in issue for issue in issues), issues
+    shot("15-setup-required")
+    window.start_runtime_check(repair=True)
+    assert window.runtime_worker is not None
+    shot("16-asset-provisioning")
+    wait_readiness()
+    assert window.runtime_issues[BASELINE] == [], window.runtime_issues
+    assert window.actions["Generate 3D"].isEnabled()
+    shot("17-repaired")
+    with patch("urllib.request.urlopen", side_effect=AssertionError("Offline network access")):
+        window.start_runtime_check()
+        wait_readiness()
+        assert window.runtime_issues[BASELINE] == []
+    window.attach(runtime / "blank-project", create=True)
+    window.ingest([photos / "blank.png"])
+    failed = attempt("Independent blank-only failure", expect="failed")
+    assert window.state == State.FAILED
+    assert window.active_result is None
+    assert not window.actions["Export 3D"].isEnabled()
+    shot("18-reconstruction-failed")
+    window.close()
+    (output / "readiness-qualification.json").write_text(json.dumps({
+        "missing_asset": "PASS", "corrupt_asset": "PASS", "verified_repair": "PASS",
+        "offline_readiness_with_urlopen_blocked": "PASS", "blank_only_failure": failed.metadata["status"],
+        "screenshots": sorted(p.name for p in screenshots.glob("*.png"))
+    }, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
