@@ -93,7 +93,6 @@ def _scorer(body, masks, alignments, reference_vertices, *, edge=256, evidence=N
     views = {}
     observed_views = {view.ref.photo_id: view for view in evidence.views} if evidence else {}
     for key, mask in masks.items():
-        checkpoint()
         alignment = alignments[key]
         with Image.open(BytesIO(mask.png)) as source:
             scale = min(1.0, edge / max(source.size))
