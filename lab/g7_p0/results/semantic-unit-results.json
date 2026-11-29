@@ -1,0 +1,18 @@
+{
+  "scope": "semantic simulator unit controls; no photographic or reconstruction performance",
+  "python": "3.13.5 (main, Jul 15 2026, 20:25:40) [GCC 14.2.0]",
+  "source_sha256": "1aeb20fd68ef9c223068f12bcd409260f76bfce507b4d890939358e8d2341ab3",
+  "source_git_blob": "2b10e0162825c5ff4b99cc07bb08777e85aac21f",
+  "tests": {
+    "deterministic": true,
+    "miss_forced": true,
+    "laterality_forced": true,
+    "orientation_forced": true,
+    "visibility_forced": true,
+    "false_positive_forced": true,
+    "ambiguous_abstention": true,
+    "no_geometry_claim": true,
+    "1000_valid_seeded_outputs": true
+  },
+  "passed": 9
+}

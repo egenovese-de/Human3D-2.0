@@ -1,0 +1,89 @@
+{
+  "scope": "injected landmark admission controls; not E0-E10 reconstruction",
+  "cases": [
+    {
+      "case": "arm_only",
+      "review": "insufficient_full_body_evidence",
+      "mask_reason": null,
+      "fused_regions": [
+        "left_arm"
+      ],
+      "rejections": [],
+      "alignment": "insufficient_torso_evidence"
+    },
+    {
+      "case": "hand_only",
+      "review": "insufficient_full_body_evidence",
+      "mask_reason": null,
+      "fused_regions": [],
+      "rejections": [
+        [
+          "hand_only",
+          "insufficient_visible_landmarks"
+        ]
+      ],
+      "alignment": "insufficient_torso_evidence"
+    },
+    {
+      "case": "torso_missing_feet",
+      "review": "insufficient_full_body_evidence",
+      "mask_reason": null,
+      "fused_regions": [],
+      "rejections": [
+        [
+          "torso_missing_feet",
+          "subject_review_required"
+        ]
+      ],
+      "alignment": "camera_initialization_failed"
+    },
+    {
+      "case": "torso_manual_mask",
+      "review": "insufficient_full_body_evidence",
+      "mask_reason": null,
+      "fused_regions": [
+        "torso"
+      ],
+      "rejections": [],
+      "alignment": "camera_initialization_failed"
+    },
+    {
+      "case": "torso_touch_frame",
+      "review": "insufficient_full_body_evidence",
+      "mask_reason": "mask_touches_frame",
+      "fused_regions": [
+        "torso"
+      ],
+      "rejections": [],
+      "alignment": "camera_initialization_failed"
+    },
+    {
+      "case": "no_candidate",
+      "review": "no_subject_detected",
+      "mask_reason": null,
+      "fused_regions": [],
+      "rejections": [
+        [
+          "no_candidate",
+          "no_subject_detected"
+        ]
+      ],
+      "alignment": "invalid_subject_candidate"
+    },
+    {
+      "case": "two_candidates",
+      "review": "multiple_candidates",
+      "mask_reason": null,
+      "fused_regions": [],
+      "rejections": [
+        [
+          "two_candidates",
+          "subject_review_required"
+        ]
+      ],
+      "alignment": "camera_initialization_failed"
+    }
+  ],
+  "assertions": "PASS",
+  "semantic_provider_controls": "PASS"
+}
