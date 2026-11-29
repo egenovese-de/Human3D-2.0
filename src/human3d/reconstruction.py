@@ -1,6 +1,6 @@
 """Versioned application service for the empirical desktop."""
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256
 from io import BytesIO
@@ -63,6 +63,13 @@ class Progress:
     outcome: str
     message: str = ""
     seconds: float | None = None
+    execution_id: str = ""
+    elapsed: float = 0.0
+    photo_id: str | None = None
+    photo_status: str | None = None
+    completed: int | None = None
+    total: int | None = None
+    preview: object | None = None
 
 
 @dataclass
@@ -105,10 +112,27 @@ class Engine(Protocol):
 
 
 class Execution:
-    def __init__(self, diagnostics: Diagnostics, cancel: Event, notify: Callable[[Progress], None]):
+    def __init__(self, diagnostics: Diagnostics, cancel: Event, notify: Callable[[Progress], None], execution_id=""):
         self.diagnostics = diagnostics
         self.cancel = cancel
-        self.notify = notify
+        self._notify = notify
+        self.execution_id = execution_id
+        self.started = perf_counter()
+
+    def notify(self, event):
+        self._notify(replace(event, execution_id=self.execution_id, elapsed=perf_counter() - self.started))
+
+    def photo(self, photo_id, status, *, completed=None, total=None, message=""):
+        self.notify(Progress("Extract or reuse photographic observations", "photo", message,
+                             photo_id=photo_id, photo_status=status, completed=completed, total=total))
+
+    def preview(self, label, vertices, faces):
+        # Intermediate snapshots are never stored in result metadata or published.
+        vertices = np.asarray(vertices, dtype=float)
+        faces = np.asarray(faces, dtype=np.int32)
+        if (vertices.ndim == 2 and vertices.shape[1] == 3 and np.isfinite(vertices).all()
+                and faces.ndim == 2 and faces.size and faces.min() >= 0 and faces.max() < len(vertices)):
+            self.notify(Progress(label, "preview", preview=(vertices.copy(), faces.copy())))
 
     def checkpoint(self):
         if self.cancel.is_set():
@@ -131,7 +155,8 @@ class Execution:
         finally:
             if self.cancel.is_set():
                 outcome, message = "cancelled", ""
-            event = Progress(name, outcome, message, perf_counter() - start)
+            event = Progress(name, outcome, message, perf_counter() - start,
+                             execution_id=self.execution_id, elapsed=perf_counter() - self.started)
             self.diagnostics.stages.append(event)
             self.notify(event)
         self.checkpoint()
@@ -170,7 +195,7 @@ class ReconstructionService:
     def _generate(self, request, cancel, notify):
         engine = self.engines[request.engine]
         diagnostics = Diagnostics(engine.revision, request.engine)
-        execution = Execution(diagnostics, cancel, notify)
+        execution = Execution(diagnostics, cancel, notify, request.id)
         self.attempts.mkdir(exist_ok=True)
         destination = self.attempts / request.id
         start = perf_counter()
@@ -338,18 +363,25 @@ class M6Engine:
             if body is None or body["source_asset_digests"] != ASSETS | MORPH_ASSETS | TORSO_ASSETS:
                 freeze_project(session.store, self.assets)
                 body = load_project_body(session.store)
+        initial_faces = [[idx for idx, _ in face["corners"]] for face in body["mesh"]["faces"] if face["group"] == "body"]
+        execution.preview("Initial anatomical body", body["mesh"]["vertices"], initial_faces)
+        for photo in request.photos.photos:
+            if not photo.included:
+                execution.photo(photo.id, "Excluded", message="Excluded from reference set")
         with execution.stage("Extract or reuse photographic observations"):
             detector = PoseLandmarker(self.model, segmentation=True)
             detector.cancel_event = execution.cancel
             reused = 0
             for index, photo in enumerate(photos, start=1):
                 execution.checkpoint()
+                execution.photo(photo.id, "Analyzing", completed=index - 1, total=len(photos))
                 current = session.read_observation(photo.id)
                 if (current is not None and current[0].model_digest == MODEL_SHA256
                         and (current[0].masks or current[1] is not None)):
                     reused += 1
+                    execution.photo(photo.id, "Analyzed", completed=index, total=len(photos), message="Cached observation")
                     continue
-                execution.notify(Progress(f"Detect subject · {index}/{len(photos)}", "running"))
+                # Photograph counts are independent of stage timing.
                 try:
                     if session.detect_photo(photo.id, detector) is None:
                         raise StaleRequest("Photographic inputs changed.")
@@ -358,13 +390,27 @@ class M6Engine:
                 except (OSError, RuntimeError, ValueError) as error:
                     execution.checkpoint()
                     diagnostics.warnings.append(f"{photo.name}: {error}")
+                    execution.photo(photo.id, "Failed", completed=index, total=len(photos), message=str(error))
+                else:
+                    execution.photo(photo.id, "Analyzed", completed=index, total=len(photos))
             diagnostics.metrics["observations_reused"] = reused
+            diagnostics.metrics["analyzed_photos"] = sum(session.read_observation(photo.id) is not None for photo in photos)
         with execution.stage("Register views and fit canonical anatomy"):
+            for photo in photos:
+                execution.photo(photo.id, "Registering")
             evidence = session.shared_evidence()
+            for key, reason in evidence.unresolved:
+                execution.photo(key, "Excluded", message=reason.replace("_", " "))
+            for view in evidence.views:
+                execution.photo(view.ref.photo_id, "Registered")
             names = {photo.id: photo.name for photo in photos}
             diagnostics.warnings.extend(f"{names.get(key, key)}: {reason.replace('_', ' ')}."
                                         for key, reason in evidence.unresolved)
             body, shared = self.fit_canonical(session, request, execution, body, evidence)
+            for view in evidence.views:
+                key = view.ref.photo_id
+                execution.photo(key, "Included in reconstruction" if key in shared.scores else "Excluded",
+                                message="" if key in shared.scores else "Not admitted by canonical fitting")
             from .fusion import REGIONS
 
             confidence = {}
@@ -422,6 +468,7 @@ def build_artifacts(session, request, output, execution, body, shared, evidence)
             raise ValueError("Invalid UV domain.")
         if any(not body["rig"]["skin"][index] for index in np.unique(faces)):
             raise ValueError("Body vertices are missing skin weights.")
+    execution.preview("Validated canonical anatomy", neutral, faces)
     posed = None
     if alignment is not None and target_view is not None and not target_view.geometry_only and alignment.limb_angles:
         with execution.stage("Validate target pose", optional=True):
@@ -429,6 +476,8 @@ def build_artifacts(session, request, output, execution, body, shared, evidence)
             candidate = skin_vertices(neutral, body["rig"]["skin"], transforms)
             validate_pose(body, neutral, candidate)
             posed = candidate
+    if posed is not None:
+        execution.preview("Validated target articulation", posed, faces)
     if posed is None:
         warnings.append("Target pose unresolved. The canonical body is available. Use a view with clearly visible joints.")
     metrics.update(target_pose="estimated" if posed is not None else "unresolved",
