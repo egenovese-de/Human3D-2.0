@@ -93,6 +93,7 @@ def _scorer(body, masks, alignments, reference_vertices, *, edge=256, evidence=N
     views = {}
     observed_views = {view.ref.photo_id: view for view in evidence.views} if evidence else {}
     for key, mask in masks.items():
+        checkpoint()
         alignment = alignments[key]
         with Image.open(BytesIO(mask.png)) as source:
             scale = min(1.0, edge / max(source.size))
@@ -170,7 +171,9 @@ def _mean(scores, weights=None):
     return sum(value * weights[key] for key, value in scores.items()) / sum(weights[key] for key in scores)
 
 
-def _optimize(body, score, controls, supported, steps, *, weights=None, measurement_penalty=None):
+def _optimize(body, score, controls, supported, steps, *, weights=None, measurement_penalty=None,
+              checkpoint=lambda: None):
+    checkpoint()
     initial = deform_vertices(body, controls)
     best = score(initial)
 
@@ -181,6 +184,7 @@ def _optimize(body, score, controls, supported, steps, *, weights=None, measurem
     best_objective = objective(best, controls, initial)
     for step in steps:
         for name in supported:
+            checkpoint()
             center = controls.get(name, 0)
             for value in (center - step, center + step):
                 if abs(value) > 0.5:
@@ -207,7 +211,7 @@ def fit_body(body, mask, alignment):
     return Fit(controls, baseline, _mean(best))
 
 
-def _refine_silhouette_cameras(body, vertices, masks, alignments):
+def _refine_silhouette_cameras(body, vertices, masks, alignments, *, checkpoint=lambda: None):
     """Fit bounded image translation and scale with neutral geometry held fixed."""
     joints = rebind_joints(body["rig"], vertices)
     rig = body["rig"]
@@ -249,6 +253,7 @@ def _refine_silhouette_cameras(body, vertices, masks, alignments):
             for factor in factors:
                 for dx in shifts:
                     for dy in shifts:
+                        checkpoint()
                         candidate_factor = factor * base_factor
                         candidate_shift = base_shift + complex(dx, dy) * step_size
                         result = score(candidate_factor, candidate_shift)
@@ -263,8 +268,9 @@ def _refine_silhouette_cameras(body, vertices, masks, alignments):
     return refined
 
 
-def fit_shared(body, evidence):
-    alignments, _ = refine_views(body, evidence)
+def fit_shared(body, evidence, *, checkpoint=lambda: None, preview=lambda vertices: None):
+    checkpoint()
+    alignments, _ = refine_views(body, evidence, checkpoint=checkpoint)
     masks = {view.ref.photo_id: view.mask for view in evidence.views
              if view.mask is not None and view.ref.photo_id in alignments}
     if not masks:
@@ -282,10 +288,12 @@ def fit_shared(body, evidence):
     supported = (*morph_controls(body), *length_controls(body), *regional_controls(body))
     coarse = _scorer(body, masks, alignments, neutral, edge=128, evidence=evidence)
     objective = _scorer(body, masks, alignments, neutral, evidence=evidence)
-    seed, _ = _optimize(body, coarse, {}, supported, (0.25,), weights=weights, measurement_penalty=measurement_penalty)
+    seed, _ = _optimize(body, coarse, {}, supported, (0.25,), weights=weights,
+                        measurement_penalty=measurement_penalty, checkpoint=checkpoint)
     if _mean(scorer(deform_vertices(body, seed)), weights) < _mean(baseline_scores, weights):
         seed = {}
-    controls, _ = _optimize(body, objective, seed, supported, (0.25, 0.125), weights=weights, measurement_penalty=measurement_penalty)
+    controls, _ = _optimize(body, objective, seed, supported, (0.25, 0.125), weights=weights,
+                            measurement_penalty=measurement_penalty, checkpoint=checkpoint)
     vertices = deform_vertices(body, controls)
     best = _scorer(body, masks, alignments, vertices)(vertices)
     if _mean(best) < _mean(baseline_scores):
@@ -293,17 +301,20 @@ def fit_shared(body, evidence):
 
     # One additional camera/body iteration. Reject missing views and score regressions.
     rebound = validate_rebind(body, vertices)
+    preview(vertices)
+    checkpoint()
     adjusted = body | {"rig": body["rig"] | {"joints": rebound}}
-    refined, _ = refine_views(adjusted, evidence)
+    refined, _ = refine_views(adjusted, evidence, checkpoint=checkpoint)
     if masks.keys() <= refined.keys():
         second = _scorer(body, masks, refined, vertices, evidence=evidence)
-        candidate, _ = _optimize(body, second, controls, supported, (0.125,), weights=weights, measurement_penalty=measurement_penalty)
+        candidate, _ = _optimize(body, second, controls, supported, (0.125,), weights=weights,
+                                 measurement_penalty=measurement_penalty, checkpoint=checkpoint)
         revised = deform_vertices(body, candidate)
         scores = _scorer(body, masks, refined, revised)(revised)
         if _mean(scores) > _mean(best) + 1e-6:
             controls, best, alignments = candidate, scores, refined
     vertices = deform_vertices(body, controls)
-    silhouette_cameras = _refine_silhouette_cameras(body, vertices, masks, alignments)
+    silhouette_cameras = _refine_silhouette_cameras(body, vertices, masks, alignments, checkpoint=checkpoint)
     scores = _scorer(body, masks, silhouette_cameras, vertices)(vertices)
     if _mean(scores) > _mean(best):
         alignments, best = silhouette_cameras, scores

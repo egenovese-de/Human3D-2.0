@@ -70,6 +70,11 @@ class Progress:
     completed: int | None = None
     total: int | None = None
     preview: object | None = None
+    stage_path: tuple[str, ...] = ()
+    stage_elapsed: float = 0.0
+    planned_stages: tuple[str, ...] = ()
+    recoverable: bool = False
+    warning_count: int = 0
 
 
 @dataclass
@@ -79,6 +84,7 @@ class Diagnostics:
     stages: list[Progress] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     metrics: dict = field(default_factory=dict)
+    photographs: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -117,14 +123,28 @@ class Execution:
         self.cancel = cancel
         self._notify = notify
         self.execution_id = execution_id
-        self.started = perf_counter()
+        self.started = self.last_heartbeat = perf_counter()
+        self.active = []
+
+    def enriched(self, event):
+        now = perf_counter()
+        return replace(event, execution_id=self.execution_id, elapsed=now - self.started,
+                       stage_path=tuple(name for name, _ in self.active),
+                       stage_elapsed=now - self.active[-1][1] if self.active else 0.0,
+                       warning_count=len(self.diagnostics.warnings))
 
     def notify(self, event):
-        self._notify(replace(event, execution_id=self.execution_id, elapsed=perf_counter() - self.started))
+        self._notify(self.enriched(event))
 
     def photo(self, photo_id, status, *, completed=None, total=None, message=""):
-        self.notify(Progress("Extract or reuse photographic observations", "photo", message,
-                             photo_id=photo_id, photo_status=status, completed=completed, total=total))
+        previous = self.diagnostics.photographs.get(photo_id, {})
+        transitions = previous.get("transitions", [])
+        record = {"status": status, "message": message, "transitions": transitions + [
+            {"status": status, "message": message, "elapsed": perf_counter() - self.started}]}
+        self.diagnostics.photographs[photo_id] = record
+        self.notify(Progress(self.active[-1][0] if self.active else "Photographic observations",
+                             "photo", message, photo_id=photo_id, photo_status=status,
+                             completed=completed, total=total))
 
     def preview(self, label, vertices, faces):
         # Intermediate snapshots are never stored in result metadata or published.
@@ -132,17 +152,26 @@ class Execution:
         faces = np.asarray(faces, dtype=np.int32)
         if (vertices.ndim == 2 and vertices.shape[1] == 3 and np.isfinite(vertices).all()
                 and faces.ndim == 2 and faces.size and faces.min() >= 0 and faces.max() < len(vertices)):
-            self.notify(Progress(label, "preview", preview=(vertices.copy(), faces.copy())))
+            if not self.cancel.is_set():
+                points, indices = vertices.copy(), faces.copy()
+                points.setflags(write=False)
+                indices.setflags(write=False)
+                self.notify(Progress(label, "preview", preview=(points, indices)))
 
     def checkpoint(self):
         if self.cancel.is_set():
             raise Cancelled("Reconstruction cancelled.")
+        now = perf_counter()
+        if self.active and now - self.last_heartbeat >= 1.0:
+            self.last_heartbeat = now
+            self.notify(Progress(self.active[-1][0], "heartbeat"))
 
     @contextmanager
     def stage(self, name, *, optional=False):
         self.checkpoint()
-        self.notify(Progress(name, "running"))
         start = perf_counter()
+        self.active.append((name, start))
+        self.notify(Progress(name, "running"))
         outcome, message = "passed", ""
         try:
             yield
@@ -155,10 +184,13 @@ class Execution:
         finally:
             if self.cancel.is_set():
                 outcome, message = "cancelled", ""
-            event = Progress(name, outcome, message, perf_counter() - start,
-                             execution_id=self.execution_id, elapsed=perf_counter() - self.started)
+            event = self.enriched(Progress(name, outcome, message, perf_counter() - start,
+                                           recoverable=optional and outcome == "failed"))
             self.diagnostics.stages.append(event)
-            self.notify(event)
+            try:
+                self._notify(event)
+            finally:
+                self.active.pop()
         self.checkpoint()
 
 
@@ -196,6 +228,9 @@ class ReconstructionService:
         engine = self.engines[request.engine]
         diagnostics = Diagnostics(engine.revision, request.engine)
         execution = Execution(diagnostics, cancel, notify, request.id)
+        planned = getattr(engine, "progress_stages", ())
+        if planned:
+            execution.notify(Progress("Reconstruction", "plan", planned_stages=planned))
         self.attempts.mkdir(exist_ok=True)
         destination = self.attempts / request.id
         start = perf_counter()
@@ -338,6 +373,18 @@ class ReconstructionService:
 
 class M6Engine:
     revision = BASELINE_REVISION
+    # Mandatory milestone count is not a wall-clock percentage. Optional
+    # nested stages are reported when their input conditions are known.
+    progress_stages = (
+        "Validate project inputs",
+        "Verify MakeHuman and MediaPipe assets",
+        "Extract or reuse photographic observations",
+        "Register views and fit canonical anatomy",
+        "Validate canonical geometry, UV and rig",
+        "Validate and store USD assets",
+        "Prepare viewport and comparison",
+        "Verify publication inputs",
+    )
 
     def __init__(self, assets: Path, model: Path):
         self.assets = assets
@@ -371,7 +418,7 @@ class M6Engine:
         with execution.stage("Extract or reuse photographic observations"):
             detector = PoseLandmarker(self.model, segmentation=True)
             detector.cancel_event = execution.cancel
-            reused = 0
+            reused = analyzed = 0
             for index, photo in enumerate(photos, start=1):
                 execution.checkpoint()
                 execution.photo(photo.id, "Analyzing", completed=index - 1, total=len(photos))
@@ -379,6 +426,7 @@ class M6Engine:
                 if (current is not None and current[0].model_digest == MODEL_SHA256
                         and (current[0].masks or current[1] is not None)):
                     reused += 1
+                    analyzed += 1
                     execution.photo(photo.id, "Analyzed", completed=index, total=len(photos), message="Cached observation")
                     continue
                 # Photograph counts are independent of stage timing.
@@ -392,25 +440,31 @@ class M6Engine:
                     diagnostics.warnings.append(f"{photo.name}: {error}")
                     execution.photo(photo.id, "Failed", completed=index, total=len(photos), message=str(error))
                 else:
+                    analyzed += 1
                     execution.photo(photo.id, "Analyzed", completed=index, total=len(photos))
             diagnostics.metrics["observations_reused"] = reused
-            diagnostics.metrics["analyzed_photos"] = sum(session.read_observation(photo.id) is not None for photo in photos)
+            diagnostics.metrics["analyzed_photos"] = analyzed
         with execution.stage("Register views and fit canonical anatomy"):
-            for photo in photos:
-                execution.photo(photo.id, "Registering")
             evidence = session.shared_evidence()
             for key, reason in evidence.unresolved:
-                execution.photo(key, "Excluded", message=reason.replace("_", " "))
+                prior = diagnostics.photographs.get(key, {})
+                if prior.get("status") != "Failed":
+                    execution.photo(key, "Excluded", message=reason.replace("_", " "))
             for view in evidence.views:
-                execution.photo(view.ref.photo_id, "Registered")
+                execution.photo(view.ref.photo_id, "Registering")
             names = {photo.id: photo.name for photo in photos}
             diagnostics.warnings.extend(f"{names.get(key, key)}: {reason.replace('_', ' ')}."
                                         for key, reason in evidence.unresolved)
             body, shared = self.fit_canonical(session, request, execution, body, evidence)
+            registrations = diagnostics.metrics.get("experimental_registration_sources", shared.alignments)
+            exclusions = diagnostics.metrics.get("experimental_registration_exclusions", {})
             for view in evidence.views:
                 key = view.ref.photo_id
+                if key in registrations:
+                    execution.photo(key, "Registered")
                 execution.photo(key, "Included in reconstruction" if key in shared.scores else "Excluded",
-                                message="" if key in shared.scores else "Not admitted by canonical fitting")
+                                message="" if key in shared.scores else exclusions.get(key, "Not admitted by canonical fitting"))
+            diagnostics.metrics["excluded_photos"] = len(request.photos.photos) - len(shared.scores)
             from .fusion import REGIONS
 
             confidence = {}
@@ -430,7 +484,10 @@ class M6Engine:
         execution.diagnostics.metrics["canonical_fit_reused"] = shared is not None
         if shared is None:
             try:
-                shared = session.fit_shared()
+                def provisional(vertices):
+                    faces = [[idx for idx, _ in f["corners"]] for f in body["mesh"]["faces"] if f["group"] == "body"]
+                    execution.preview("Fitted anatomy · camera refinement pending", vertices, faces)
+                shared = session.fit_shared(checkpoint=execution.checkpoint, preview=provisional)
             except ValueError as error:
                 if str(error) == "no_aligned_subject_masks":
                     raise ValueError("No usable mask and body alignment. Try a full-body photo with visible shoulders and hips.") from error

@@ -135,11 +135,12 @@ def initialize_alignment(body: dict, evidence: SubjectEvidence, candidate: int, 
             depths[name] = max(-4.0, min(4.0, -dz / max(lateral, .005)))
     return Alignment(best[1], best[0], angles, depths, wrist_axes)
 
-def refine_views(body, evidence):
+def refine_views(body, evidence, *, checkpoint=lambda: None):
     """Solve each usable photo in its own image coordinates and pose."""
     alignments = {}
     unavailable = {}
     for view in evidence.views:
+        checkpoint()
         try:
             alignments[view.ref.photo_id] = initialize_alignment(
                 body, view.detection, view.candidate, refine=True,

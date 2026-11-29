@@ -115,7 +115,7 @@ class Session:
         with self._lock:
             return fuse_observations(self.store.load(), self.observations)
 
-    def fit_shared(self):
+    def fit_shared(self, *, checkpoint=lambda: None, preview=lambda vertices: None):
         from .fitting import fit_shared
         from .frozen_body import load_frozen_body
         from .fusion import fuse_observations
@@ -128,7 +128,8 @@ class Session:
             evidence = fuse_observations(project, self.observations)
             previous = project.shared_fit_digest
         body = load_frozen_body(self.store.directory / "frozen" / f"{bootstrap}.json")
-        result = fit_shared(body, evidence)
+        result = fit_shared(body, evidence, checkpoint=checkpoint, preview=preview)
+        checkpoint()
         with self._lock:
             current = self.store.load()
             if (current.frozen_body_digest != bootstrap or current.shared_fit_digest != previous
