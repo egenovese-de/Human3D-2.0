@@ -149,6 +149,7 @@ class EmpiricalWindow(QMainWindow):
         self.stage_starts = {}
         self.photo_units = None
         self.last_cpu = None
+        self.warning_count = 0
         self.photo_progress = {}
         self.current_attempt = None
         self.latest_success = None
@@ -218,6 +219,9 @@ class EmpiricalWindow(QMainWindow):
         self.summary_label = QLabel("Select photographs to begin.")
         self.summary_label.setWordWrap(True)
         inspect.addWidget(self.summary_label)
+        self.execution_label = QLabel("")
+        self.execution_label.setWordWrap(True)
+        inspect.addWidget(self.execution_label)
         controls = QHBoxLayout()
         self.pose = QComboBox()
         self.pose.setMinimumContentsLength(11)
@@ -480,6 +484,7 @@ class EmpiricalWindow(QMainWindow):
         self.current_attempt = None
         self.latest_success = None
         self.settings.setValue("last_project", str(session.store.directory))
+        self.execution_label.clear()
         self.refresh_photos()
         self.refresh_results()
         self.status.setText(f"Project · {session.store.directory.name}")
@@ -649,6 +654,8 @@ class EmpiricalWindow(QMainWindow):
             request = self.service.request(engine, self.garment.currentData(),
                                            self.calibration if engine == "geometry" else None)
             self.current_attempt = request.id
+            self.warning_count = 0
+            self.execution_label.clear()
             self.state = State.PROCESSING
             self.clear_view("Starting reconstruction · provisional")
             self.comparison.set_images(QPixmap(), QPixmap())
@@ -686,6 +693,7 @@ class EmpiricalWindow(QMainWindow):
         if self.worker is None or (event.execution_id and event.execution_id != self.current_attempt):
             return
         now = monotonic()
+        self.warning_count = event.warning_count
         if event.outcome == "heartbeat":
             self.last_checkpoint = now
             return
@@ -775,7 +783,7 @@ class EmpiricalWindow(QMainWindow):
                           if self.photo_units and self.photo_units[0] else "")
             self.progress_heading.setText(f"{self.state.value} · {self.stage}")
             self.progress_detail.setText(f"Elapsed {now - self.started:.1f} s · Stage {stage_seconds:.1f} s"
-                                         f"{throughput} · ETA unavailable{note}")
+                                         f"{throughput} · {self.warning_count} warnings · ETA unavailable{note}")
             self.state_label.setText(self.state.value)
             if self.canvas is None:
                 self.placeholder.setText(self.status.text())
@@ -794,6 +802,7 @@ class EmpiricalWindow(QMainWindow):
         self.clock.stop()
         self.latest_success = result.id
         self.refresh_results(result.id)
+        self.execution_label.clear()
         warnings = len(result.metadata["diagnostics"]["warnings"])
         self.state = State.WARNINGS if warnings else State.COMPLETED
         self.progress_box.hide()
@@ -805,8 +814,15 @@ class EmpiricalWindow(QMainWindow):
         self.state = State.CANCELLED if kind == "Cancelled" else State.FAILED
         self.progress_box.hide()
         self.refresh_results(self.latest_success)
+        failed = next((r for r in self.service.results(include_failures=True) if r.id == self.current_attempt), None)
+        if failed is not None:
+            meta = failed.metadata
+            self.execution_label.setText(f"Latest attempt: {self.state.value} · {meta['duration_seconds']:.1f} s · "
+                                         f"{len(meta['diagnostics']['warnings'])} warnings. "
+                                         + ("Viewport shows an earlier validated result." if self.active_result else "No validated geometry produced."))
         self.diagnostics.appendPlainText(f"Current execution {self.current_attempt}: {kind}: {message}\n{traceback}")
         self.status.setText(explain_failure(kind, message))
+        self.execution_label.setToolTip(message)
 
     def on_finished(self):
         self.clock.stop()

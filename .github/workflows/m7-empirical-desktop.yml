@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: m7-empirical-${{ github.ref }}
+  group: m7-empirical-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 jobs:
   qualify:
@@ -83,8 +83,64 @@ jobs:
             assets=local-data/m7-runtime
             export QT_QPA_PLATFORM=offscreen
           fi
-          PYTHONPATH="$(cd ../m7-baseline && pwd)/src" "$exe" -u ../m7-baseline/tools/qualify_m7_desktop.py --assets "$assets" --output baseline-qualification --geometry --revision "$baseline" 2>&1 | tee baseline-session.log
+          baseline_src="$(cd ../m7-baseline && pwd)/src"
+          if [ "$RUNNER_OS" = Windows ]; then baseline_src="$(cygpath -w "$baseline_src")"; fi
+          PYTHONPATH="$baseline_src" "$exe" -u ../m7-baseline/tools/qualify_m7_desktop.py --assets "$assets" --output baseline-qualification --geometry --revision "$baseline" 2>&1 | tee baseline-session.log
           "$exe" tools/compare_m7_1_profiles.py baseline-qualification/qualification.json qualification/qualification.json qualification/performance-comparison.json
+      - if: github.ref == 'refs/heads/development/m7.1'
+        name: High-DPI actual desktop smoke
+        shell: bash
+        run: |
+          export QT_SCALE_FACTOR=1.5
+          if [ "$RUNNER_OS" = Windows ]; then
+            extracted="$(cygpath -u "$M7_EXTRACTED")"
+            exe="$extracted/.venv/Scripts/python.exe"
+            assets="$extracted/local-data/m7-runtime"
+          else
+            exe=python
+            assets=local-data/m7-runtime
+            export QT_QPA_PLATFORM=offscreen
+          fi
+          "$exe" tools/qualify_m7_1_dpi.py --assets "$assets" --output qualification/dpi
+      - if: runner.os == 'Windows' && github.ref == 'refs/heads/development/m7.1'
+        name: Upgrade an installed baseline preserving runtime and project
+        shell: pwsh
+        run: |
+          $repo = (Get-Location).Path
+          $baseline = (Resolve-Path '../m7-baseline').Path
+          $candidate = $env:M7_EXTRACTED
+          $upgrade = Join-Path $repo 'upgrade-install'
+          New-Item -ItemType Directory -Path $upgrade | Out-Null
+          foreach ($name in @('src','DOCS','tools','requirements-windows.lock','LICENSE','README.md','pyproject.toml','Setup-Human3D.ps1','Launch-Human3D.cmd')) {
+            Copy-Item -LiteralPath (Join-Path $baseline $name) -Destination $upgrade -Recurse
+          }
+          '2a91df9f8dcab0279981e90a2a77c7ce7976bea9' | Set-Content (Join-Path $upgrade 'M7-REVISION.txt') -Encoding ASCII
+          New-Item -ItemType Directory -Path (Join-Path $upgrade 'local-data') | Out-Null
+          Copy-Item -LiteralPath (Join-Path $candidate 'local-data/m7-runtime') -Destination (Join-Path $upgrade 'local-data') -Recurse
+          Push-Location $upgrade
+          try {
+            & "$upgrade\Setup-Human3D.ps1"
+            if ($LASTEXITCODE -ne 0) { throw 'Baseline setup failed' }
+            $env:PYTHONPATH = Join-Path $upgrade 'src'
+            & "$upgrade\.venv\Scripts\python.exe" -c "from pathlib import Path; from human3d.session import Session; Session(Path('local-data/retained-project'), create=True)"
+            if ($LASTEXITCODE -ne 0) { throw 'Baseline project creation failed' }
+            $project = Join-Path $upgrade 'local-data/retained-project/project.json'
+            $hash = (Get-FileHash $project).Hash
+            $venv = (Get-FileHash (Join-Path $upgrade '.venv/pyvenv.cfg')).Hash
+            $runtime = (Get-FileHash (Join-Path $upgrade 'local-data/m7-runtime/pose.task')).Hash
+            Get-ChildItem -LiteralPath $candidate -Force | Where-Object { $_.Name -notin @('.venv','local-data') } | ForEach-Object {
+              Copy-Item -LiteralPath $_.FullName -Destination $upgrade -Recurse -Force
+            }
+            & "$upgrade\Setup-Human3D.ps1"
+            if ($LASTEXITCODE -ne 0) { throw 'Upgrade setup failed' }
+            $env:HUMAN3D_LAUNCH_SMOKE = Join-Path $upgrade 'local-data/upgrade-launch.png'
+            & "$upgrade\Launch-Human3D.cmd"
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path $env:HUMAN3D_LAUNCH_SMOKE)) { throw 'Upgrade launch failed' }
+            if ((Get-FileHash $project).Hash -ne $hash) { throw 'Project was modified' }
+            if ((Get-FileHash (Join-Path $upgrade '.venv/pyvenv.cfg')).Hash -ne $venv) { throw 'Virtual environment was replaced' }
+            if ((Get-FileHash (Join-Path $upgrade 'local-data/m7-runtime/pose.task')).Hash -ne $runtime) { throw 'Runtime asset changed' }
+            @{status='PASS'; project_preserved=$true; venv_preserved=$true; runtime_preserved=$true; baseline='0.3.0a7'; candidate=$env:GITHUB_SHA} | ConvertTo-Json | Set-Content (Join-Path $repo 'qualification/upgrade.json')
+          } finally { Pop-Location }
       - if: runner.os == 'Windows'
         name: Verify representative M7 exports in Blender 4.5.3
         shell: pwsh
@@ -109,6 +165,10 @@ jobs:
             qualification/qualification.json
             qualification/readiness-qualification.json
             qualification/performance-comparison.json
+            qualification/dpi/high-dpi.*
+            qualification/upgrade.json
+            upgrade-install/local-data/upgrade-launch.png
+            upgrade-install/local-data/m7-setup.log
             baseline-qualification/qualification.json
             baseline-session.log
             qualification/g3-registration.json

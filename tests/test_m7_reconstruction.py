@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtWidgets import QApplication
 
 from human3d.empirical_desktop import EmpiricalWindow
@@ -167,11 +167,30 @@ class DesktopTests(unittest.TestCase):
             self.assertTrue(window.evidence_button.isEnabled())
             engine.release.clear()
             window.actions["Generate 3D"].trigger()
+            self.assertIsNone(window.active_result)
+            self.assertFalse(window.actions["Export 3D"].isEnabled())
+            processed = []
+            QTimer.singleShot(0, lambda: processed.append(True))
+            self.app.processEvents()
+            self.assertEqual(processed, [True])
             window.actions["Cancel"].trigger()
             self.assertIn("Cancellation pending", window.status.text())
             engine.release.set()
             self.wait_worker(window)
             self.assertEqual(window.active_result.id, first.id)
+            self.assertFalse(window.actions["Export 3D"].isEnabled())
+            self.assertTrue(window.history_export_button.isEnabled())
+            engine.error = True
+            window.actions["Generate 3D"].trigger()
+            self.wait_worker(window)
+            self.assertEqual(window.active_result.id, first.id)
+            self.assertIn("Reconstruction failed", window.status.text())
+            self.assertFalse(window.actions["Export 3D"].isEnabled())
+            engine.error = False
+            window.actions["Generate 3D"].trigger()
+            self.wait_worker(window)
+            self.assertTrue(window.actions["Export 3D"].isEnabled())
+            first = window.active_result
             window.close()
             reopened = EmpiricalWindow({"m6": engine, "geometry": engine}, "fixture-app", settings=settings)
             try:
