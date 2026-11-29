@@ -127,3 +127,19 @@ class ResourceSampler:
         except (OSError, ValueError, AttributeError):
             pass
         return usage, rss, available
+
+
+
+def explain_failure(kind, message):
+    """Do not infer a cause from timing or silently expose only a raw exception."""
+    lower = message.lower()
+    safe = " Previous validated results are preserved."
+    if kind == "Cancelled":
+        return "Cancelled at a safe checkpoint." + safe + " Generate 3D can be retried."
+    if kind == "StaleRequest":
+        return "Inputs changed during reconstruction." + safe + " Generate 3D again with the current target."
+    if "missing or invalid assets" in lower or "integrity failure" in lower or "restore missing" in lower:
+        return "Required anatomical or pose resources failed verification." + safe + " Run Setup / Repair."
+    if "no usable mask" in lower or "no admissible registration" in lower:
+        return "Photographs did not provide usable anatomical or camera evidence." + safe + " Add a clear full-body photo or try Engine A."
+    return "Reconstruction failed." + safe + " See Diagnostics & Settings for the cause; retry after addressing it."

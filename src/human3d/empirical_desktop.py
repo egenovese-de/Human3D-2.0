@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 from threading import Event
+from traceback import format_exc
 from runpy import run_path
 from time import monotonic
 
@@ -14,7 +15,7 @@ from PIL.ImageQt import ImageQt
 from PySide6.QtCore import QBuffer, QIODevice, QSettings, QSize, QStandardPaths, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
     QPushButton, QProgressBar, QSlider, QSplitter, QToolBar, QVBoxLayout, QWidget,
 )
@@ -25,7 +26,7 @@ from .garments import CATEGORIES
 from .originals import OriginalStore
 from .reconstruction import BASELINE, M6Engine, ReconstructionService, sha_file
 from .session import Session
-from .runtime_feedback import State, inspect_runtime, result_matches, writable_project, ResourceSampler
+from .runtime_feedback import State, inspect_runtime, result_matches, writable_project, ResourceSampler, explain_failure
 from .thumbnails import thumbnail
 
 
@@ -35,7 +36,7 @@ ENGINE_NAMES = {BASELINE: "Engine A · M6 Baseline", "geometry": "Engine B · Ge
 class Worker(QThread):
     progress = Signal(object)
     successful = Signal(object)
-    unsuccessful = Signal(str)
+    unsuccessful = Signal(object)
 
     def __init__(self, service, request):
         super().__init__()
@@ -46,9 +47,26 @@ class Worker(QThread):
         try:
             result = self.service.generate(self.request, self.cancel, self.progress.emit)
         except Exception as error:
-            self.unsuccessful.emit(str(error))
+            self.unsuccessful.emit((type(error).__name__, str(error), format_exc()))
         else:
             self.successful.emit(result)
+
+
+class ExportWorker(QThread):
+    successful = Signal(str)
+    unsuccessful = Signal(object)
+
+    def __init__(self, operation, success_message):
+        super().__init__()
+        self.operation, self.success_message = operation, success_message
+
+    def run(self):
+        try:
+            self.operation()
+        except Exception as error:
+            self.unsuccessful.emit((type(error).__name__, str(error), format_exc()))
+        else:
+            self.successful.emit(self.success_message)
 
 
 class RuntimeWorker(QThread):
@@ -112,6 +130,8 @@ class EmpiricalWindow(QMainWindow):
         self.service = None
         self.worker = None
         self.runtime_worker = None
+        self.export_worker = None
+        self.runtime_failure = None
         self.runtime_issues = None
         self.runtime_assets = None
         self.runtime_root = runtime_root
@@ -122,8 +142,13 @@ class EmpiricalWindow(QMainWindow):
         else:
             self.runtime_issues = {key: [] for key in engines}  # Explicitly injected test engines
         self.state = State.INITIALIZING if self.runtime_assets else State.READY
-        self.stage_started = self.last_event = 0.0
+        self.stage_started = self.last_event = self.last_checkpoint = 0.0
         self.completed_stages = []
+        self.planned_stages = ()
+        self.passed_milestones = set()
+        self.stage_starts = {}
+        self.photo_units = None
+        self.last_cpu = None
         self.photo_progress = {}
         self.current_attempt = None
         self.latest_success = None
@@ -188,7 +213,11 @@ class EmpiricalWindow(QMainWindow):
         inspect.addWidget(self.results)
         self.result_label = QLabel("No reconstruction selected")
         self.result_label.setWordWrap(True)
+        self.result_label.setStyleSheet("font-weight:600")
         inspect.addWidget(self.result_label)
+        self.summary_label = QLabel("Select photographs to begin.")
+        self.summary_label.setWordWrap(True)
+        inspect.addWidget(self.summary_label)
         controls = QHBoxLayout()
         self.pose = QComboBox()
         self.pose.setMinimumContentsLength(11)
@@ -205,6 +234,9 @@ class EmpiricalWindow(QMainWindow):
         reset = QPushButton("Reset View")
         reset.clicked.connect(lambda: self.set_orbit(self.orbit.currentIndex()))
         controls.addWidget(reset)
+        controls.addStretch()
+        inspect.addLayout(controls)
+        controls = QHBoxLayout()
         self.layers = QCheckBox("Garment layer")
         self.layers.setChecked(True)
         self.layers.toggled.connect(self.update_preview)
@@ -278,10 +310,13 @@ class EmpiricalWindow(QMainWindow):
         self.status.setWordWrap(True)
         status_row.addWidget(self.status, 1)
         self.readiness_label = QLabel("Checking runtime")
-        status_row.addWidget(self.readiness_label)
+        self.state_label = QLabel(self.state.value)
         self.resources = QLabel()
-        self.resources.setToolTip("Application CPU (100% = one logical core); application working set; system available memory")
-        status_row.addWidget(self.resources)
+        self.resources.setToolTip("Application process CPU (100% = one logical core), process working set, system available RAM. Child processes and GPU usage are not measured.")
+        bottom = self.statusBar()
+        bottom.addWidget(self.state_label)
+        bottom.addPermanentWidget(self.readiness_label)
+        bottom.addPermanentWidget(self.resources)
         self.setup_button = QPushButton("Setup / Repair")
         self.setup_button.clicked.connect(lambda: self.start_runtime_check(repair=True))
         status_row.addWidget(self.setup_button)
@@ -291,32 +326,36 @@ class EmpiricalWindow(QMainWindow):
         page.addLayout(status_row)
         self.details = QFrame()
         detail_layout = QVBoxLayout(self.details)
-        settings_row = QHBoxLayout()
+        settings_row = QGridLayout()
         self.engine = QComboBox()
         for engine in engines:
             self.engine.addItem(ENGINE_NAMES.get(engine, engine), engine)
         requested = self.engine.findData(self.settings.value("engine", BASELINE))
         self.engine.setCurrentIndex(max(requested, 0))
         self.engine.currentIndexChanged.connect(self.settings_changed)
-        settings_row.addWidget(QLabel("Reconstruction engine"))
-        settings_row.addWidget(self.engine)
+        settings_row.addWidget(QLabel("Reconstruction engine"), 0, 0)
+        settings_row.addWidget(self.engine, 0, 1)
         self.garment = QComboBox()
         self.garment.addItem("Body only", None)
         for category in CATEGORIES:
             self.garment.addItem(category.capitalize(), category)
         self.garment.setCurrentIndex(max(self.garment.findData(self.settings.value("garment", "")), 0))
         self.garment.currentIndexChanged.connect(self.settings_changed)
-        settings_row.addWidget(QLabel("Optional garment"))
-        settings_row.addWidget(self.garment)
+        settings_row.addWidget(QLabel("Optional garment"), 1, 0)
+        settings_row.addWidget(self.garment, 1, 1)
         self.calibration = None
         self.calibration_button = QPushButton("Calibration Manifest")
         self.calibration_button.clicked.connect(self.choose_calibration)
-        settings_row.addWidget(self.calibration_button)
-        settings_row.addStretch()
+        settings_row.addWidget(self.calibration_button, 0, 2)
+        settings_row.setColumnStretch(1, 1)
         self.evidence_button = QPushButton("Export Evidence")
         self.evidence_button.clicked.connect(self.evidence_dialog)
-        settings_row.addWidget(self.evidence_button)
+        settings_row.addWidget(self.evidence_button, 1, 2)
+        self.history_export_button = QPushButton("Export historical asset…")
+        self.history_export_button.clicked.connect(lambda: self.export_dialog(historical=True))
+        settings_row.addWidget(self.history_export_button, 1, 3)
         detail_layout.addLayout(settings_row)
+        detail_layout.addWidget(QLabel("Technical diagnostics and stage timings"))
         self.diagnostics = QPlainTextEdit()
         self.diagnostics.setReadOnly(True)
         self.diagnostics.setMaximumHeight(156)
@@ -340,8 +379,9 @@ class EmpiricalWindow(QMainWindow):
             self.start_runtime_check()
 
     def start_runtime_check(self, repair=False):
-        if self.runtime_assets is None or self.worker is not None or self.runtime_worker is not None:
+        if self.runtime_assets is None or self.busy():
             return
+        self.runtime_failure = None
         self.runtime_issues = None
         self.state = State.INITIALIZING
         self.status.setText("Provisioning verified runtime assets…" if repair else "Checking runtime assets…")
@@ -359,6 +399,7 @@ class EmpiricalWindow(QMainWindow):
             self.status.setText(message)
 
     def runtime_error(self, message):
+        self.runtime_failure = message
         self.diagnostics.appendPlainText(message)
         self.status.setText("Setup cancelled or failed. Existing project data is unchanged. Retry Setup / Repair.")
 
@@ -375,13 +416,21 @@ class EmpiricalWindow(QMainWindow):
         if issues:
             self.status.setText("Required runtime resources are missing or invalid. Use Setup / Repair.")
             self.diagnostics.appendPlainText("\n".join(issues))
+        elif self.runtime_failure:
+            self.state = State.READY
+            self.status.setText("Setup interrupted; selected engine resources verified. Retry repair if needed.")
         else:
             self.status.setText("Runtime verified. Ready to generate when photos are selected.")
+        self.state_label.setText(self.state.value)
+
+    def busy(self):
+        return self.worker is not None or self.runtime_worker is not None or self.export_worker is not None
 
     def sample_resources(self):
         cpu, rss, available = self.resource_sampler.sample()
+        self.last_cpu = cpu
         mib = lambda value: "—" if value is None else f"{value / 1048576:.0f} MiB"
-        self.resources.setText(f"CPU {cpu:.0f}% · RAM {mib(rss)} · Free {mib(available)}")
+        self.resources.setText(f"Process CPU {cpu:.0f}% · RAM {mib(rss)} · System free {mib(available)}")
 
     def clear_view(self, label):
         self.active_result = None
@@ -393,6 +442,7 @@ class EmpiricalWindow(QMainWindow):
         self.placeholder.setText(label)
         self.placeholder.show()
         self.result_label.setText(label)
+        self.summary_label.setText("Provisional geometry is not exportable." if self.state == State.PROCESSING else "")
 
     def update_photo_state(self, photo_id, state, message=""):
         self.photo_progress[photo_id] = (state, message)
@@ -412,8 +462,8 @@ class EmpiricalWindow(QMainWindow):
             self.diagnostics.appendPlainText(str(error))
 
     def attach(self, directory, *, create=False):
-        if self.worker is not None:
-            raise RuntimeError("Wait for the reconstruction to stop.")
+        if self.busy():
+            raise RuntimeError("Wait for the active operation to stop.")
         session = Session(Path(directory).resolve(), create=create)
         self.service = ReconstructionService(session, self.engines, self.revision)
         project_id = session.store.load().id
@@ -424,6 +474,7 @@ class EmpiricalWindow(QMainWindow):
             control.setCurrentIndex(max(control.findData(value), 0))
             control.blockSignals(False)
         self.calibration_button.setText("Manifest Loaded" if self.calibration else "Calibration Manifest")
+        self.state = State.READY
         self.photo_icons.clear()
         self.photo_progress.clear()
         self.current_attempt = None
@@ -468,12 +519,12 @@ class EmpiricalWindow(QMainWindow):
         return results
 
     def dragEnterEvent(self, event):
-        if self.worker is None and event.mimeData().hasUrls():
+        if not self.busy() and event.mimeData().hasUrls():
             event.acceptProposedAction()
 
     def dropEvent(self, event):
         paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
-        if paths:
+        if paths and not self.busy():
             self.guard(lambda: self.ingest(paths))
             event.acceptProposedAction()
 
@@ -504,7 +555,12 @@ class EmpiricalWindow(QMainWindow):
         self.update_actions()
 
     def target_changed(self, current, previous):
-        if current is None or self.worker is not None:
+        if current is None:
+            return
+        if self.busy():
+            self.photos.blockSignals(True)
+            self.photos.setCurrentItem(previous)
+            self.photos.blockSignals(False)
             return
         photo_id = current.data(Qt.ItemDataRole.UserRole)
         self.guard(lambda: self.service.session.select_target(photo_id))
@@ -513,7 +569,7 @@ class EmpiricalWindow(QMainWindow):
 
     def remove_photo(self):
         item = self.photos.currentItem()
-        if item is None or self.worker is not None:
+        if item is None or self.busy():
             return
         self.guard(lambda: self.service.session.remove_photo(item.data(Qt.ItemDataRole.UserRole)))
         self.refresh_photos()
@@ -541,7 +597,7 @@ class EmpiricalWindow(QMainWindow):
         self.update_actions()
 
     def update_actions(self):
-        ready = self.worker is None and self.runtime_worker is None
+        ready = not self.busy()
         issues = None if self.runtime_issues is None else self.runtime_issues.get(self.engine.currentData(), ["Engine unavailable"])
         writable = (self.service is None or writable_project(self.service.session.store.directory)) if ready else True
         if issues is None:
@@ -556,6 +612,7 @@ class EmpiricalWindow(QMainWindow):
             self.readiness_label.setToolTip("")
             if self.state in (State.INITIALIZING, State.SETUP_REQUIRED):
                 self.state = State.READY
+        self.state_label.setText(self.state.value)
         self.setup_button.setEnabled(ready and self.runtime_assets is not None)
         for text in ("New Project", "Open Project", "Import Photos"):
             self.actions[text].setEnabled(ready)
@@ -566,10 +623,15 @@ class EmpiricalWindow(QMainWindow):
         if self.active_result is not None and self.service is not None:
             current = result_matches(self.active_result, self.service.session.store.load(), self.engine.currentData(),
                                      self.garment.currentData(), self.calibration)
-            current = current and self.latest_success == self.active_result.id and self.current_attempt in (None, self.active_result.id)
+            revision = self.active_result.metadata["request"].get("application_revision", "unknown")
+            current = (current and self.latest_success == self.active_result.id
+                       and self.current_attempt in (None, self.active_result.id) and revision == self.revision)
             label = "Current result" if current else "Historical / outdated result"
-            self.result_label.setText(f"{label} · {self.active_result.id[:12]}")
+            self.result_label.setText(f"{label} · {self.active_result.id[:12]} · Source {revision[:12]}")
+            self.result_label.setToolTip(f"Result: {self.active_result.id}\nApplication revision: {revision}")
         self.actions["Export 3D"].setEnabled(ready and current)
+        self.actions["Export 3D"].setToolTip("Export the current validated representation" if current else "Generate a current result first. Historical export is available in advanced settings.")
+        self.history_export_button.setEnabled(ready and self.active_result is not None and not current)
         self.evidence_button.setEnabled(ready and self.results.count() > 0 and self.results.currentData() is not None)
         self.photos.setEnabled(ready or self.worker is not None)
         self.remove.setEnabled(ready and self.photos.currentItem() is not None)
@@ -592,10 +654,15 @@ class EmpiricalWindow(QMainWindow):
             self.comparison.set_images(QPixmap(), QPixmap())
             self.diagnostics.clear()
             self.completed_stages.clear()
+            self.planned_stages = ()
+            self.passed_milestones.clear()
+            self.stage_starts.clear()
+            self.photo_units = None
             self.photo_progress.clear()
             self.stage_history.clear()
             self.stage_progress.setRange(0, 0)
             self.overall_progress.setRange(0, 0)
+            self.overall_progress.setTextVisible(False)
             self.progress_box.show()
             self.results.blockSignals(True)
             self.results.setCurrentIndex(-1)
@@ -607,7 +674,7 @@ class EmpiricalWindow(QMainWindow):
             self.worker.successful.connect(self.on_success)
             self.worker.unsuccessful.connect(self.on_failure)
             self.worker.finished.connect(self.on_finished)
-            self.started = self.stage_started = self.last_event = monotonic()
+            self.started = self.stage_started = self.last_event = self.last_checkpoint = monotonic()
             self.stage = "Starting reconstruction"
             self.clock.start()
             self.tick()
@@ -618,16 +685,31 @@ class EmpiricalWindow(QMainWindow):
     def on_progress(self, event):
         if self.worker is None or (event.execution_id and event.execution_id != self.current_attempt):
             return
-        self.last_event = monotonic()
-        if event.outcome == "running":
+        now = monotonic()
+        if event.outcome == "heartbeat":
+            self.last_checkpoint = now
+            return
+        self.last_event = self.last_checkpoint = now
+        if event.outcome == "plan":
+            self.planned_stages = event.planned_stages
+            self.overall_progress.setRange(0, len(self.planned_stages))
+            self.overall_progress.setValue(0)
+            self.overall_progress.setFormat("%v / %m mandatory milestones")
+            self.overall_progress.setTextVisible(True)
+            self.update_stage_history()
+        elif event.outcome == "running":
             self.stage = event.stage
-            self.stage_started = monotonic()
+            self.stage_started = now
+            self.stage_starts[event.stage] = now
+            self.photo_units = None
             self.stage_progress.setRange(0, 0)
         elif event.outcome == "photo":
             self.update_photo_state(event.photo_id, event.photo_status, event.message)
             if event.total is not None and event.completed is not None:
                 self.stage_progress.setRange(0, event.total)
                 self.stage_progress.setValue(event.completed)
+                self.stage_progress.setFormat("%v / %m photographs")
+                self.photo_units = event.completed, event.total
         elif event.outcome == "preview" and event.preview is not None and not self.worker.cancel.is_set():
             vertices, faces = event.preview
             self.clear_view(f"PROVISIONAL · {event.stage} · {self.current_attempt[:12]}")
@@ -638,10 +720,38 @@ class EmpiricalWindow(QMainWindow):
             self.set_orbit(self.orbit.currentIndex())
         elif event.outcome in ("passed", "failed", "cancelled"):
             self.completed_stages.append(f"{event.stage}: {event.outcome}")
-            self.stage_history.setText("Finished: " + " · ".join(self.completed_stages[-3:]))
+            if event.outcome == "passed" and event.stage in self.planned_stages:
+                self.passed_milestones.add(event.stage)
+                self.overall_progress.setValue(len(self.passed_milestones))
+            self.update_stage_history()
+            if len(event.stage_path) > 1:
+                self.stage = event.stage_path[-2]
+                self.stage_started = self.stage_starts.get(self.stage, now)
+                self.stage_progress.setRange(0, 0)
+                self.photo_units = None
         if event.message:
             self.diagnostics.appendPlainText(f"{event.stage} — {event.message}")
         self.tick()
+
+    def update_stage_history(self):
+        short = {
+            "Validate project inputs": "Inputs", "Verify MakeHuman and MediaPipe assets": "Assets",
+            "Extract or reuse photographic observations": "Photos",
+            "Register views and fit canonical anatomy": "Registration / fitting",
+            "Validate canonical geometry, UV and rig": "Geometry / rig",
+            "Validate and store USD assets": "USD packaging",
+            "Prepare viewport and comparison": "Viewport",
+            "Verify publication inputs": "Final checks",
+        }
+        passed = [short.get(stage, stage) for stage in self.planned_stages if stage in self.passed_milestones]
+        pending = [short.get(stage, stage) for stage in self.planned_stages if stage not in self.passed_milestones]
+        if self.planned_stages:
+            self.stage_history.setText("Completed: " + (", ".join(passed) or "—") +
+                                       "\nRemaining: " + (", ".join(pending) or "—") +
+                                       " · Conditional work appears when required.")
+        else:
+            self.stage_history.setText("Finished: " + (" · ".join(self.completed_stages[-3:]) or "—"))
+        self.stage_history.setToolTip("\n".join(self.completed_stages) or "No finished stages")
 
     def tick(self):
         if self.worker is not None:
@@ -649,11 +759,24 @@ class EmpiricalWindow(QMainWindow):
             now = monotonic()
             self.status.setText(f"{label} · {now - self.started:.1f} s")
             silence = now - self.last_event
-            note = (" · Long-running stage; no recent measurable progress (not a confirmed stall)"
-                    if silence >= 30 else "")
+            checkpoint_age = now - self.last_checkpoint
+            if self.worker.cancel.is_set():
+                note = " · Waiting for a safe checkpoint; the current operation may not be interruptible."
+            elif silence >= 180 and checkpoint_age >= 180 and self.last_cpu is not None and self.last_cpu < 1:
+                note = " · Possible stall: no recent checkpoint and low process CPU; subprocess activity is unmeasured. Not confirmed."
+            elif silence >= 30 and checkpoint_age < 10:
+                note = " · Long-running stage; worker checkpoints remain active."
+            elif silence >= 30:
+                note = " · Long-running stage; measurable progress temporarily unavailable. Not a confirmed stall."
+            else:
+                note = " · Processing active."
+            stage_seconds = now - self.stage_started
+            throughput = (f" · {self.photo_units[0] / max(stage_seconds, .001):.2f} photos/s"
+                          if self.photo_units and self.photo_units[0] else "")
             self.progress_heading.setText(f"{self.state.value} · {self.stage}")
-            self.progress_detail.setText(f"Elapsed {now - self.started:.1f} s · Stage {now - self.stage_started:.1f} s"
-                                         f" · {len(self.completed_stages)} stage events finished · ETA unavailable{note}")
+            self.progress_detail.setText(f"Elapsed {now - self.started:.1f} s · Stage {stage_seconds:.1f} s"
+                                         f"{throughput} · ETA unavailable{note}")
+            self.state_label.setText(self.state.value)
             if self.canvas is None:
                 self.placeholder.setText(self.status.text())
 
@@ -676,13 +799,14 @@ class EmpiricalWindow(QMainWindow):
         self.progress_box.hide()
         self.status.setText(f"{self.state.value} · {result.metadata['duration_seconds']:.1f} s · {warnings} warnings")
 
-    def on_failure(self, message):
+    def on_failure(self, failure):
         self.clock.stop()
-        self.state = State.CANCELLED if self.worker.cancel.is_set() else State.FAILED
+        kind, message, traceback = failure
+        self.state = State.CANCELLED if kind == "Cancelled" else State.FAILED
         self.progress_box.hide()
         self.refresh_results(self.latest_success)
-        self.diagnostics.appendPlainText(message)
-        self.status.setText(f"{self.state.value} · Previous valid results are preserved. Retry Generate 3D; see diagnostics for details.")
+        self.diagnostics.appendPlainText(f"Current execution {self.current_attempt}: {kind}: {message}\n{traceback}")
+        self.status.setText(explain_failure(kind, message))
 
     def on_finished(self):
         self.clock.stop()
@@ -696,6 +820,8 @@ class EmpiricalWindow(QMainWindow):
             self.results.clear()
             results = self.service.results(include_failures=True)
             self.latest_success = next((r.id for r in results if r.metadata["status"] == "complete"), None)
+            if self.current_attempt is None and results:
+                self.current_attempt = results[0].id
             if not results:
                 self.results.addItem("No completed reconstructions")
             for result in results:
@@ -724,6 +850,7 @@ class EmpiricalWindow(QMainWindow):
             self.canvas = None
         self.placeholder.setText("No valid reconstruction selected. Generate 3D to create one.")
         self.result_label.setText("No valid reconstruction selected")
+        self.summary_label.setText("Import photos, select the target and generate 3D.")
         self.placeholder.show()
         self.pose.clear()
         self.layers.hide()
@@ -748,13 +875,28 @@ class EmpiricalWindow(QMainWindow):
             self.diagnostics.setPlainText("\n".join(lines) + "\n\n" + json.dumps(info, indent=2, ensure_ascii=False))
             if info["status"] == "complete":
                 self.guard(lambda: self.load_preview(selected))
-                self.result_label.setText(f"Result {selected.id[:12]}")
+                if self.active_result is None:
+                    self.result_label.setText("Stored geometry unavailable · integrity check failed")
+                else:
+                    self.result_label.setText(f"Result {selected.id[:12]}")
             else:
                 self.result_label.setText(f"Historical execution · {info['status']} · {selected.id[:12]}")
                 self.placeholder.setText("No valid geometry from this execution.")
-            self.diagnostics.appendPlainText(
-                f"Imported: {metrics.get('imported_photos', '—')} · Analyzed: {metrics.get('analyzed_photos', '—')} · "
-                f"Included: {metrics.get('contributing_photos', '—')} · Pose: {metrics.get('target_pose', '—')}")
+            imported = metrics.get("imported_photos", len(info["request"]["photos"]["photos"]))
+            self.summary_label.setText(
+                f"{ENGINE_NAMES.get(info['request']['engine'], info['request']['engine'])} · Target: {target} · "
+                f"{info['status']} · {info['duration_seconds']:.1f} s\n"
+                f"Photos: {imported} imported · {metrics.get('analyzed_photos', '—')} analyzed · "
+                f"{metrics.get('contributing_photos', '—')} included · {metrics.get('excluded_photos', '—')} excluded\n"
+                f"Pose: {metrics.get('target_pose', 'unavailable')} · Scale: {metrics.get('metric_scale', 'unknown')} · "
+                f"{len(diagnostics['warnings'])} warnings · "
+                f"Geometry asset: {'available' if self.active_result else 'unavailable'}")
+            self.diagnostics.appendPlainText("\nStage durations:\n" + "\n".join(
+                f"{step['stage']}: {step.get('seconds', 0):.2f} s · {step['outcome']}"
+                for step in diagnostics["stages"] if step.get("seconds") is not None))
+            if selected.id == self.current_attempt:
+                for photo_id, record in diagnostics.get("photographs", {}).items():
+                    self.update_photo_state(photo_id, record["status"], record.get("message", ""))
         self.refresh_comparison()
         self.update_actions()
 
@@ -825,10 +967,19 @@ class EmpiricalWindow(QMainWindow):
         self.compare_label.setText(label)
         self.comparison.set_images(photo, overlay)
 
-    def export_dialog(self):
+    def export_dialog(self, historical=False):
         result = self.active_result
-        if result is None or not self.actions["Export 3D"].isEnabled():
+        if result is None or self.busy():
             return
+        if not self.actions["Export 3D"].isEnabled():
+            if not historical:
+                return
+            confirm = QMessageBox.question(self, "Export historical result?",
+                "This validated geometry is not the current reconstruction. Export it intentionally?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if confirm != QMessageBox.StandardButton.Yes:
+                return
         use_target = bool(self.pose.currentData())
         prefix = "target." if use_target else "canonical."
         name = next(name for name in result.metadata["artifacts"] if name.startswith(prefix + "usd"))
@@ -838,14 +989,12 @@ class EmpiricalWindow(QMainWindow):
             path = Path(destination)
             if not path.suffix:
                 path = path.with_suffix(suffix)
-            def export():
-                self.service.export(result, path, target=use_target)
-                self.status.setText(f"Exported {path.name}")
-            self.guard(export)
+            service = self.service
+            self.start_export(lambda: service.export(result, path, target=use_target), f"Exported {path.name}")
 
     def evidence_dialog(self):
         result = self.results.currentData()
-        if result is None:
+        if result is None or self.busy():
             return
         destination, _ = QFileDialog.getSaveFileName(self, "Export Evidence", "human3d-diagnostics.zip", "ZIP archive (*.zip)")
         if destination:
@@ -853,21 +1002,43 @@ class EmpiricalWindow(QMainWindow):
                                            "Add the full-resolution original photographs to this evidence archive?",
                                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                            QMessageBox.StandardButton.No)
-            def export():
-                screenshot = None
-                if self.canvas is not None and self.active_result is not None and self.active_result.id == result.id:
-                    buffer = QBuffer()
-                    if buffer.open(QIODevice.OpenModeFlag.WriteOnly) and self.canvas.grab().save(buffer, "PNG"):
-                        screenshot = bytes(buffer.data())
-                    buffer.close()
-                self.service.export_evidence(result, Path(destination),
-                                             include_photos=include == QMessageBox.StandardButton.Yes,
-                                             viewport_png=screenshot)
-                self.status.setText("Evidence archive exported.")
-            self.guard(export)
+            screenshot = None
+            if self.canvas is not None and self.active_result is not None and self.active_result.id == result.id:
+                buffer = QBuffer()
+                if buffer.open(QIODevice.OpenModeFlag.WriteOnly) and self.canvas.grab().save(buffer, "PNG"):
+                    screenshot = bytes(buffer.data())
+                buffer.close()
+            service = self.service
+            self.start_export(lambda: service.export_evidence(result, Path(destination),
+                              include_photos=include == QMessageBox.StandardButton.Yes,
+                              viewport_png=screenshot), "Evidence archive exported.")
+
+    def start_export(self, operation, success_message):
+        if self.busy():
+            return
+        self.export_worker = ExportWorker(operation, success_message)
+        self.export_worker.successful.connect(self.status.setText)
+        self.export_worker.unsuccessful.connect(self.export_failed)
+        self.export_worker.finished.connect(self.export_finished)
+        self.status.setText("Exporting validated data…")
+        self.update_actions()
+        self.export_worker.start()
+
+    def export_failed(self, failure):
+        kind, message, traceback = failure
+        self.status.setText("Export failed. Existing project data is unchanged. Check the destination and diagnostics.")
+        self.diagnostics.appendPlainText(f"{kind}: {message}\n{traceback}")
+
+    def export_finished(self):
+        self.export_worker.deleteLater()
+        self.export_worker = None
+        self.update_actions()
 
     def closeEvent(self, event):
-        if self.worker is not None or self.runtime_worker is not None:
+        if self.export_worker is not None:
+            self.status.setText("Export is finishing atomically. Close the window when it completes.")
+            event.ignore()
+        elif self.worker is not None or self.runtime_worker is not None:
             self.cancel()
             event.ignore()
         else:
