@@ -482,7 +482,8 @@ class EmpiricalWindow(QMainWindow):
             item = self.photos.item(index)
             if item.data(Qt.ItemDataRole.UserRole) == photo_id:
                 base = item.data(Qt.ItemDataRole.UserRole + 1)
-                item.setText(f"{base}\n{state}")
+                suffix = " · Warning" if state == "Included in reconstruction" and message else ""
+                item.setText(f"{base}\n{state}{suffix}")
                 item.setToolTip(message or state)
                 break
 
@@ -845,7 +846,8 @@ class EmpiricalWindow(QMainWindow):
             meta = failed.metadata
             self.execution_label.setText(f"Latest attempt: {self.state.value} · {meta['duration_seconds']:.1f} s · "
                                          f"{len(meta['diagnostics']['warnings'])} warnings. "
-                                         + ("Viewport shows an earlier validated result." if self.active_result else "No validated geometry produced."))
+                                         + ("Viewport shows an earlier validated result." if self.active_result else "No validated geometry produced.")
+                                         + "\n" + explain_failure(kind, message))
         self.diagnostics.appendPlainText(f"Current execution {self.current_attempt}: {kind}: {message}\n{traceback}")
         self.status.setText(explain_failure(kind, message))
         self.execution_label.setToolTip(message)

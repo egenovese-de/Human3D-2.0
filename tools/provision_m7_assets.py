@@ -82,11 +82,24 @@ def provision_native(destination, *, notify=lambda message: None, cancel=lambda:
                         raise ValueError(f"Native target hash mismatch: {name}")
                     path = native / relative
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(data)
+                    atomic_verified_write(path, data)
     if cancel():
         raise InterruptedError("Setup cancelled")
-    (destination / "native-registry.json").write_bytes(canonical)
+    atomic_verified_write(destination / "native-registry.json", canonical)
     print(f"Verified {len(doc['files'])} pinned G1 morph targets.")
+
+
+def atomic_verified_write(path, data):
+    """Publish a fully verified member without exposing a partial destination."""
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(data)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def download(path, url, size, digest, *, notify=lambda message: None, cancel=lambda: False):

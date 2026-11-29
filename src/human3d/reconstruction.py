@@ -139,7 +139,9 @@ class Execution:
     def photo(self, photo_id, status, *, completed=None, total=None, message=""):
         previous = self.diagnostics.photographs.get(photo_id, {})
         transitions = previous.get("transitions", [])
-        record = {"status": status, "message": message, "transitions": transitions + [
+        record = {"status": status, "message": message,
+                  "warnings": previous.get("warnings", []) + ([message] if status == "Warning" else []),
+                  "transitions": transitions + [
             {"status": status, "message": message, "elapsed": perf_counter() - self.started}]}
         self.diagnostics.photographs[photo_id] = record
         self.notify(Progress(self.active[-1][0] if self.active else "Photographic observations",
@@ -446,10 +448,12 @@ class M6Engine:
             diagnostics.metrics["analyzed_photos"] = analyzed
         with execution.stage("Register views and fit canonical anatomy"):
             evidence = session.shared_evidence()
+            view_ids = {view.ref.photo_id for view in evidence.views}
             for key, reason in evidence.unresolved:
                 prior = diagnostics.photographs.get(key, {})
                 if prior.get("status") != "Failed":
-                    execution.photo(key, "Excluded", message=reason.replace("_", " "))
+                    execution.photo(key, "Warning" if key in view_ids else "Excluded",
+                                    message=reason.replace("_", " "))
             for view in evidence.views:
                 execution.photo(view.ref.photo_id, "Registering")
             names = {photo.id: photo.name for photo in photos}
@@ -458,12 +462,17 @@ class M6Engine:
             body, shared = self.fit_canonical(session, request, execution, body, evidence)
             registrations = diagnostics.metrics.get("experimental_registration_sources", shared.alignments)
             exclusions = diagnostics.metrics.get("experimental_registration_exclusions", {})
+            from .fusion import REGIONS
             for view in evidence.views:
                 key = view.ref.photo_id
+                missing = sorted(set(REGIONS) - set(view.observed_regions))
+                if missing:
+                    execution.photo(key, "Warning", message="Limited landmark evidence: " + ", ".join(missing))
                 if key in registrations:
                     execution.photo(key, "Registered")
+                notes = diagnostics.photographs.get(key, {}).get("warnings", [])
                 execution.photo(key, "Included in reconstruction" if key in shared.scores else "Excluded",
-                                message="" if key in shared.scores else exclusions.get(key, "Not admitted by canonical fitting"))
+                                message="; ".join(notes) if key in shared.scores else exclusions.get(key, "Not admitted by canonical fitting"))
             diagnostics.metrics["excluded_photos"] = len(request.photos.photos) - len(shared.scores)
             from .fusion import REGIONS
 

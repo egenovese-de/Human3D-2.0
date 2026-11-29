@@ -36,3 +36,65 @@ class RuntimeFeedbackTests(unittest.TestCase):
             self.assertTrue(writable_project(directory))
             self.assertFalse(writable_project(Path(directory) / "absent"))
         self.assertGreaterEqual(ResourceSampler().sample()[0], 0)
+
+
+class ActivityTests(unittest.TestCase):
+    def test_stall_policy_is_conservative(self):
+        from human3d.runtime_feedback import processing_activity
+        self.assertIn("Processing active", processing_activity(1, 1, 0))
+        self.assertIn("checkpoints remain active", processing_activity(200, 1, 0))
+        self.assertIn("Not a confirmed stall", processing_activity(200, 200, 80))
+        self.assertIn("Not a confirmed stall", processing_activity(200, 200, None))
+        self.assertIn("Possible stall", processing_activity(200, 200, .2))
+        self.assertIn("safe checkpoint", processing_activity(200, 200, .2, True))
+
+    def test_warning_survives_inclusion(self):
+        diagnostics = Diagnostics("rev", "m6")
+        execution = Execution(diagnostics, Event(), lambda event: None, "attempt")
+        execution.photo("p", "Warning", message="Limited landmarks")
+        execution.photo("p", "Included in reconstruction", message="Limited landmarks")
+        self.assertEqual(diagnostics.photographs["p"]["warnings"], ["Limited landmarks"])
+        self.assertEqual(diagnostics.photographs["p"]["status"], "Included in reconstruction")
+
+
+class ProvisionRecoveryTests(unittest.TestCase):
+    def test_interrupted_download_preserves_previous_asset_and_retries(self):
+        from hashlib import sha256
+        from io import BytesIO
+        from runpy import run_path
+        from unittest.mock import patch
+        script = Path(__file__).resolve().parents[1] / "tools" / "provision_m7_assets.py"
+        download = run_path(str(script))["download"]
+        data = b"x" * (2 * 1024 * 1024)
+        digest = sha256(data).hexdigest()
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "asset"
+            path.write_bytes(b"previous")
+            cancel = Event()
+            with patch.dict(download.__globals__, {"urlopen": lambda *a, **k: BytesIO(data)}):
+                with self.assertRaises(InterruptedError):
+                    download(path, "fixture", len(data), digest, notify=lambda _: cancel.set(), cancel=cancel.is_set)
+                self.assertEqual(path.read_bytes(), b"previous")
+                self.assertEqual(list(Path(directory).iterdir()), [path])
+                cancel.clear()
+                download(path, "fixture", len(data), digest, cancel=cancel.is_set)
+            self.assertEqual(path.read_bytes(), data)
+            with patch.dict(download.__globals__, {"urlopen": lambda *a, **k: self.fail("Network used for verified asset")}):
+                download(path, "fixture", len(data), digest)
+            self.assertEqual(list(Path(directory).iterdir()), [path])
+
+    def test_bad_digest_never_replaces_destination(self):
+        from hashlib import sha256
+        from io import BytesIO
+        from runpy import run_path
+        from unittest.mock import patch
+        script = Path(__file__).resolve().parents[1] / "tools" / "provision_m7_assets.py"
+        download = run_path(str(script))["download"]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "asset"
+            path.write_bytes(b"old")
+            with patch.dict(download.__globals__, {"urlopen": lambda *a, **k: BytesIO(b"bad")}):
+                with self.assertRaises(ValueError):
+                    download(path, "fixture", 3, sha256(b"new").hexdigest())
+            self.assertEqual(path.read_bytes(), b"old")
+            self.assertEqual(list(Path(directory).iterdir()), [path])

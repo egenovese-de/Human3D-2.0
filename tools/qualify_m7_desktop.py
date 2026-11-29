@@ -10,7 +10,7 @@ from urllib.request import urlopen
 from zipfile import ZipFile
 
 from PIL import Image
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -87,6 +87,11 @@ def qualify(assets, output, revision, *, geometry=False):
 
     def attempt(label, *, cancel=False, first=False, expect="complete"):
         start = perf_counter()
+        event_times = [start]
+        timer = QTimer()
+        timer.setInterval(100)
+        timer.timeout.connect(lambda: event_times.append(perf_counter()))
+        timer.start()
         window.actions["Generate 3D"].trigger()
         assert window.worker is not None
         window.worker.progress.connect(lambda event: stages_seen.append(event.stage))
@@ -104,12 +109,17 @@ def qualify(assets, output, revision, *, geometry=False):
             if perf_counter() - start > 600:
                 window.cancel()
                 raise RuntimeError(f"Timed out: {label}")
+        timer.stop()
+        event_times.append(perf_counter())
         record = window.service.results(include_failures=True)[0]
         assert record.metadata["status"] == expect, record.metadata
         assert not list(window.service.attempts.glob(".attempt-*"))
         profile["attempts"].append({"scenario": label, "wall_seconds": perf_counter() - start,
                                     "peak_process_rss_bytes": peak_process_rss_bytes(),
                                     "project_bytes": sum(p.stat().st_size for p in (runtime / "project").rglob("*") if p.is_file()),
+                                    "gui_timer_max_gap_seconds": max(b - a for a, b in zip(event_times, event_times[1:])),
+                                    "gui_timer_ticks": len(event_times) - 2,
+                                    "viewport": window.viewport_metrics(),
                                     "metadata": record.metadata})
         print(f"{label}: {record.metadata['status']} in {perf_counter() - start:.2f} s", flush=True)
         return record
@@ -126,6 +136,7 @@ def qualify(assets, output, revision, *, geometry=False):
     single = attempt("A single frontal", first=True)
     assert window.active_result.id == single.id and window.canvas is not None
     assert window.actions["Export 3D"].isEnabled()
+    assert "current validated asset available" in window.export_status.text()
     assert window.planned_stages and window.passed_milestones == set(window.planned_stages)
     assert (screenshots / "04b-provisional.png").is_file()
     assert single.metadata["diagnostics"]["photographs"]
@@ -153,6 +164,7 @@ def qualify(assets, output, revision, *, geometry=False):
     profile["additional_import_seconds"] = perf_counter() - start
     assert window.active_result.id == single.id
     assert not window.actions["Export 3D"].isEnabled()
+    assert "historical asset only" in window.export_status.text()
     click_target(2)
     assert "TARGET" in window.photos.item(2).text()
     shot("03-target-selected")
@@ -264,6 +276,7 @@ def qualify(assets, output, revision, *, geometry=False):
     assert window.state == State.FAILED
     assert window.active_result is None
     assert not window.actions["Export 3D"].isEnabled()
+    assert "no validated asset" in window.export_status.text()
     shot("18-reconstruction-failed")
     window.close()
     (output / "readiness-qualification.json").write_text(json.dumps({

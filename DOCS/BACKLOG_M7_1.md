@@ -36,3 +36,7 @@ Physical Windows 11 client/real-photo testing remains outside the automated back
 - [Linux artifact](https://github.com/egenovese-de/Human3D-2.0/actions/runs/46284859266/artifacts/15319133976).
 
 The paired performance measurements are not acceptance of the non-material-overhead requirement. Windows target-switch and Engine B timings increased substantially; investigation and repeat qualification remain required. See [qualification report](M7_1_QUALIFICATION_REPORT.md).
+
+## Residual remediation submitted
+
+Bounded UI refresh, viewport frame caching, vectorized projection presentation, atomic native asset writes, per-photo warning transitions, explicit export availability, native icon set and targeted regression tests. All residual task closures await qualification and review, particularly the comparative performance gate.
