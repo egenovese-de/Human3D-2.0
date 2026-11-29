@@ -15,7 +15,10 @@ from human3d.vision import MODEL_SHA256
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def provision(destination, *, experimental=True):
+def provision(destination, *, experimental=True, notify=lambda message: None, cancel=lambda: False):
+    def fetch(path, url, size, digest):
+        notify(f"Verifying {path.name}")
+        download(path, url, size, digest, notify=notify, cancel=cancel)
     expected = ASSETS | MORPH_ASSETS | TORSO_ASSETS
     found = {}
     for manifest in (ROOT / "DOCS" / "manifests").glob("makehuman*.json"):
@@ -32,17 +35,18 @@ def provision(destination, *, experimental=True):
         raise ValueError("Pose model manifest does not match the application.")
     assets = destination / "makehuman"
     for name, (url, size) in found.items():
-        download(assets / name, url, size, expected[name])
-    download(destination / "pose.task", model["url"], model["bytes"], MODEL_SHA256)
+        fetch(assets / name, url, size, expected[name])
+    fetch(destination / "pose.task", model["url"], model["bytes"], MODEL_SHA256)
     report = verify_assets(destination / "pose.task", assets)
     if report["status"] != "PASS":
         raise ValueError(json.dumps(report))
     print(f"Verified {len(report['assets'])} runtime assets.")
     if experimental:
-        provision_native(destination)
+        provision_native(destination, notify=notify, cancel=cancel)
 
 
-def provision_native(destination):
+def provision_native(destination, *, notify=lambda message: None, cancel=lambda: False):
+    destination.mkdir(parents=True, exist_ok=True)
     registry = ROOT / "DOCS/manifests/m7-g1-native.json"
     # Git may expand canonical text to CRLF in an existing Windows checkout.
     canonical = registry.read_bytes().replace(b"\r\n", b"\n")
@@ -60,9 +64,13 @@ def provision_native(destination):
     if needed:
         with TemporaryDirectory(dir=destination) as scratch:
             archive_path = Path(scratch) / "makehuman.zip"
-            download(archive_path, archive["url"], archive["bytes"], archive["sha256"])
+            download(archive_path, archive["url"], archive["bytes"], archive["sha256"], notify=notify, cancel=cancel)
             with ZipFile(archive_path) as bundle:
-                for name, digest, size in needed:
+                for index, (name, digest, size) in enumerate(needed, 1):
+                    if cancel():
+                        raise InterruptedError("Setup cancelled")
+                    if index == 1 or index % 25 == 0:
+                        notify(f"Installing native targets: {index}/{len(needed)}")
                     relative = Path(name)
                     if relative.is_absolute() or ".." in relative.parts or relative.suffix != ".target":
                         raise ValueError("Unexpected native registry path.")
@@ -75,25 +83,46 @@ def provision_native(destination):
                     path = native / relative
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(data)
+    if cancel():
+        raise InterruptedError("Setup cancelled")
     (destination / "native-registry.json").write_bytes(canonical)
     print(f"Verified {len(doc['files'])} pinned G1 morph targets.")
 
 
-def download(path, url, size, digest):
+def download(path, url, size, digest, *, notify=lambda message: None, cancel=lambda: False):
+    if cancel():
+        raise InterruptedError("Setup cancelled")
     if path.is_file() and path.stat().st_size == size and sha256(path.read_bytes()).hexdigest() == digest:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with urlopen(url, timeout=60) as response:
-        data = response.read(size + 1)
-    if len(data) != size or sha256(data).hexdigest() != digest:
-        raise ValueError(f"Download verification failed for {path.name}.")
-    with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
-        temporary = Path(handle.name)
-        handle.write(data)
+    temporary = None
     try:
+        checksum, received, last = sha256(), 0, 0
+        with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            with urlopen(url, timeout=60) as response:
+                while True:
+                    if cancel():
+                        raise InterruptedError("Setup cancelled")
+                    block = response.read(min(256 * 1024, size + 1 - received))
+                    if not block:
+                        break
+                    received += len(block)
+                    if received > size:
+                        raise ValueError(f"Download too large: {path.name}")
+                    checksum.update(block)
+                    handle.write(block)
+                    if received - last >= 1024 * 1024 or received == size:
+                        notify(f"Downloading {path.name}: {received}/{size} bytes")
+                        last = received
+        if received != size or checksum.hexdigest() != digest:
+            raise ValueError(f"Download verification failed for {path.name}.")
+        if cancel():
+            raise InterruptedError("Setup cancelled")
         os.replace(temporary, path)
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

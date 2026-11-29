@@ -63,6 +63,11 @@ def qualify(assets, output, revision, *, geometry=False):
     window.show()
     QTest.qWaitForWindowExposed(window, 5000)
     app.processEvents()
+    while window.runtime_worker is not None:
+        app.processEvents()
+        sleep(.025)
+        if perf_counter() - started > 120:
+            raise RuntimeError("Runtime readiness timed out")
     startup = perf_counter() - started
     profile = {"qt_platform": app.platformName(), "startup_seconds_to_show": startup,
                "fixture_commit": FIXTURE_COMMIT, "attempts": []}
@@ -90,6 +95,8 @@ def qualify(assets, output, revision, *, geometry=False):
             sleep(.025)
             if first and not (screenshots / "04-reconstructing.png").exists() and stages_seen:
                 shot("04-reconstructing")
+            if first and window.canvas is not None and window.active_result is None and not (screenshots / "04b-provisional.png").exists():
+                shot("04b-provisional")
             if perf_counter() - start > 600:
                 window.cancel()
                 raise RuntimeError(f"Timed out: {label}")
@@ -179,6 +186,11 @@ def qualify(assets, output, revision, *, geometry=False):
     QTest.qWaitForWindowExposed(window, 5000)
     app.processEvents()
     profile["warm_reopen_seconds_to_show"] = perf_counter() - start
+    while window.runtime_worker is not None:
+        app.processEvents()
+        sleep(.025)
+        if perf_counter() - start > 120:
+            raise RuntimeError("Reopen readiness timed out")
     assert window.active_result.id == partial.id
     target = next(name for name in retry.metadata["artifacts"] if name.startswith("target.usd"))
     canonical = next(name for name in retry.metadata["artifacts"] if name.startswith("canonical.usd"))
