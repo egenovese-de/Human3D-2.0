@@ -33,3 +33,7 @@ Current export requires matching project, reference set, target, engine, garment
 - The paired benchmark reports one session per revision and cumulative process peak memory; it does not establish statistical equivalence or physical-workstation latency.
 
 See the [backlog](BACKLOG_M7_1.md) and [qualification report](M7_1_QUALIFICATION_REPORT.md).
+
+## Residual implementation update
+
+Optimized application candidate `a64089b9b4fc83408565cdb75462930e260aad20`: the empirical viewport uses a one-frame device-scale-aware cache for immutable snapshots, stable batched projection, direct face-index arrays and measured cache/raster counters. The existing interactive BodyPreview defaults to uncached rendering. Time display updates at one-second intervals, resource monitoring at two-second intervals; stage and photo events remain authoritative and cancellation updates immediately. No GPU dependency or geometry optimizer change. Native resource files and registry are published by atomic replace after verification. Per-photo warnings are retained across subsequent statuses and explain unavailable anatomical regions; export availability is explicitly separated into current, historical and unavailable. Native Qt toolbar icons preserve labels and Generate 3D hierarchy. New regression tests and shared counterbalanced benchmark are referenced in the qualification report. The actual candidate's performance and delivery gates must pass before promotion.

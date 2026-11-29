@@ -89,3 +89,22 @@ The intermediate paired run also shows Windows +23.4% target switch A and +42.7%
 ### Decision
 
 Candidate 0.3.0a8 is suitable for functional empirical testing on the lead's workstation, with the above caveat. The full backlog is not closed: see updated task-level acceptance and residual coverage. No geometry algorithm changes or automatic merge. The exact application build remains pinned to `40a47ab9c9d2d4aa5001b9f3ffbcba5505ae8c87`.
+
+## Residual optimization checkpoint — a64089b9b4fc83408565cdb75462930e260aad20
+
+The previous paired CI exposed material slowdown (up to +36.5% in final Windows cached-target B). The optimized candidate caches immutable viewport frames keyed by viewport dimensions, device pixel ratio, camera, mode and geometry identity. It vectorizes screen projection, retains stable depth ordering, avoids redundant face-to-dictionary conversion, throttles clock/monitor updates, and records viewport requests, actual renders, cache hits, render duration and GUI timer gaps. No anatomical fitting, rig, topology or USD export code changed; the reconstruction diff is diagnostic only. Atomic verified native-member publication and explicit export summary, warning transitions and native toolbar icons address residual UX tasks.
+
+| Verified test | Windows | Ubuntu |
+|---|---|---|
+| Regression | 103/103 (12.841 s) | 103/103 (3.893 s) |
+| Clean installed wheel native smoke and regression | PASS; 103/103 (8.572 s) | N/A |
+| Interrupted download preserves old asset and retries | PASS | PASS |
+| Bad digest never replaces destination | PASS | PASS |
+| Conservative activity classification | PASS | PASS |
+| Warning survives inclusion | PASS | PASS |
+| Actual Qt camera interaction and cache invalidation | PASS | PASS |
+| Actual Qt synthetic reference scenario step | PASS | PASS |
+
+Required Checks: [46287151680](https://github.com/egenovese-de/Human3D-2.0/actions/runs/46287151680). Empirical CI: [46287151686](https://github.com/egenovese-de/Human3D-2.0/actions/runs/46287151686). At this checkpoint the new benchmark is running on both runners. No new performance delta, final artifact, high-DPI, upgrade or Blender pass is claimed until the relevant steps and outputs are reviewed. A separate local NumPy controlled comparison of 13,378 quads gave maximum screen-coordinate difference 1.137e-13 pixels and identical stable order for tied body/garment depths. This is a projection arithmetic control, not a physical-workstation benchmark.
+
+The shared benchmark compares M7, prior M7.1, and optimized M7.1 twice on each runner using identical harness, fixture files, interpreter, assets and scenario sequence; order is reversed within each runner. Report wall/worker times, GUI timer gaps, peak process memory, and rendering counters. The engineering time budget is provisional (10%/1s full reconstruction, 15%/1s cached target); it is not an approved SLA. Review memory separately against a proposed non-material growth threshold of max(32 MiB, 10% of baseline peak RSS). Timing measurements do not eliminate runner scheduling variability. Final acceptance remains OPEN pending the comparative evidence and final delivery gates.
