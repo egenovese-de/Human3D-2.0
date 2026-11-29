@@ -31,3 +31,5 @@ No geometry algorithm redesign, new model, merge, or real-photo accuracy claim. 
 - [Candidate desktop, paired benchmark and delivery](https://github.com/egenovese-de/Human3D-2.0/actions/runs/46284859266)
 - [Candidate required checks](https://github.com/egenovese-de/Human3D-2.0/actions/runs/46284859231)
 - [Earlier passing M7.1 revision](https://github.com/egenovese-de/Human3D-2.0/actions/runs/46283561737)
+
+Required Checks run 46284859231: PASS (98/98 on Windows and Ubuntu, clean Windows wheel installation and regression PASS, security/release boundary PASS). The complete empirical delivery gate remains open; the prior passing revision is not a substitute for it.
