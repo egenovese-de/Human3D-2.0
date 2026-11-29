@@ -124,6 +124,7 @@ def qualify(assets, output, revision, *, geometry=False):
         print(f"{label}: {record.metadata['status']} in {perf_counter() - start:.2f} s", flush=True)
         return record
 
+    assert all(not action.icon().isNull() for action in window.actions.values())
     shot("01-initial")
     window.attach(runtime / "project", create=True)
     shot("01b-empty-project")
@@ -139,6 +140,8 @@ def qualify(assets, output, revision, *, geometry=False):
     assert "current validated asset available" in window.export_status.text()
     assert window.planned_stages and window.passed_milestones == set(window.planned_stages)
     assert (screenshots / "04b-provisional.png").is_file()
+    assert window.viewport_metrics()["renders"] > 0
+    assert window.viewport_metrics()["cache_hits"] > 0
     assert single.metadata["diagnostics"]["photographs"]
     shot("05b-export-ready")
     shot("05-preview")
@@ -149,7 +152,10 @@ def qualify(assets, output, revision, *, geometry=False):
     window.style.setCurrentText("Textured")
     shot("07-target-pose")
     window.compare_toggle.setChecked(True)
+    assert window.comparison_panel.isVisible()
+    window.comparison.set_opacity(30)
     shot("08-comparison")
+    window.comparison.set_opacity(65)
     window.diagnostics_toggle.setChecked(True)
     shot("09-diagnostics")
     window.engine.showPopup()

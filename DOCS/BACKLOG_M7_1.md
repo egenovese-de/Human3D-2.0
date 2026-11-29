@@ -40,3 +40,7 @@ The paired performance measurements are not acceptance of the non-material-overh
 ## Residual remediation submitted
 
 Bounded UI refresh, viewport frame caching, vectorized projection presentation, atomic native asset writes, per-photo warning transitions, explicit export availability, native icon set and targeted regression tests. All residual task closures await qualification and review, particularly the comparative performance gate.
+
+### Benchmark acceptance protocol
+
+The new shared harness uses the same interpreter, photos, assets, Qt event pump and workload across M7, prior M7.1, and optimized M7.1. Each runner executes all three twice in reverse order. It records wall/worker time, stage metrics, peak RSS, UI timer gaps and viewport cache counts. Proposed engineering budget (not an approved SLA): full reconstruction <=10% or 1s over M7, cached target <=15% or 1s (larger allowance). Failing this budget leaves acceptance OPEN even if CI succeeds. No physical Windows 11 performance inference.

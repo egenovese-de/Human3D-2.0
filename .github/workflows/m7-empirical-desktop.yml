@@ -15,7 +15,7 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, windows-2022]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 90
     env:
       OPENBLAS_NUM_THREADS: "1"
       OMP_NUM_THREADS: "1"
@@ -68,12 +68,12 @@ jobs:
           "$exe" tools/qualify_m7_registration.py "$assets" qualification/g3-registration.json
           "$exe" -u tools/qualify_m7_desktop.py --assets "$assets" --output qualification --geometry 2>&1 | tee qualification/session.log
       - if: github.ref == 'refs/heads/development/m7.1'
-        name: Paired baseline benchmark using the same runner and pinned assets
+        name: Counterbalanced identical-harness benchmark (M7, prior M7.1, optimized)
         shell: bash
         run: |
           set -o pipefail
-          baseline=2a91df9f8dcab0279981e90a2a77c7ce7976bea9
-          git worktree add --detach ../m7-baseline "$baseline"
+          git worktree add --detach ../m7-baseline 2a91df9f8dcab0279981e90a2a77c7ce7976bea9
+          git worktree add --detach ../m71-prior 40a47ab9c9d2d4aa5001b9f3ffbcba5505ae8c87
           if [ "$RUNNER_OS" = Windows ]; then
             extracted="$(cygpath -u "$M7_EXTRACTED")"
             exe="$extracted/.venv/Scripts/python.exe"
@@ -83,10 +83,7 @@ jobs:
             assets=local-data/m7-runtime
             export QT_QPA_PLATFORM=offscreen
           fi
-          baseline_src="$(cd ../m7-baseline && pwd)/src"
-          if [ "$RUNNER_OS" = Windows ]; then baseline_src="$(cygpath -w "$baseline_src")"; fi
-          PYTHONPATH="$baseline_src" "$exe" -u ../m7-baseline/tools/qualify_m7_desktop.py --assets "$assets" --output baseline-qualification --geometry --revision "$baseline" 2>&1 | tee baseline-session.log
-          "$exe" tools/compare_m7_1_profiles.py baseline-qualification/qualification.json qualification/qualification.json qualification/performance-comparison.json
+          "$exe" -u tools/benchmark_m7_1.py --source . --baseline ../m7-baseline --prior ../m71-prior --assets "$assets" --fixtures qualification/work/fixtures --output qualification/benchmark --revision "$GITHUB_SHA" 2>&1 | tee qualification/benchmark.log
       - if: github.ref == 'refs/heads/development/m7.1'
         name: High-DPI actual desktop smoke
         shell: bash
@@ -164,13 +161,13 @@ jobs:
             qualification/session.log
             qualification/qualification.json
             qualification/readiness-qualification.json
-            qualification/performance-comparison.json
+            qualification/benchmark/comparison.json
+            qualification/benchmark/*/profile.json
+            qualification/benchmark.log
             qualification/dpi/high-dpi.*
             qualification/upgrade.json
             upgrade-install/local-data/upgrade-launch.png
             upgrade-install/local-data/m7-setup.log
-            baseline-qualification/qualification.json
-            baseline-session.log
             qualification/g3-registration.json
             qualification/screenshots/*.png
             qualification/blender/blender-roundtrip.json
