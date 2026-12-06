@@ -6,9 +6,8 @@ from scipy.spatial import cKDTree
 class TriangleSurface:
     """Prune exact point-to-triangle search with enclosing centroid spheres."""
 
-    def __init__(self, vertices, faces, *, labels=None):
+    def __init__(self, vertices, faces):
         self.triangles = vertices[faces]
-        self.labels = labels
         self.vertices = cKDTree(vertices[np.unique(faces)])
         self.centers = self.triangles.mean(axis=1)
         self.tree = cKDTree(self.centers)
@@ -81,3 +80,26 @@ def vertex_observation_weights(vertices, faces):
         np.add.at(vertex_normals,corner,normals)
         np.add.at(weight,corner,np.linalg.norm(normals,axis=1)/6)
     return weight,vertex_normals/np.maximum(np.linalg.norm(vertex_normals,axis=1)[:,None],1e-14)
+
+
+def extend_to_locators(base, deformed, observed, locators, *, neighbors=24):
+    """Transport internal joint locators by the locally fitted surface motion."""
+    missing = np.setdiff1d(locators,observed)
+    moved = deformed.copy()
+    if not len(missing):
+        return moved
+    if not len(observed) or neighbors<1:
+        raise ValueError("Locator transport requires observed surface vertices.")
+    count = min(neighbors,len(observed))
+    distance,indices = cKDTree(base[observed]).query(base[missing],k=np.arange(1,count+1))
+    indices = observed[indices]
+    scale = np.maximum(distance[:,-1:],1e-8)
+    offset = (base[indices]-base[missing,None])/scale[:,:,None]
+    design = np.concatenate((np.ones(offset.shape[:2]+(1,)),offset),axis=2)
+    weights = 1/(.12+(distance/scale)**2)
+    lhs = design.transpose(0,2,1) @ (weights[:,:,None]*design)
+    lhs += .002*np.eye(4)[None]*np.array([0,1,1,1])
+    delta = deformed[indices]-base[indices]
+    rhs = design.transpose(0,2,1) @ (weights[:,:,None]*delta)
+    moved[missing] = base[missing]+np.linalg.solve(lhs,rhs)[:,0]
+    return moved

@@ -41,3 +41,16 @@ blender -b -t 2 --python-exit-code 1 --python tools/m8/score_recovery.py -- resu
 ```
 
 The two R1 tessellations split existing triangles. Both preserve the continuous piecewise-linear surface and retain the original vertices. The exact lane reuses guarded R0. The barycentric lane uses observations at original face interiors. The estimated lane sees the subdivided surface and queries actual closest points. The restricted lane additionally uses region overlap, normals and approximate reciprocal checks against current destination vertices. All estimates use area-weighted robust offsets and iterative sparse regularization. Original anatomical thresholds and invalid measurements are enforced per fixture.
+
+### R1 correction experiments
+
+Global backtracking stopped in the combined case when a small posterior midline region introduced transverse pairs. A second lane adds area-sampled reverse observations anchored to destination triangles, regularizes the shared sparse system, and retracts updates only near faces implicated in confirmed collisions. All proposals still pass the original structural validator. Transporting internal joint locators by local affine fits to nearby surface motion changes the rebind and measurement frames without changing a single body vertex. Exact-path comparisons retain the original oracle locators.
+
+The old posterior compartment clips each slice at the depth of the projected hip frame. The recovered convention uses the midpoint of the observed section's front-to-back range for the posterior cut. The sagittal and longitudinal guide definitions stay fixed. Benchmarks report both dividers so the geometric quantity and its sensitivity to inferred joint depth are visible. A translation-of-origin test verifies that moving the depth origin within the same closed section does not alter area under the recovered convention.
+
+```bash
+python tools/m8/recover_remesh.py frozen.json results/r0/combined.npz results/r1-corrected/combined-midpoint \
+  --iterations 4 --section-depth --correct-from results/r1/combined-midpoint.npz
+python tools/m8/recover_remesh.py frozen.json results/r0/abdomen.npz results/r1-replay/abdomen-midpoint \
+  --section-depth --rebind-from results/r1/abdomen-midpoint.npz
+```

@@ -103,6 +103,16 @@ class RecoveryMeasurements(unittest.TestCase):
         self.check_analytical(report["volume"],9.375)
         self.assertAlmostEqual(abs(enclosed_volume(points,faces)),10)
 
+    def test_section_midrange_is_independent_of_depth_origin(self):
+        polygon=np.array([[-1,-1],[1,-1],[1,1],[-1,1]],dtype=float)
+        vertices,faces=extrusion(polygon,polygon)
+        for shift in (-.4,.4):
+            points=vertices+[0,0,shift]
+            with self.subTest(shift=shift):
+                row=measure_section(points,faces,1,tolerance=1e-6,quadrant=(1,-1),
+                                    depth_divider="section_midrange")
+                self.assertAlmostEqual(row["area"],1.)
+
 
 class RecoverySolver(unittest.TestCase):
     def test_regularized_constant_and_missing_anchor(self):
@@ -125,3 +135,12 @@ class TriangleCorrespondence(unittest.TestCase):
         np.testing.assert_allclose(targets,[[.6,.6,0],[0,3,0]],atol=1e-10)
         np.testing.assert_allclose(np.einsum("ij,ijk->ik",bary,vertices[faces[ids]]),targets)
         np.testing.assert_allclose(dist,[1,1])
+
+    def test_internal_locators_follow_affine_surface_motion(self):
+        from human3d.regional_xp.surface_correspondence import extend_to_locators
+        base=np.array([[0,0,0],[1,0,0],[0,1,0],[0,0,1],[.2,.3,.2]])
+        shifted=base.copy()
+        shifted[:4]+=np.array([.1,.2,-.12])+base[:4]*.1
+        result=extend_to_locators(base,shifted,np.arange(4),np.array([4]))
+        np.testing.assert_array_equal(result[:4],shifted[:4])
+        np.testing.assert_allclose(result[4],base[4]*1.1+[.1,.2,-.12],atol=.001)

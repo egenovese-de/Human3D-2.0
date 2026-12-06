@@ -29,7 +29,8 @@ def enclosed_volume(vertices, faces):
     return float(np.einsum("ij,ij->i",a,np.cross(b,c)).sum()/6)
 
 
-def measure_section(local, faces, level, *, tolerance, quadrant=(0,0), seeds=None):
+def measure_section(local, faces, level, *, tolerance, quadrant=(0,0), seeds=None,
+                    depth_divider="landmark"):
     """Measure all material contours or shells selected by anatomical seeds."""
     loops = section_loops(local,faces,level,tolerance)
     if not loops:
@@ -41,9 +42,13 @@ def measure_section(local, faces, level, *, tolerance, quadrant=(0,0), seeds=Non
     else:
         roots = {i for seed in seeds for i,p in enumerate(loops) if not parents[i] and contains(p,seed)}
         selected = roots | {i for i, stack in enumerate(parents) if roots.intersection(stack)}
+    depth_origin = 0.
+    if selected and quadrant[1] and depth_divider=="section_midrange":
+        z = np.concatenate([loops[i][:,1] for i in selected if not parents[i]])
+        depth_origin = (z.min()+z.max())/2
     total, perimeter, clipped = 0., 0., []
     for i in sorted(selected):
-        polygon = loops[i]
+        polygon = loops[i]-[0.,depth_origin]
         sign = (-1)**len(parents[i])
         for axis, side in enumerate(quadrant):
             polygon = clip(polygon,axis,side)
@@ -58,7 +63,8 @@ def measure_section(local, faces, level, *, tolerance, quadrant=(0,0), seeds=Non
             "contours":len(clipped), "holes":sum(len(parents[i])%2 for i in selected)}
 
 
-def measure_compartment(vertices, faces, region, *, intervals=64, seeds=None):
+def measure_compartment(vertices, faces, region, *, intervals=64, seeds=None,
+                        depth_divider="landmark"):
     """Numerically integrate a landmark-bounded geometric compartment.
 
     Closure of the complete source is verified before reporting volume. For
@@ -71,7 +77,7 @@ def measure_compartment(vertices, faces, region, *, intervals=64, seeds=None):
     for fraction in np.linspace(0,1,intervals+1):
         anchors = seeds(fraction) if seeds is not None else None
         rows.append(measure_section(local,faces,fraction*length,tolerance=tolerance,
-                                    quadrant=region.quadrant,seeds=anchors))
+                                    quadrant=region.quadrant,seeds=anchors,depth_divider=depth_divider))
     watertight = closed_oriented(vertices,faces)
     result = {"sections":rows,"length":float(length),"oriented_boundary":watertight,"volume":None,
               "integration_delta":None,"status":"unavailable"}
@@ -85,7 +91,7 @@ def measure_compartment(vertices, faces, region, *, intervals=64, seeds=None):
     return result
 
 
-def pelvic_compartments(vertices, faces, guides, *, intervals=64):
+def pelvic_compartments(vertices, faces, guides, *, intervals=64, depth_divider="landmark"):
     """Measure a pelvis slab and its two posterior portions across leg branching."""
     from .measure import Region
 
@@ -111,5 +117,6 @@ def pelvic_compartments(vertices, faces, guides, *, intervals=64):
                 seeds.append(position[[0,2]])
         return seeds
 
-    return {region.name:measure_compartment(vertices,faces,region,intervals=intervals,seeds=anchors)
+    return {region.name:measure_compartment(vertices,faces,region,intervals=intervals,seeds=anchors,
+                                            depth_divider=depth_divider)
             for region in regions}
