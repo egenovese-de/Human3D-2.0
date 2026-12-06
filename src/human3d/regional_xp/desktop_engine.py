@@ -32,6 +32,54 @@ FIT = "Fit anatomy with M8-R sparse solver"
 PUBLISH = "Store experimental mesh"
 
 
+def register_surface(session, target, assets, body, nominal, used, labels, xp, info, execution):
+    view = None
+    try:
+        current = session.read_observation(target.id)
+        if current is None or current[0].model_digest != MODEL_SHA256:
+            pose_model = assets / "pose.task"
+            if sha_file(pose_model) != MODEL_SHA256:
+                raise ValueError("The target pose model failed its integrity check.")
+            detector = PoseLandmarker(pose_model, segmentation=True)
+            detector.cancel_event = execution.cancel
+            if session.detect_photo(target.id, detector) is None:
+                execution.checkpoint()
+                raise ValueError("The target photo changed during observation.")
+        project = session.store.load()
+        observation = project.observation(target.id)
+        selected = replace(project, photos=PhotoSet((target,), target.id),
+                           observations=(observation,) if observation is not None else ())
+        evidence = fuse_observations(selected, session.observations)
+        rebound = body | {"rig": body["rig"] | {"joints": rebind_joints(body["rig"], nominal)}}
+        alignments, errors = refine_views(rebound, evidence, checkpoint=execution.checkpoint)
+        align = alignments.get(target.id)
+        if align is None:
+            raise ValueError(f"Photographic alignment unavailable: {errors}")
+        posed = geometry.pose(body, nominal, align, geometry.packed_skin(body))
+        torso = used[np.isin(labels[used], ("chest", "waist", "rib_cage", "abdomen", "upper_torso"))]
+        registered, axes, registration = geometry.register_xp(
+            xp, info["backend"], info["preprocessing"], align.camera, posed, torso)
+        registered = registered @ axes
+        view = next(item for item in evidence.views if item.ref.photo_id == target.id)
+        registration["method"] = "photo camera and XP crop"
+    except ValueError as error:
+        # The XP source can still be transferred when photo landmarks
+        # or previously cached observations cannot supply a camera.
+        source_low, source_high = np.min(xp, axis=0), np.max(xp, axis=0)
+        body_low, body_high = np.min(nominal[used], axis=0), np.max(nominal[used], axis=0)
+        source_height = source_high[1] - source_low[1]
+        if not source_height:
+            raise ValueError("XP has no height for registration.") from error
+        scale = (body_high[1] - body_low[1]) / source_height
+        oriented = xp * [-1, 1, 1]  # XP image right to frontal MakeHuman
+        registered = (oriented - (oriented.min(0) + oriented.max(0))/2) * scale + (body_low + body_high)/2
+        registration = {"method": "frontal bounding-box alignment", "relative_scale": float(scale),
+                        "photographic_alignment_error": str(error), "traceback": format_exc()}
+        execution.diagnostics.warnings.append(f"Using XP bounds for registration: {error}")
+        align = Alignment(Camera(0, 1, 0, 1), 0, {})
+    return registered, align, view, registration
+
+
 class RegionalXPEngine:
     single_target = True
     preserve_experimental_artifacts = True
@@ -91,53 +139,10 @@ class RegionalXPEngine:
             quads = np.asarray([[i for i, _ in face["corners"]] for face in body["mesh"]["faces"]
                                 if face["group"] == "body"])
             used = np.unique(quads)
-            initial = nominal
             labels = geometry.regions_for(body, nominal)
             execution.preview("Initial MakeHuman", nominal, quads)
-            view = None
-            try:
-                current = session.read_observation(target.id)
-                if current is None or current[0].model_digest != MODEL_SHA256:
-                    pose_model = self.assets / "pose.task"
-                    if sha_file(pose_model) != MODEL_SHA256:
-                        raise ValueError("The target pose model failed its integrity check.")
-                    detector = PoseLandmarker(pose_model, segmentation=True)
-                    detector.cancel_event = execution.cancel
-                    if session.detect_photo(target.id, detector) is None:
-                        execution.checkpoint()
-                        raise ValueError("The target photo changed during observation.")
-                project = session.store.load()
-                observation = project.observation(target.id)
-                selected = replace(project, photos=PhotoSet((target,), target.id),
-                                   observations=(observation,) if observation is not None else ())
-                evidence = fuse_observations(selected, session.observations)
-                rebound = body | {"rig": body["rig"] | {"joints": rebind_joints(body["rig"], nominal)}}
-                alignments, errors = refine_views(rebound, evidence, checkpoint=execution.checkpoint)
-                align = alignments.get(target.id)
-                if align is None:
-                    raise ValueError(f"Photographic alignment unavailable: {errors}")
-                posed = geometry.pose(body, nominal, align, geometry.packed_skin(body))
-                torso = used[np.isin(labels[used], ("chest", "waist", "rib_cage", "abdomen", "upper_torso"))]
-                registered, axes, registration = geometry.register_xp(
-                    xp, info["backend"], info["preprocessing"], align.camera, posed, torso)
-                registered = registered @ axes
-                view = next(item for item in evidence.views if item.ref.photo_id == target.id)
-                registration["method"] = "photo camera and XP crop"
-            except ValueError as error:
-                # The XP source can still be transferred when photo landmarks
-                # or previously cached observations cannot supply a camera.
-                source_low, source_high = np.min(xp, axis=0), np.max(xp, axis=0)
-                body_low, body_high = np.min(initial[used], axis=0), np.max(initial[used], axis=0)
-                source_height = source_high[1] - source_low[1]
-                if not source_height:
-                    raise ValueError("XP has no height for registration.") from error
-                scale = (body_high[1] - body_low[1]) / source_height
-                oriented = xp * [-1, 1, 1]  # XP image right to frontal MakeHuman
-                registered = (oriented - (oriented.min(0) + oriented.max(0))/2) * scale + (body_low + body_high)/2
-                registration = {"method": "frontal bounding-box alignment", "relative_scale": float(scale),
-                                "photographic_alignment_error": str(error), "traceback": format_exc()}
-                execution.diagnostics.warnings.append(f"Using XP bounds for registration: {error}")
-                align = Alignment(Camera(0, 1, 0, 1), 0, {})
+            registered, align, view, registration = register_surface(
+                session, target, self.assets, body, nominal, used, labels, xp, info, execution)
             report.update(registration=registration, target_camera=registration["method"],
                           target_pose="registered XP coordinates", fitted_xp_faces=len(faces))
             execution.diagnostics.metrics.update(report)

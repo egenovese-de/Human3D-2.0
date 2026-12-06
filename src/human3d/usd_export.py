@@ -7,10 +7,11 @@ from zipfile import ZipFile
 from math import isfinite
 import re
 
+import numpy as np
 from pxr import Gf, Sdf, Tf, Usd, UsdGeom, UsdShade, UsdSkel, UsdUtils, Vt
 
 from .frozen_body import deform_vertices
-from .native_rig import infer_support_plane, pose_transforms, skin_vertices, validate_rebind, validate_pose
+from .native_rig import _swing, infer_support_plane, pose_transforms, skin_vertices, validate_rebind, validate_pose
 from .garments import measure_clearance, measure_garment_contacts, posed_garment, verify_layers
 
 
@@ -114,6 +115,32 @@ def _bind_mesh(stage, path, vertices, faces, texcoords, skin, joint_indices, ske
     binding.CreateJointIndicesPrimvar(False, width).Set(indices)
     binding.CreateJointWeightsPrimvar(False, width).Set(weights)
     return mesh
+
+
+def export_wrapped_xp(destination, body, vertices, segments):
+    """Bind the wrapped XP skin at the reconstructed pose for Blender editing."""
+    mesh, rig = body["mesh"], body["rig"]
+    faces = [face["corners"] for face in mesh["faces"] if face["group"] == "body"]
+    ordered, paths = _joint_paths(rig["bones"])
+    bind = {}
+    for name in ordered:
+        head, tail = segments[name]
+        bind[name] = _matrix(_swing(np.array([0., 1., 0.]), tail - head), head)
+    stage = Usd.Stage.CreateNew(str(destination))
+    root = UsdSkel.Root.Define(stage, "/Human")
+    stage.SetDefaultPrim(root.GetPrim())
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
+    UsdGeom.SetStageMetersPerUnit(stage, .1)
+    skeleton = UsdSkel.Skeleton.Define(stage, "/Human/Rig")
+    skeleton.CreateJointsAttr(paths)
+    skeleton.CreateBindTransformsAttr(Vt.Matrix4dArray([bind[name] for name in ordered]))
+    skeleton.CreateRestTransformsAttr(Vt.Matrix4dArray([
+        bind[name] * bind[parent].GetInverse() if (parent := rig["bones"][name]["parent"]) else bind[name]
+        for name in ordered
+    ]))
+    _bind_mesh(stage, "/Human/Body", vertices, faces, mesh["texcoords"], rig["skin"],
+               {name: index for index, name in enumerate(ordered)}, skeleton.GetPath())
+    stage.GetRootLayer().Save()
 
 
 def export_body(destination: Path, body, fit, alignment, *, texture=None, roughness=0.65, garments=(), ground=False):

@@ -5,7 +5,7 @@ from time import perf_counter
 
 import numpy as np
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QColor, QPainter, QPolygonF, QPixmap
+from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF, QPixmap
 from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton, QSlider, QSpinBox, QVBoxLayout, QWidget
 
 from .frozen_body import deform_vertices
@@ -31,6 +31,7 @@ class MeshCanvas(QWidget):
         self.show_bootstrap = False
         self.mode = "Clay"
         self.garment = None
+        self.skeleton = None
         self.show_garment = True
         self.cache_frames = cache_frames
         self._frame = None
@@ -52,7 +53,7 @@ class MeshCanvas(QWidget):
         key = (self.width(), self.height(), scale, self.angle, self.elevation, self.zoom,
                self.pan.x(), self.pan.y(), self.posed, self.show_bootstrap, self.mode,
                self.show_garment, id(self.vertices[0]), id(self.vertices[1]),
-               id(self.bootstrap), id(self.faces), id(self.garment), id(self.face_colors))
+               id(self.bootstrap), id(self.faces), id(self.garment), id(self.face_colors), id(self.skeleton))
         if self._frame is None or key != self._frame_key:
             start = perf_counter()
             frame = QPixmap(max(1, ceil(self.width() * scale)), max(1, ceil(self.height() * scale)))
@@ -103,12 +104,13 @@ class MeshCanvas(QWidget):
             shells = project(points)[faces]
             layers.append((shells[:, :, 2].mean(axis=1), shells, np.ones(len(shells))))
         # Stable depth ordering preserves the old (depth, layer, index) order.
-        coords = []
-        for _, shapes, _ in layers:
+        def to_screen(shapes):
             screen = (shapes[:, :, :2] - center) * ratio
             screen[:, :, 0] += self.width() / 2 + self.pan.x()
             screen[:, :, 1] = self.height() / 2 - screen[:, :, 1] + self.pan.y()
-            coords.append(screen)
+            return screen
+
+        coords = [to_screen(shapes) for _, shapes, _ in layers]
         order = np.argsort(np.concatenate([values for values, _, _ in layers]), kind="stable")
         wireframe = self.mode == "Wireframe"
         painter.setPen(QColor("#647685") if wireframe else Qt.PenStyle.NoPen)
@@ -136,6 +138,12 @@ class MeshCanvas(QWidget):
                     painter.setBrush(color)
                     last_color = color
             painter.drawPolygon(QPolygonF([QPointF(float(x), float(y)) for x, y in coords[layer][index]]))
+
+        if self.skeleton is not None:
+            bones = to_screen(project(self.skeleton.reshape(-1, 3)).reshape(-1, 2, 3))
+            painter.setPen(QPen(QColor("#f9bb70"), 2))
+            for head, tail in bones:
+                painter.drawLine(QPointF(*head), QPointF(*tail))
 
     def reset_camera(self, angle=0):
         self.angle, self.elevation, self.zoom = angle, 0, 1

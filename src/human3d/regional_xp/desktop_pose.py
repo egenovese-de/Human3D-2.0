@@ -31,7 +31,7 @@ def section_depth(triangles, point):
     return float(pairs[nearest.argmin()].mean())
 
 
-def adapt_pose(body, nominal, alignment, view, xp, faces, *, checkpoint):
+def adapt_pose(body, nominal, alignment, view, xp, faces, *, checkpoint, segments_out=None):
     """Apply the skeleton once before establishing morphological matches."""
     camera = alignment.camera
     axes = geometry.rotation(camera.yaw_degrees)
@@ -103,6 +103,8 @@ def adapt_pose(body, nominal, alignment, view, xp, faces, *, checkpoint):
 
     refined = replace(alignment, limb_angles=angles, limb_depth_ratios=depths)
     posed = geometry.pose(body, rooted, refined, geometry.packed_skin(body))
+    if segments_out is not None:
+        segments_out.update(posed_segments(rig, rebind_joints(rig, rooted), refined))
     return posed, {"method": "photo landmarks and registered XP depth" if photo else "registered XP depth",
                    "xp_depth_supported_landmarks": sorted(supported),
                    "landmarks_camera_space": {str(i): value.tolist() for i, value in lifted.items()}}

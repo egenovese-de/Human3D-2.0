@@ -397,7 +397,7 @@ class ReconstructionService:
                 trace = metadata.get("traceback") or (partial.get("traceback") if isinstance(partial, dict) else None)
                 if trace:
                     archive.writestr("traceback.txt", trace)
-                if metadata["request"]["engine"] == "regional-xp":
+                if metadata["request"]["engine"] in ("regional-xp", "experimental-xp"):
                     for name, record in metadata["artifacts"].items():
                         path = result.file(name)
                         if sha_file(path) != record["sha256"]:
