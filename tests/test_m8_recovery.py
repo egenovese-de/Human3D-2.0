@@ -113,6 +113,12 @@ class RecoveryMeasurements(unittest.TestCase):
                                     depth_divider="section_midrange")
                 self.assertAlmostEqual(row["area"],1.)
 
+    def test_short_cut_edges_are_not_welded(self):
+        polygon=np.array([[0,0],[1e-5,0],[1e-5,1],[0,1]])
+        vertices,faces=extrusion(polygon,polygon)
+        result=measure_section(vertices,faces,1,tolerance=1e-4)
+        self.assertAlmostEqual(result["area"],1e-5)
+
 
 class RecoverySolver(unittest.TestCase):
     def test_regularized_constant_and_missing_anchor(self):

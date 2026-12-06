@@ -54,3 +54,5 @@ python tools/m8/recover_remesh.py frozen.json results/r0/combined.npz results/r1
 python tools/m8/recover_remesh.py frozen.json results/r0/abdomen.npz results/r1-replay/abdomen-midpoint \
   --section-depth --rebind-from results/r1/abdomen-midpoint.npz
 ```
+
+One slice in the corrected pelvis case was missing even with a closed mesh. Its primary loop was present at a finer geometric rounding tolerance. The experiment replaced spatial welding by edge-identity tracing. A thin-section regression verifies that nearby cuts remain distinct. All tests preserve the same 3%, 5% and 2% anatomical error limits.

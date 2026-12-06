@@ -1,7 +1,7 @@
 """Section and volume measurements with explicit compartment semantics."""
 import numpy as np
 
-from .measure import area, clip, contains, section_loops
+from .measure import area, clip, contains
 
 
 def closed_oriented(vertices, faces):
@@ -29,10 +29,52 @@ def enclosed_volume(vertices, faces):
     return float(np.einsum("ij,ij->i",a,np.cross(b,c)).sum()/6)
 
 
+
+def topological_sections(points, faces, level):
+    """Trace cuts by mesh-edge identity, preserving arbitrarily short segments."""
+    heights = points[:,1]-level
+    epsilon = 8*np.finfo(float).eps*max(float(np.abs(points[:,1]).max()),1.)
+    heights = np.where(np.abs(heights)<=epsilon,epsilon,heights)
+    crossing = heights[faces]
+    active = faces[(crossing.min(axis=1)<0)&(crossing.max(axis=1)>0)]
+    if not len(active):
+        return []
+    edges = active[:,[[0,1],[1,2],[2,0]]]
+    cut = edges[(heights[edges[:,:,0]]<0)!=(heights[edges[:,:,1]]<0)]
+    mesh_edges, ids = np.unique(np.sort(cut,axis=1),axis=0,return_inverse=True)
+    lo,hi = mesh_edges.T
+    fraction = heights[lo]/(heights[lo]-heights[hi])
+    xyz = points[lo]+fraction[:,None]*(points[hi]-points[lo])
+    links = [[] for _ in mesh_edges]
+    for a,b in ids.reshape(-1,2):
+        links[a].append(b)
+        links[b].append(a)
+    pending = set(range(len(links)))
+    loops = []
+    while pending:
+        start = min(pending)
+        pending.remove(start)
+        sequence = [start]
+        previous,current = -1,start
+        while len(links[current])==2:
+            a,b = links[current]
+            following = a if a!=previous else b
+            if following==start:
+                if len(sequence)>=3:
+                    loops.append(xyz[sequence][:,[0,2]])
+                break
+            if following not in pending:
+                break
+            pending.remove(following)
+            sequence.append(following)
+            previous,current = current,following
+    return loops
+
+
 def measure_section(local, faces, level, *, tolerance, quadrant=(0,0), seeds=None,
                     depth_divider="landmark"):
     """Measure all material contours or shells selected by anatomical seeds."""
-    loops = section_loops(local,faces,level,tolerance)
+    loops = topological_sections(local,faces,level)
     if not loops:
         return None
     parents = [[j for j, other in enumerate(loops) if j!=i and contains(other,p[0])]
