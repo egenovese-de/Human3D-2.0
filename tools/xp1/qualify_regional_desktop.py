@@ -78,7 +78,9 @@ def qualify(args):
     assert record["xp_reused"]==bool(args.archive_case)
     assert record["accepted_states"][-1]["iteration"]>0
     with np.load(result.file("preview.npz")) as preview:
-        delta=float(np.linalg.norm(preview["canonical"]-preview["initial"],axis=1).max())
+        motion=np.linalg.norm(preview["canonical"]-preview["initial"],axis=1)
+        delta=float(motion[np.unique(preview["faces"])].max())
+        max_with_locators=float(motion.max())
         assert delta>1e-5
     assert window.canvas.isVisible(),window.status.text()
     assert {"Raw XP","Initial MakeHuman","Registered XP","Best reconstruction"} <= set(previews)
@@ -102,7 +104,7 @@ def qualify(args):
     with ZipFile(evidence) as archive:
         assert {"native-xp.obj","registration.npz","preview.npz","canonical.usd","diagnostics.json"} <= set(archive.namelist())
     (out/"qualification.json").write_text(json.dumps({"result":result.metadata,"previews":previews,
-        "max_canonical_displacement_dm":delta,"desktop_seconds":elapsed,"peak_sampled_app_rss_bytes":peak},indent=2))
+        "max_canonical_body_displacement_template_dm":delta,"max_displacement_including_locators_template_dm":max_with_locators,"desktop_seconds":elapsed,"peak_sampled_app_rss_bytes":peak},indent=2))
     window.close()
 
 

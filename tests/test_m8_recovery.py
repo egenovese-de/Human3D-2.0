@@ -150,3 +150,13 @@ class TriangleCorrespondence(unittest.TestCase):
         result=extend_to_locators(base,shifted,np.arange(4),np.array([4]))
         np.testing.assert_array_equal(result[:4],shifted[:4])
         np.testing.assert_allclose(result[4],base[4]*1.1+[.1,.2,-.12],atol=.001)
+
+
+    def test_internal_locator_can_be_bounded_to_local_motion(self):
+        from human3d.regional_xp.surface_correspondence import extend_to_locators
+        base=np.array([[0,0,0],[1,0,0],[0,1,0],[0,0,1],[10.,10.,10.]])
+        changed=base.copy()
+        changed[:4] *= 1.2
+        moved=extend_to_locators(base,changed,np.arange(4),np.array([4]),bound_to_observed=True)
+        self.assertLessEqual(np.linalg.norm(moved[4]-base[4]),.35)
+        np.testing.assert_array_equal(moved[:4],changed[:4])

@@ -196,7 +196,7 @@ def fit_surface(body, nominal, alignment, view, source, source_faces, quads, exe
         history.append(row)
         for step in (1.,.5,.25,.125,.0625,.03125):
             execution.checkpoint()
-            candidate = extend_to_locators(nominal,current+step*field,ids,locators)
+            candidate = extend_to_locators(nominal,current+step*field,ids,locators,bound_to_observed=True)
             reason, trial, crossings = geometry_check(candidate)
             for repair in range(3 if step in (1.,.5,.25,.125) else 0):
                 if not crossings:
@@ -205,7 +205,7 @@ def fit_surface(body, nominal, alignment, view, source, source_faces, quads, exe
                 taper = np.clip(cKDTree(current[implicated]).query(current)[0]/((.016+.006*repair)*height),0,1)
                 row["trials"].append({"step":step,"repair":repair+1,"rejection":reason,"pairs":sorted(crossings),
                                       "centers":trial[triangles[np.asarray(sorted(crossings))]].mean((1,2)).tolist()})
-                candidate = extend_to_locators(nominal,current+(candidate-current)*taper[:,None]**2,ids,locators)
+                candidate = extend_to_locators(nominal,current+(candidate-current)*taper[:,None]**2,ids,locators,bound_to_observed=True)
                 reason, trial, crossings = geometry_check(candidate)
             updated = residual(trial) if reason is None else None
             if reason is None and (updated is None or score-updated<2e-5):

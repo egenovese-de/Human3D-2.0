@@ -82,7 +82,7 @@ def vertex_observation_weights(vertices, faces):
     return weight,vertex_normals/np.maximum(np.linalg.norm(vertex_normals,axis=1)[:,None],1e-14)
 
 
-def extend_to_locators(base, deformed, observed, locators, *, neighbors=24):
+def extend_to_locators(base, deformed, observed, locators, *, neighbors=24, bound_to_observed=False):
     """Transport internal joint locators by the locally fitted surface motion."""
     missing = np.setdiff1d(locators,observed)
     moved = deformed.copy()
@@ -101,5 +101,10 @@ def extend_to_locators(base, deformed, observed, locators, *, neighbors=24):
     lhs += .002*np.eye(4)[None]*np.array([0,1,1,1])
     delta = deformed[indices]-base[indices]
     rhs = design.transpose(0,2,1) @ (weights[:,:,None]*delta)
-    moved[missing] = base[missing]+np.linalg.solve(lhs,rhs)[:,0]
+    motion = np.linalg.solve(lhs,rhs)[:,0]
+    if bound_to_observed:
+        # Internal locators can be far off the local surface plane. Keep their
+        # extrapolated motion within the measured displacement envelope.
+        motion = np.clip(motion,delta.min(axis=1),delta.max(axis=1))
+    moved[missing] = base[missing]+motion
     return moved

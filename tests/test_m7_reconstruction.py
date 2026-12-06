@@ -120,6 +120,35 @@ class ReconstructionTests(unittest.TestCase):
         self.assertEqual(self.service.results()[0].id, first.id)
         self.assertEqual(self.service.results(include_failures=True)[0].metadata["status"], "stale")
 
+    def test_experimental_cancellation_keeps_only_nonstale_validated_assets(self):
+        class PartialEngine(FixtureEngine):
+            preserve_experimental_artifacts = True
+            stale = False
+
+            def reconstruct(engine, session, request, output, execution):
+                identity = super().reconstruct(session, request, output, execution)
+                if engine.stale:
+                    session.select_target(session.store.load().photos.photos[1].id)
+                execution.cancel.set()
+                return identity
+
+        engine = PartialEngine()
+        service = ReconstructionService(self.session, {"regional-xp": engine}, "fixture-app")
+        first = service.request("regional-xp")
+        with self.assertRaises(Cancelled):
+            service.generate(first, Event(), lambda event: None)
+        retained = service.results(include_failures=True)[0]
+        self.assertEqual(retained.metadata["status"], "cancelled")
+        service.export(retained, self.root / "partial.usd", target=False)
+        self.assertEqual((self.root / "partial.usd").read_bytes(), b"fixture USD")
+        engine.stale = True
+        second = service.request("regional-xp")
+        with self.assertRaises(StaleRequest):
+            service.generate(second, Event(), lambda event: None)
+        stale = service.results(include_failures=True)[0]
+        self.assertEqual(stale.metadata["artifacts"], {})
+        self.assertIsNone(stale.metadata["canonical_id"])
+
     def test_remove_target_preserves_history_and_original(self):
         first = self.generate()
         project = self.session.store.load()
