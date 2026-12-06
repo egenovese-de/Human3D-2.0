@@ -19,9 +19,9 @@
 | XP-015 | Export and Blender verification | DONE |
 | XP-016 | Synthetic benchmark preparation | DONE |
 | XP-017 | Engine A/B/XP comparative execution | DONE |
-| XP-018 | Quantitative evaluation | IN_PROGRESS |
-| XP-019 | Comparative Blender renders | IN_PROGRESS |
-| XP-020 | Windows application qualification | IN_PROGRESS |
-| XP-021 | Regression testing | IN_PROGRESS |
+| XP-018 | Quantitative evaluation | DONE |
+| XP-019 | Comparative Blender renders | DONE |
+| XP-020 | Windows application qualification | CI_QUALIFIED |
+| XP-021 | Regression testing | DONE |
 | XP-022 | Installation and execution documentation | DONE |
-| XP-023 | Final delivery and decision gate | IN_PROGRESS |
+| XP-023 | Final delivery and decision gate | DONE |

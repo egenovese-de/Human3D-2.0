@@ -31,3 +31,12 @@ Surface measures use two sets of 6,000 area-weighted triangle samples and exact 
 The comparative renders import height-normalized OBJ exports from the actual fixture and engine mesh arrays, with fixed lighting, material and orthographic framing. Native OBJ remains separately available. Front, side, rear and three-quarter views use subject-world angles derived from the recorded fixture camera. Frontal cases also include torso close-ups. The benchmark includes controlled realistic geometry with synthetic color and backgrounds. It is one experimental cohort and leaves general real-photograph and loose-clothing quality open.
 
 - [Blender Studio asset license and demo downloads](https://www.blender.org/download/demo-files/#assets)
+
+For the representative baseline appearance cross-check, run `run_baselines.py` in a fresh fixture directory with `--keep-usd`. With a USD-enabled Blender binary, execute:
+
+```bash
+blender -b -t 3 --python-exit-code 1 --python tools/xp/render_textured.py -- \
+  /path/to/fixtures/female-front /path/to/textured-results
+```
+
+This imports both real USDZ files, evaluates their target deformation, retains UVs and loaded textures, and renders the evaluated mesh from four directions. The normal XP OBJ has no image texture.
