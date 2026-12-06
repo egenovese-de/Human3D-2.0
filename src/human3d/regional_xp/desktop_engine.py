@@ -6,7 +6,7 @@ import shutil
 
 import numpy as np
 
-from ..alignment import refine_views
+from ..alignment import Alignment, Camera, refine_views
 from ..bootstrap import ASSETS, MORPH_ASSETS, TORSO_ASSETS, freeze_project
 from ..experimental import NativeBasis
 from ..frozen_body import load_project_body
@@ -22,10 +22,12 @@ from ..vision import MODEL_SHA256, PoseLandmarker
 from ..xp.mesh import inspect, read_native
 from ..xp.service import XPService, verified
 from .desktop_fit import fit_surface
+from .desktop_pose import adapt_pose
 
 ENGINE_ID = "regional-xp"
 ACQUIRE = "Acquire or reuse XP"
 REGISTER = "Register XP and photographic guides"
+POSE = "Adapt MakeHuman pose to registered XP"
 FIT = "Fit anatomy with M8-R sparse solver"
 PUBLISH = "Store experimental mesh"
 
@@ -33,8 +35,8 @@ PUBLISH = "Store experimental mesh"
 class RegionalXPEngine:
     single_target = True
     preserve_experimental_artifacts = True
-    revision = "m8-e-sparse-3"
-    progress_stages = ("Validate project inputs", ACQUIRE, REGISTER, FIT, PUBLISH, "Verify publication inputs")
+    revision = "m8-e-pose-first"
+    progress_stages = ("Validate project inputs", ACQUIRE, REGISTER, POSE, FIT, PUBLISH, "Verify publication inputs")
 
     def __init__(self, assets, provider):
         self.assets = assets
@@ -92,6 +94,7 @@ class RegionalXPEngine:
             initial = nominal
             labels = geometry.regions_for(body, nominal)
             execution.preview("Initial MakeHuman", nominal, quads)
+            view = None
             try:
                 current = session.read_observation(target.id)
                 if current is None or current[0].model_digest != MODEL_SHA256:
@@ -118,7 +121,7 @@ class RegionalXPEngine:
                 registered, axes, registration = geometry.register_xp(
                     xp, info["backend"], info["preprocessing"], align.camera, posed, torso)
                 registered = registered @ axes
-                initial = posed
+                view = next(item for item in evidence.views if item.ref.photo_id == target.id)
                 registration["method"] = "photo camera and XP crop"
             except ValueError as error:
                 # The XP source can still be transferred when photo landmarks
@@ -134,13 +137,21 @@ class RegionalXPEngine:
                 registration = {"method": "frontal bounding-box alignment", "relative_scale": float(scale),
                                 "photographic_alignment_error": str(error), "traceback": format_exc()}
                 execution.diagnostics.warnings.append(f"Using XP bounds for registration: {error}")
+                align = Alignment(Camera(0, 1, 0, 1), 0, {})
             report.update(registration=registration, target_camera=registration["method"],
                           target_pose="registered XP coordinates", fitted_xp_faces=len(faces))
+            execution.diagnostics.metrics.update(report)
+            execution.preview("Registered XP", registered, faces)
+
+        with execution.stage(POSE):
+            initial, pose_info = adapt_pose(body, nominal, align, view, registered, faces,
+                                            checkpoint=execution.checkpoint)
+            report["pose_adaptation"] = pose_info
             execution.diagnostics.metrics.update(report)
             np.savez_compressed(output / "registration.npz", registered=registered, xp_faces=faces,
                                 initial=nominal, initial_posed=initial, raw=xp, raw_normals=normals,
                                 active_faces=faces)
-            execution.preview("Registered XP", registered, faces)
+            execution.preview("Posed MakeHuman before deformation", initial, quads)
             sample()
 
         steps = []

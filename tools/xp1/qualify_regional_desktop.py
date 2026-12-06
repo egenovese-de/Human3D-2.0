@@ -95,10 +95,13 @@ def qualify(args):
         delta=float(motion[np.unique(preview["faces"])].max())
         max_with_locators=float(motion.max())
         assert delta > 0
+        assert np.any(preview["initial_posed"] != preview["initial"])
         np.testing.assert_array_equal(preview["canonical"], preview["deformation_steps"][-1])
     assert window.canvas.isVisible(),window.status.text()
-    assert {"Raw XP","Initial MakeHuman","Registered XP","Deformation 1"} <= set(previews)
-    for name in ("Initial MakeHuman","Raw XP","Registered XP","Deformation 1","Deformed MakeHuman"):
+    posed_label = "Posed MakeHuman before deformation"
+    assert previews.index("Registered XP") < previews.index(posed_label) < previews.index("Deformation 1")
+    assert record["pose_adaptation"]["xp_depth_supported_landmarks"]
+    for name in ("Initial MakeHuman","Raw XP","Registered XP",posed_label,"Deformation 1","Deformed MakeHuman"):
         window.pose.setCurrentText(name)
         app.processEvents()
         assert window.pose.currentText()==name

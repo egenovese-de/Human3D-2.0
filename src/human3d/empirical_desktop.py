@@ -1155,7 +1155,7 @@ class EmpiricalWindow(QMainWindow):
                 self.pose.setCurrentIndex(1)
             if result.metadata["request"]["engine"] in (HYBRID, REGIONAL_XP):
                 self.hybrid_normal = ((rest, posed), faces)
-                for key, label in (("initial", "Initial MakeHuman"), ("initial_posed", "Registered starting MakeHuman"), ("native_fit", "Native Fit"), ("raw_xp", "Raw XP"),
+                for key, label in (("initial", "Initial MakeHuman"), ("initial_posed", "Posed MakeHuman before deformation"), ("native_fit", "Native Fit"), ("raw_xp", "Raw XP"),
                                    ("xp_vertices", "Registered XP"), ("best", "Best reconstruction")):
                     if key in preview:
                         self.hybrid_stages[key] = (preview[key], preview["xp_faces"] if key in ("xp_vertices", "raw_xp") else faces)
