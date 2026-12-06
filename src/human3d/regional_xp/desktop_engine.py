@@ -33,7 +33,7 @@ PUBLISH = "Store experimental mesh"
 class RegionalXPEngine:
     single_target = True
     preserve_experimental_artifacts = True
-    revision = "m8-e-sparse-2"
+    revision = "m8-e-sparse-3"
     progress_stages = ("Validate project inputs", ACQUIRE, REGISTER, FIT, PUBLISH, "Verify publication inputs")
 
     def __init__(self, assets, provider):
@@ -90,6 +90,7 @@ class RegionalXPEngine:
                                 if face["group"] == "body"])
             used = np.unique(quads)
             initial = nominal
+            labels = geometry.regions_for(body, nominal)
             execution.preview("Initial MakeHuman", nominal, quads)
             try:
                 current = session.read_observation(target.id)
@@ -113,7 +114,6 @@ class RegionalXPEngine:
                 if align is None:
                     raise ValueError(f"Photographic alignment unavailable: {errors}")
                 posed = geometry.pose(body, nominal, align, geometry.packed_skin(body))
-                labels = geometry.regions_for(body, nominal)
                 torso = used[np.isin(labels[used], ("chest", "waist", "rib_cage", "abdomen", "upper_torso"))]
                 registered, axes, registration = geometry.register_xp(
                     xp, info["backend"], info["preprocessing"], align.camera, posed, torso)
@@ -155,7 +155,7 @@ class RegionalXPEngine:
         partial = None
         try:
             with execution.stage(FIT):
-                fit_surface(initial, registered, faces, quads, execution, accept)
+                fit_surface(initial, registered, faces, quads, labels, execution, accept)
         except (Cancelled, ValueError, np.linalg.LinAlgError) as error:
             if not steps:
                 raise

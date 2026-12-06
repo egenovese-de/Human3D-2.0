@@ -7,10 +7,15 @@ from scipy.sparse.linalg import spsolve
 class DisplacementSolver:
     """Screened edge differences keep a continuous field on fixed topology."""
 
-    def __init__(self, triangles, vertex_count):
+    def __init__(self, triangles, vertex_count, *, reference=None):
         edges = np.unique(np.sort(triangles[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1), axis=0)
         left, right = edges.T
-        adjacency = coo_matrix((np.ones(2 * len(edges)), (np.r_[left, right], np.r_[right, left])),
+        weights = np.ones(len(edges))
+        if reference is not None:
+            lengths = np.linalg.norm(reference[left] - reference[right], axis=1)
+            scale = np.median(lengths[lengths > 0])
+            weights = (scale / np.maximum(lengths, .2 * scale))**2
+        adjacency = coo_matrix((np.tile(weights, 2), (np.r_[left, right], np.r_[right, left])),
                                shape=(vertex_count, vertex_count)).tocsr()
         degree = np.asarray(adjacency.sum(axis=1)).ravel()
         self.laplacian = diags(degree) - adjacency

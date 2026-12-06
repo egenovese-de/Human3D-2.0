@@ -130,6 +130,16 @@ class RecoverySolver(unittest.TestCase):
         np.testing.assert_array_equal(result[4],0.)
 
 
+    def test_reference_weights_resist_stretching_short_edges(self):
+        points = np.array([[0., 0, 0], [.05, 0, 0], [1, 1, 0]])
+        faces = np.array([[0, 1, 2]])
+        displacement = np.array([[0., 0, 0], [1, 0, 0], [1, 0, 0]])
+        original = DisplacementSolver(faces, len(points)).fit(displacement, np.ones(3), smoothness=1.)
+        weighted = DisplacementSolver(faces, len(points), reference=points).fit(
+            displacement, np.ones(3), smoothness=1.)
+        self.assertLess(abs(weighted[1, 0] - weighted[0, 0]), abs(original[1, 0] - original[0, 0]))
+
+
 class TriangleCorrespondence(unittest.TestCase):
     def test_face_projection_and_edge_boundary(self):
         from human3d.regional_xp.surface_correspondence import TriangleSurface
