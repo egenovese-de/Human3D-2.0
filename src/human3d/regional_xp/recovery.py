@@ -1,0 +1,26 @@
+"""Sparse displacement fitting for canonical-transfer recovery experiments."""
+import numpy as np
+from scipy.sparse import coo_matrix, diags, eye
+from scipy.sparse.linalg import spsolve
+
+
+class DisplacementSolver:
+    """Screened edge differences keep a continuous field on fixed topology."""
+
+    def __init__(self, triangles, vertex_count):
+        edges = np.unique(np.sort(triangles[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1), axis=0)
+        left, right = edges.T
+        adjacency = coo_matrix((np.ones(2 * len(edges)), (np.r_[left, right], np.r_[right, left])),
+                               shape=(vertex_count, vertex_count)).tocsr()
+        degree = np.asarray(adjacency.sum(axis=1)).ravel()
+        self.laplacian = diags(degree) - adjacency
+        self.identity = eye(vertex_count, format="csr")
+
+    def fit(self, displacement, weights, *, smoothness):
+        if not np.isfinite(displacement).all() or not np.isfinite(weights).all() or np.any(weights < 0):
+            raise ValueError("Invalid displacement or observation weights")
+        if smoothness < 0 or not np.isfinite(smoothness):
+            raise ValueError("Invalid displacement regularization")
+        # A weak zero-displacement prior anchors unobserved, disconnected vertices.
+        system = diags(weights) + smoothness * self.laplacian + 1e-8 * self.identity
+        return spsolve(system.tocsc(), weights[:, None] * displacement)
