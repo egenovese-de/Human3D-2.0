@@ -112,3 +112,16 @@ class RecoverySolver(unittest.TestCase):
         result = solver.fit(observed,weights,smoothness=.4)
         np.testing.assert_allclose(result[:4],observed[:4],atol=1e-7)
         np.testing.assert_array_equal(result[4],0.)
+
+
+class TriangleCorrespondence(unittest.TestCase):
+    def test_face_projection_and_edge_boundary(self):
+        from human3d.regional_xp.surface_correspondence import TriangleSurface
+        # The large triangle's centroid is farther away than the small triangle.
+        vertices=np.array([[0,0,0],[20,0,0],[0,20,0],[.5,.5,2],[1,.5,2],[.5,1,2]],dtype=float)
+        faces=np.array([[0,1,2],[3,4,5]])
+        targets,ids,bary,dist=TriangleSurface(vertices,faces).closest(np.array([[.6,.6,1],[-1,3,0]]))
+        np.testing.assert_array_equal(ids,[0,0])
+        np.testing.assert_allclose(targets,[[.6,.6,0],[0,3,0]],atol=1e-10)
+        np.testing.assert_allclose(np.einsum("ij,ijk->ik",bary,vertices[faces[ids]]),targets)
+        np.testing.assert_allclose(dist,[1,1])

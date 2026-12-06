@@ -24,3 +24,9 @@ class DisplacementSolver:
         # A weak zero-displacement prior anchors unobserved, disconnected vertices.
         system = diags(weights) + smoothness * self.laplacian + 1e-8 * self.identity
         return spsolve(system.tocsc(), weights[:, None] * displacement)
+
+    def fit_surface_anchors(self, design, displacement, weights, *, smoothness):
+        """Fit weighted barycentric observations at interior surface points."""
+        weighted = design.multiply(weights[:,None])
+        system = design.T @ weighted + smoothness*self.laplacian + 1e-8*self.identity
+        return spsolve(system.tocsc(),design.T @ (weights[:,None]*displacement))

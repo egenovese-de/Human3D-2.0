@@ -1,0 +1,43 @@
+# M8-R canonical transfer recovery
+
+Audited source `12944a57394fd6257d1116b3537891d24cea55ea` remains the reproducible starting point on `development/m8-regional-xp`. The last qualified desktop revision is `aea15a0619a9e366d620232d0ed61a40a3a2a79d`. The recovery experiments run separately from the desktop.
+
+## Measurement protocol
+
+Section geometry comes from plane–triangle intersections. Nested contours use shell parity to subtract holes. A labeled pelvis slab selects the torso or the two branch contours at each plane from the hip and knee guides. Left and right posterior slabs are clipped in the same frame and checked for closed oriented input. The output distinguishes polygon area and total boundary length, numerical volume of a geometric compartment, and unavailable volume. The separate signed volume integral requires an oriented closed surface and assumes the absence of self-intersections. The guide-defined pelvic compartments are geometric conventions with no tissue segmentation.
+
+Analytical regression controls cover circular and elliptical cylinders, a frustum, a concave L section, an annular hole, an open geometry, a branched voxel solid and retessellated cylinders. Error on the analytic comparisons stayed below 1%. Timed measurements on the prior three labeled mesh recipes recovered all three pelvic compartments on each, with less than 0.004% estimated volume change between 64 and 128 intervals. That convergence check does not establish label accuracy or clinical volume agreement.
+
+## R0 exact correspondence
+
+The initial global native combination was rejected as a reference. It introduced 18 transverse pairs around the toes. A valid two-control native chest combination replaced it. Five non-native controls use analytic smooth displacement fields for abdomen, chest, pelvis, limbs and their combination. All six admitted targets passed the same relative structural and one fixed 12-degree forearm articulation checks. O0 vertex copy is an evaluator control. O3 solves positional observations with almost no regularization as a capacity diagnosis. Neither is used as automatic transfer.
+
+Independent Blender 4.5.3 BVH scores below give mean / P95 as percentages of height. The evaluator saves both directions and per-vertex oracle residuals. The pose and camera frames stay fixed.
+
+| Case | Native recovery O1 | Regularized FFD O2 | Guarded sparse O4 |
+| --- | ---: | ---: | ---: |
+| Native | 0.0000 / 0.0000 | 0.0119 / 0.0528 | 0.0007 / 0.0020 |
+| Abdomen | 0.1887 / 0.9388 | 0.1001 / 0.4251 | 0.0040 / 0.0217 |
+| Chest | 0.1335 / 0.5619 | 0.0778 / 0.3633 | 0.0033 / 0.0169 |
+| Pelvis | 0.1949 / 0.9682 | 0.0943 / 0.4865 | 0.0062 / 0.0370 |
+| Limb | 0.2441 / 1.1480 | 0.0820 / 0.3720 | 0.0039 / 0.0178 |
+| Combined | 0.4306 / 1.3029 | 0.1823 / 0.6428 | 0.0132 / 0.0559 |
+
+All retained O4 rows preserved topology, passed joint rebind and passed the fixed articulation check without new transverse pairs or detected triangle reversals. The 56 inherited neutral transverse pairs remained. Unconstrained FFD fit the surface more tightly than regularized FFD on some regions but had a negative sampled determinant in every case. The regularized FFD determinant minima were 0.70–0.98. Guarded sparse had lower error on each case than regularized FFD. R0 releases the sparse candidate to R1 and keeps FFD as a viable neutral reference or optional initializer.
+
+## Reproduce
+
+Use the M8 pinned app dependencies, existing native runtime, and the same frozen MakeHuman geometry verified by the hash in the evidence. Run in the source root. The fixture supply instructions are in [M8 benchmark](M8_BENCHMARK.md).
+
+```bash
+export PYTHONPATH=src OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+python tools/m8/measure_recovery.py evidence/fixtures results/measurements.json
+python tools/m8/check_recovery_fixtures.py runtime frozen.json evidence/fixtures results/fixture-eligibility.json
+python tools/m8/recover_oracle.py runtime frozen.json results/r0
+blender -b -t 2 --python-exit-code 1 --python tools/m8/score_recovery.py -- results/r0
+python tools/m8/recover_remesh.py frozen.json results/r0/combined.npz results/r1/combined-midpoint --iterations 4
+python tools/m8/recover_remesh.py frozen.json results/r0/combined.npz results/r1/combined-centroid --scheme centroid --iterations 4
+blender -b -t 2 --python-exit-code 1 --python tools/m8/score_recovery.py -- results/r1
+```
+
+The two R1 tessellations split existing triangles. Both preserve the continuous piecewise-linear surface and retain the original vertices. The exact lane reuses guarded R0. The barycentric lane uses observations at original face interiors. The estimated lane sees the subdivided surface and queries actual closest points. The restricted lane additionally uses region overlap, normals and approximate reciprocal checks against current destination vertices. All estimates use area-weighted robust offsets and iterative sparse regularization. Original anatomical thresholds and invalid measurements are enforced per fixture.
