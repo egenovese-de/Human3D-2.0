@@ -89,20 +89,26 @@ def triangle_contact_pairs(first, second, *, epsilon=1e-7, self_query=False, ver
     radius_a = np.linalg.norm(high_a - center_a, axis=1)
     radius_b = np.linalg.norm(high_b - center_b, axis=1)
     tree = cKDTree(center_b)
-    neighborhoods = tree.query_ball_point(center_a, radius_a + radius_b.max() + np.sqrt(3) * epsilon)
-    for i, nearby in enumerate(neighborhoods):
-        candidates = np.asarray(nearby, dtype=int)
-        within = ((high_b[candidates] >= low_a[i] - epsilon) &
-                  (low_b[candidates] <= high_a[i] + epsilon)).all(axis=1)
-        candidates = candidates[within]
-        if self_query:
-            candidates = candidates[candidates > i]
-        if vertex_ids is not None:
-            candidates = candidates[~(vertex_ids[candidates, :, None] == vertex_ids[i]).any(axis=(1, 2))]
-        for j in candidates:
-            contact = _classify(first[i], second[j], normals_a[i], normals_b[j], epsilon)
-            if contact:
-                yield i, int(j), contact
+    # Bounded batches avoid materializing a dense Python neighborhood list
+    # when querying the 26k-triangle body against itself.
+    batch = 256 if vertex_ids is not None else len(first)
+    max_radius = radius_b.max() + np.sqrt(3) * epsilon
+    for start in range(0, len(first), batch):
+        stop = min(start + batch, len(first))
+        neighborhoods = tree.query_ball_point(center_a[start:stop], radius_a[start:stop] + max_radius)
+        for i, nearby in enumerate(neighborhoods, start):
+            candidates = np.asarray(nearby, dtype=int)
+            within = ((high_b[candidates] >= low_a[i] - epsilon) &
+                      (low_b[candidates] <= high_a[i] + epsilon)).all(axis=1)
+            candidates = candidates[within]
+            if self_query:
+                candidates = candidates[candidates > i]
+            if vertex_ids is not None:
+                candidates = candidates[~(vertex_ids[candidates, :, None] == vertex_ids[i]).any(axis=(1, 2))]
+            for j in candidates:
+                contact = _classify(first[i], second[j], normals_a[i], normals_b[j], epsilon)
+                if contact:
+                    yield i, int(j), contact
 
 
 def triangle_contacts(first, second, *, epsilon=1e-7):
