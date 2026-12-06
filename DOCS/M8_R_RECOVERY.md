@@ -56,3 +56,21 @@ python tools/m8/recover_remesh.py frozen.json results/r0/abdomen.npz results/r1-
 ```
 
 One slice in the corrected pelvis case was missing even with a closed mesh. Its primary loop was present at a finer geometric rounding tolerance. The experiment replaced spatial welding by edge-identity tracing. A thin-section regression verifies that nearby cuts remain distinct. All tests preserve the same 3%, 5% and 2% anatomical error limits.
+
+## R1 controlled acceptance
+
+Both source subdivisions had P95 remeshing distortion below 0.000002% of height. The table uses guarded automatic surface results and the corrected posterior compartment, with transported locators. The combined midpoint row is the direct comparison with its earlier 0.15774% mean and 0.58484% P95. The retained geometry preserved rig associations and introduced no measured transverse pairs or triangle reversals. The repaired case used both reverse barycentric observations and local collision retraction.
+
+| Case and tessellation | Mean / P95 surface (% height) | Max circumference error | Max geometric volume error | Max limb length error |
+| --- | ---: | ---: | ---: | ---: |
+| Native, midpoint | 0.00056 / 0.00031 | 0.005% | 0.096% | 0.000% |
+| Abdomen, midpoint | 0.00968 / 0.05396 | 2.311% | 4.190% | 0.379% |
+| Chest, midpoint | 0.00539 / 0.02953 | 0.582% | 0.458% | 0.182% |
+| Pelvis, midpoint | 0.01337 / 0.07200 | 1.202% | 3.138% | 1.348% |
+| Limb, midpoint | 0.01664 / 0.08934 | 1.405% | 1.890% | 0.723% |
+| Combined, midpoint | 0.02245 / 0.09886 | 1.039% | 3.396% | 0.759% |
+| Combined, centroid | 0.02252 / 0.09753 | 1.050% | 3.412% | 0.778% |
+
+The old hip-depth divider remained sensitive to locator placement. On the combined midpoint shape, the final locator replay held the exported surface fixed while the worst gluteal volume estimate under that divider changed from 5.93% error to 14.15%. With the section-relative convention, both gluteal compartment errors were below 2.6%. This difference constrains interpretation of the volume. The original measurements and independent surface scores are preserved in the numerical bundle.
+
+See [qualification and next input](M8_R_QUALIFICATION.md) and [recovery backlog](M8_R_BACKLOG.md).
