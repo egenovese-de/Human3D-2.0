@@ -62,6 +62,7 @@ def register_surface(session, target, assets, body, nominal, used, labels, xp, i
         registered = registered @ axes
         view = next(item for item in evidence.views if item.ref.photo_id == target.id)
         registration["method"] = "photo camera and XP crop"
+        registration["reflected"] = align.camera.horizontal_sign < 0
     except ValueError as error:
         # The XP source can still be transferred when photo landmarks
         # or previously cached observations cannot supply a camera.
@@ -73,7 +74,7 @@ def register_surface(session, target, assets, body, nominal, used, labels, xp, i
         scale = (body_high[1] - body_low[1]) / source_height
         oriented = xp * [-1, 1, 1]  # XP image right to frontal MakeHuman
         registered = (oriented - (oriented.min(0) + oriented.max(0))/2) * scale + (body_low + body_high)/2
-        registration = {"method": "frontal bounding-box alignment", "relative_scale": float(scale),
+        registration = {"method": "frontal bounding-box alignment", "relative_scale": float(scale), "reflected": True,
                         "photographic_alignment_error": str(error), "traceback": format_exc()}
         execution.diagnostics.warnings.append(f"Using XP bounds for registration: {error}")
         align = Alignment(Camera(0, 1, 0, 1), 0, {})

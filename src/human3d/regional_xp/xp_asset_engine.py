@@ -28,7 +28,7 @@ STAGE_NAMES = ("Raw XP", "Cleaned XP", "Retopologized XP", "Rigged XP")
 class ExperimentalXPEngine:
     single_target = True
     preserve_experimental_artifacts = True
-    revision = "xp-surface-wrap-v1"
+    revision = "xp-surface-wrap-v2"
     progress_stages = ("Validate project inputs", ACQUIRE, CLEAN, REGISTER, WRAP, RIG,
                        "Verify publication inputs")
 
@@ -91,6 +91,10 @@ class ExperimentalXPEngine:
             labels = geometry.regions_for(body, nominal)
             xp, align, view, registration = register_surface(
                 session, target, self.assets, body, nominal, np.unique(quads), labels, xp, info, execution)
+            # A reflected vertex transform also needs reversed winding so the
+            # wrap compares outward-facing normals on both meshes.
+            if registration["reflected"]:
+                xp_faces = xp_faces[:, [0, 2, 1]]
             report.update(registration=registration, target_camera=registration["method"])
             segments = {}
             seed, pose_info = adapt_pose(body, nominal, align, view, xp, xp_faces,
