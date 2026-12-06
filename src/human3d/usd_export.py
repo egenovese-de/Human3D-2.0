@@ -73,9 +73,10 @@ def _write_mesh(stage, path, vertices, faces, texcoords, used, remap):
     mesh.CreateFaceVertexCountsAttr([len(face) for face in faces])
     mesh.CreateFaceVertexIndicesAttr([remap[index] for face in faces for index, _ in face])
     mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
-    uv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying)
-    uv.Set(Vt.Vec2fArray([Gf.Vec2f(*point) for point in texcoords]))
-    uv.SetIndices([index for face in faces for _, index in face])
+    if texcoords is not None:
+        uv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying)
+        uv.Set(Vt.Vec2fArray([Gf.Vec2f(*point) for point in texcoords]))
+        uv.SetIndices([index for face in faces for _, index in face])
     return mesh
 
 
@@ -117,29 +118,34 @@ def _bind_mesh(stage, path, vertices, faces, texcoords, skin, joint_indices, ske
     return mesh
 
 
-def export_wrapped_xp(destination, body, vertices, segments):
-    """Bind the wrapped XP skin at the reconstructed pose for Blender editing."""
-    mesh, rig = body["mesh"], body["rig"]
-    faces = [face["corners"] for face in mesh["faces"] if face["group"] == "body"]
-    ordered, paths = _joint_paths(rig["bones"])
-    bind = {}
-    for name in ordered:
-        head, tail = segments[name]
-        bind[name] = _matrix(_swing(np.array([0., 1., 0.]), tail - head), head)
+def export_xp_surface(destination, vertices, quads, *, bones=None, segments=None, skin=None):
+    """Export direct XP geometry in native pose, with an optional new skin binding."""
+    faces = [[(int(index), None) for index in quad] for quad in quads]
     stage = Usd.Stage.CreateNew(str(destination))
-    root = UsdSkel.Root.Define(stage, "/Human")
-    stage.SetDefaultPrim(root.GetPrim())
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
-    UsdGeom.SetStageMetersPerUnit(stage, .1)
-    skeleton = UsdSkel.Skeleton.Define(stage, "/Human/Rig")
-    skeleton.CreateJointsAttr(paths)
-    skeleton.CreateBindTransformsAttr(Vt.Matrix4dArray([bind[name] for name in ordered]))
-    skeleton.CreateRestTransformsAttr(Vt.Matrix4dArray([
-        bind[name] * bind[parent].GetInverse() if (parent := rig["bones"][name]["parent"]) else bind[name]
-        for name in ordered
-    ]))
-    _bind_mesh(stage, "/Human/Body", vertices, faces, mesh["texcoords"], rig["skin"],
-               {name: index for index, name in enumerate(ordered)}, skeleton.GetPath())
+    # XP uses normalized crop-relative coordinates and has no physical scale.
+    UsdGeom.SetStageMetersPerUnit(stage, 1.)
+    stage.GetRootLayer().customLayerData = {"human3dScale": "native XP; metric scale unknown"}
+    if bones is None:
+        root = UsdGeom.Xform.Define(stage, "/Human")
+        _write_mesh(stage, "/Human/Body", vertices, faces, None, range(len(vertices)), range(len(vertices)))
+    else:
+        root = UsdSkel.Root.Define(stage, "/Human")
+        ordered, paths = _joint_paths(bones)
+        bind = {}
+        for name in ordered:
+            head, tail = segments[name]
+            bind[name] = _matrix(_swing(np.array([0., 1., 0.]), tail - head), head)
+        skeleton = UsdSkel.Skeleton.Define(stage, "/Human/Rig")
+        skeleton.CreateJointsAttr(paths)
+        skeleton.CreateBindTransformsAttr(Vt.Matrix4dArray([bind[name] for name in ordered]))
+        skeleton.CreateRestTransformsAttr(Vt.Matrix4dArray([
+            bind[name] * bind[parent].GetInverse() if (parent := bones[name]["parent"]) else bind[name]
+            for name in ordered
+        ]))
+        _bind_mesh(stage, "/Human/Body", vertices, faces, None, skin,
+                   {name: index for index, name in enumerate(ordered)}, skeleton.GetPath())
+    stage.SetDefaultPrim(root.GetPrim())
     stage.GetRootLayer().Save()
 
 

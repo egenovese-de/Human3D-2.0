@@ -1,35 +1,32 @@
-"""Desktop reconstruction from an XP surface with MakeHuman topology and skin."""
+"""Desktop reconstruction from native XP geometry with an adapted skeleton."""
 from hashlib import sha256
 import shutil
 from traceback import format_exc
 
 import numpy as np
 
-from ..bootstrap import ASSETS, MORPH_ASSETS, TORSO_ASSETS, freeze_project
-from ..frozen_body import load_project_body
-from ..hybrid import geometry
 from ..hybrid.engine import cached, compatible
 from ..reconstruction import Progress
-from ..usd_export import export_experimental_mesh, export_wrapped_xp
+from ..usd_export import export_xp_surface
 from ..xp.mesh import inspect, read_native
 from ..xp.service import XPService, verified
-from .desktop_engine import ACQUIRE, REGISTER, register_surface
-from .desktop_pose import adapt_pose
-from .xp_wrap import clean_surface, transport_segments, wrap_surface
+from .desktop_engine import ACQUIRE
+from .xp_rig import fit_skeleton, bind_weights
+from .xp_surface import clean_surface, quadrangulate
 
 
 ENGINE_ID = "experimental-xp"
 CLEAN = "Clean XP surface"
-WRAP = "Wrap MakeHuman topology onto XP"
-RIG = "Bind adapted MakeHuman skeleton"
+QUADS = "Quadrangulate the cleaned XP surface"
+RIG = "Adapt skeleton and bind new skin weights"
 STAGE_NAMES = ("Raw XP", "Cleaned XP", "Retopologized XP", "Rigged XP")
 
 
 class ExperimentalXPEngine:
     single_target = True
     preserve_experimental_artifacts = True
-    revision = "xp-surface-wrap-v2"
-    progress_stages = ("Validate project inputs", ACQUIRE, CLEAN, REGISTER, WRAP, RIG,
+    revision = "xp-direct-quad-v1"
+    progress_stages = ("Validate project inputs", ACQUIRE, CLEAN, QUADS, RIG,
                        "Verify publication inputs")
 
     def __init__(self, assets, provider):
@@ -40,7 +37,7 @@ class ExperimentalXPEngine:
         target = next(photo for photo in request.photos.photos if photo.id == request.photos.target)
         report = execution.diagnostics.metrics
         report.update(analyzed_photos=1, contributing_photos=1, metric_scale="unknown",
-                      target_pose="registered XP coordinates", target_photo_sha256=target.digest)
+                      target_pose="native XP coordinates", target_photo_sha256=target.digest)
         stages = {}
 
         def preview(index, vertices, faces):
@@ -79,50 +76,30 @@ class ExperimentalXPEngine:
                           cleanup="retain largest component and apply four Taubin relaxation passes")
             preview(1, xp, xp_faces)
 
-        with execution.stage(REGISTER):
-            project = session.store.load()
-            body = load_project_body(session.store) if project.frozen_body_digest else None
-            if body is None or body["source_asset_digests"] != ASSETS | MORPH_ASSETS | TORSO_ASSETS:
-                freeze_project(session.store, self.assets / "makehuman")
-                body = load_project_body(session.store)
-            nominal = np.asarray(body["mesh"]["vertices"], dtype=float)
-            quads = np.asarray([[i for i, _ in face["corners"]] for face in body["mesh"]["faces"]
-                                if face["group"] == "body"])
-            labels = geometry.regions_for(body, nominal)
-            xp, align, view, registration = register_surface(
-                session, target, self.assets, body, nominal, np.unique(quads), labels, xp, info, execution)
-            # A reflected vertex transform also needs reversed winding so the
-            # wrap compares outward-facing normals on both meshes.
-            if registration["reflected"]:
-                xp_faces = xp_faces[:, [0, 2, 1]]
-            report.update(registration=registration, target_camera=registration["method"])
-            segments = {}
-            seed, pose_info = adapt_pose(body, nominal, align, view, xp, xp_faces,
-                                         checkpoint=execution.checkpoint, segments_out=segments)
-            report["pose_adaptation"] = pose_info
-
-        with execution.stage(WRAP):
-            wrapped = wrap_surface(seed, quads, labels, xp, xp_faces, execution.checkpoint)
-            preview(2, wrapped, quads)
-            report.update(retopologized_vertices=len(np.unique(quads)), retopologized_faces=len(quads))
-            export_experimental_mesh(output / "canonical.usd", body, wrapped)
-            np.savez_compressed(output / "preview.npz", canonical=wrapped, faces=quads)
+        with execution.stage(QUADS):
+            points, quads = quadrangulate(xp, xp_faces)
+            preview(2, points, quads)
+            report.update(retopologized_vertices=len(points), retopologized_faces=len(quads),
+                          retopology="conforming triangle-to-quad split on the cleaned XP surface")
+            export_xp_surface(output / "canonical.usd", points, quads)
+            np.savez_compressed(output / "preview.npz", canonical=points, faces=quads)
 
         with execution.stage(RIG, optional=True):
             rig_path = output / "rigged.usd"
             try:
-                joints = transport_segments(seed, wrapped, quads, segments)
-                export_wrapped_xp(rig_path, body, wrapped, joints)
+                bones, joints, fallback = fit_skeleton(self.assets, session, target, info, xp, xp_faces, execution)
+                weights = bind_weights(points, quads, joints)
+                export_xp_surface(rig_path, points, quads, bones=bones, segments=joints, skin=weights)
                 rig_path.replace(output / "canonical.usd")
                 stages["rig_segments"] = np.asarray(list(joints.values()))
-                preview(3, wrapped, quads)
+                preview(3, points, quads)
             except Exception as error:
                 rig_path.unlink(missing_ok=True)
                 report["failure_detail"] = {"type": type(error).__name__, "message": str(error),
                                             "traceback": format_exc()}
                 raise
-            report["rig_joints"] = len(joints)
+            report.update(rig_joints=len(joints), low_confidence_rig_landmarks=fallback)
 
         report["experimental_status"] = ("Rigged XP available" if "rig_joints" in report
                                          else "Retopologized XP available · rigging incomplete")
-        return sha256(wrapped.astype("<f8").tobytes()).hexdigest()
+        return sha256(points.astype("<f8").tobytes()).hexdigest()

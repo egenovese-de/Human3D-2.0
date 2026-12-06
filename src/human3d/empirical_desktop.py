@@ -37,7 +37,7 @@ from .xp.backend import LocalPIFuHD
 from .xp.service import ENGINE_ID as XP, XPService, export_obj, verified as verified_xp
 
 
-ENGINE_NAMES = {EXPERIMENTAL_XP: "Experimental XP · Wrapped and rigged XP", REGIONAL_XP: "Experimental · M8-R sparse XP transfer", HYBRID: "Hybrid · XP volumetric transfer", BASELINE: "Engine A · M6 Baseline", "geometry": "Engine B · Geometry-driven experimental"}
+ENGINE_NAMES = {EXPERIMENTAL_XP: "Experimental XP · Direct quad mesh and rig", REGIONAL_XP: "Experimental · M8-R sparse XP transfer", HYBRID: "Hybrid · XP volumetric transfer", BASELINE: "Engine A · M6 Baseline", "geometry": "Engine B · Geometry-driven experimental"}
 
 
 class Worker(QThread):
@@ -705,11 +705,10 @@ class EmpiricalWindow(QMainWindow):
         experimental.setEnabled(hybrid_action.isEnabled() and REGIONAL_XP in self.engines)
         experimental.setToolTip("Fit the selected photo’s XP surface with the experimental M8-R sparse solver.")
         xp_asset = self.actions["Generate Experimental XP"]
-        base_ready = self.runtime_issues is not None and self.runtime_issues.get(BASELINE) == []
-        xp_asset.setEnabled(ready and writable and EXPERIMENTAL_XP in self.engines and base_ready
+        xp_asset.setEnabled(ready and writable and EXPERIMENTAL_XP in self.engines
                             and self.photos.currentItem() is not None and (xp_issue is None or hybrid_cached))
-        xp_asset.setToolTip("Clean, wrap and rig the selected photo’s XP mesh."
-                            if xp_asset.isEnabled() else hybrid_action.toolTip())
+        xp_asset.setToolTip("Clean, quadrangulate and rig the selected photo’s XP mesh."
+                            if xp_asset.isEnabled() else "Requires a selected photo and a local XP runtime or compatible cached result.")
         busy_worker = self.worker or self.runtime_worker or self.xp_worker
         self.actions["Cancel"].setEnabled(busy_worker is not None and not busy_worker.cancel.is_set())
         current = False
