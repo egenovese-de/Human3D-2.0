@@ -64,8 +64,11 @@ def qualify(assets, xp, target, out, revision):
     assert window.actions["Generate 3D"].isEnabled()
     profile = {"revision": revision, "backend": backend.label, "qt": app.platformName(),
                "progress": stages, "duration_seconds": perf_counter() - start,
+               "viewport_publication_seconds": window.xp_viewport_seconds,
                "gui_timer_ticks": len(times) - 2, "max_gui_timer_gap_seconds": max(b-a for a, b in zip(times, times[1:])),
                "result": result.metadata}
+    assert result.metadata["diagnostics"]["backend"]["process_peak_rss_bytes"] > 0
+    assert profile["viewport_publication_seconds"] >= 0
     window.compare_toggle.setChecked(True)
     for view in range(4):
         window.orbit.setCurrentIndex(view)

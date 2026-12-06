@@ -163,8 +163,13 @@ def peak_rss():
 
         counters = Counters()
         counters.cb = ctypes.sizeof(counters)
-        process = ctypes.windll.kernel32.GetCurrentProcess()
-        if ctypes.windll.psapi.GetProcessMemoryInfo(process, ctypes.byref(counters), counters.cb):
+        get_process = ctypes.windll.kernel32.GetCurrentProcess
+        get_process.argtypes = []
+        get_process.restype = wintypes.HANDLE
+        get_metrics = ctypes.windll.psapi.GetProcessMemoryInfo
+        get_metrics.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+        get_metrics.restype = wintypes.BOOL
+        if get_metrics(get_process(), ctypes.byref(counters), counters.cb):
             return counters.PeakWorkingSetSize
         return None
 

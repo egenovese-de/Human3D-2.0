@@ -54,16 +54,6 @@ class Worker(QThread):
             self.successful.emit(result)
 
 
-class XPWorker(Worker):
-    def run(self):
-        try:
-            result = self.service.generate(self.request, self.cancel, self.progress.emit)
-        except Exception as error:
-            self.unsuccessful.emit((type(error).__name__, str(error), format_exc()))
-        else:
-            self.successful.emit(result)
-
-
 class ExportWorker(QThread):
     successful = Signal(str)
     unsuccessful = Signal(object)
@@ -145,6 +135,7 @@ class EmpiricalWindow(QMainWindow):
         self.export_worker = None
         self.xp_worker = None
         self.xp_service = None
+        self.xp_viewport_seconds = None
         self.runtime_failure = None
         self.runtime_issues = None
         self.runtime_assets = None
@@ -725,12 +716,13 @@ class EmpiricalWindow(QMainWindow):
         self.stage_history.clear()
         self.progress_box.show()
         self.state = State.PROCESSING
-        self.xp_worker = XPWorker(self.xp_service, target)
+        self.xp_viewport_seconds = None
+        self.xp_worker = Worker(self.xp_service, target)
         self.xp_worker.progress.connect(self.xp_progress)
         self.xp_worker.successful.connect(self.xp_success)
         self.xp_worker.unsuccessful.connect(self.xp_failure)
         self.xp_worker.finished.connect(self.xp_finished)
-        self.status.setText("Running XP on local CPU…")
+        self.status.setText(f"Running XP · {self.xp_backend.label}…")
         self.state_label.setText(self.state.value)
         self.update_actions()
         self.xp_worker.start()
@@ -744,7 +736,8 @@ class EmpiricalWindow(QMainWindow):
         self.refresh_results(result.id)
         self.state = State.COMPLETED if self.active_result is not None else State.FAILED
         self.status.setText(f"XP {self.state.value.lower()} · {result.metadata['duration_seconds']:.1f} s")
-        self.execution_label.setText(f"Viewport publication · {monotonic() - started:.2f} s")
+        self.xp_viewport_seconds = monotonic() - started
+        self.execution_label.setText(f"Viewport publication · {self.xp_viewport_seconds:.2f} s")
 
     def xp_failure(self, failure):
         kind, message, traceback = failure

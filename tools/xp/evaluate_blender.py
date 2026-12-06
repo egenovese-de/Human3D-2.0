@@ -190,7 +190,7 @@ def evaluate(case, directory, scene, camera, clay, render_meshes):
     ref_visible = visible(ref_tree, ref_samples)
     views = {"target": 0, "front": -yaw, "rear": 180 - yaw, "side": 90 - yaw, "quarter": 45 - yaw}
     # Independent held-out angles never coincide with a target angle.
-    measure_views = {"target": 0, "held_out_135": 135 - yaw, "held_out_225": 225 - yaw}
+    measure_views = {"target": 0, "held_out_135": 135 - yaw, "held_out_245": 245 - yaw}
     masks = {view: silhouette(bvh(ref_norm @ rotation(-angle).T, ref_faces))
              for view, angle in measure_views.items()}
     if render_meshes:

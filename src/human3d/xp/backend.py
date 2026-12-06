@@ -80,11 +80,13 @@ class LocalPIFuHD:
     def reconstruct(self, job, cancel, progress, *, require_receipt=True):
         if require_receipt and (issue := self.availability()):
             raise RuntimeError(issue)
+        started = monotonic()
         progress("Verifying model weights")
         for name, (_, digest, _) in ASSETS.items():
             if sha(self.root / name, cancel) != digest:
                 raise ValueError(f"XP model integrity failure: {name}. Rerun XP setup.")
         check_cancel(cancel)
+        verifying_seconds = monotonic() - started
         command = [str(self.python), "-u", str(Path(pifuhd.__file__).resolve()), str(self.root), str(job)]
         deadline = monotonic() + 1800
         log = job / "worker.log"
@@ -117,7 +119,9 @@ class LocalPIFuHD:
                     stream.seek(max(0, log.stat().st_size - 4000))
                     error = stream.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"PIFuHD exited with status {process.returncode}. {error.strip()}")
-        return json.loads((job / "backend.json").read_text(encoding="utf-8"))
+        result = json.loads((job / "backend.json").read_text(encoding="utf-8"))
+        result["timings_seconds"] = {"Verifying model weights": verifying_seconds, **result["timings_seconds"]}
+        return result
 
     @staticmethod
     def _progress(reader, notify):
