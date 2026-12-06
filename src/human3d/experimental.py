@@ -314,6 +314,26 @@ def calibration_entries(contents):
     return entries
 
 
+def bounded_parameter_sweep(basis, parameters, selected, steps, evaluate):
+    """G4 coordinate search with native modifier and adult age bounds."""
+    best = evaluate(parameters)
+    for step in steps:
+        for key in selected:
+            bounds = (.10, .90) if key in basis.globals else (-.65, .65)
+            if key == "Age":
+                bounds = (.49, .90)
+            center = parameters[key]
+            for sign in (-1, 1):
+                value = float(np.clip(center + sign * step, *bounds))
+                if value == parameters[key]:
+                    continue
+                trial = parameters | {key: value}
+                score = evaluate(trial)
+                if score < best:
+                    best, parameters = score, trial
+    return parameters
+
+
 def bounded_fit(basis, body, observations, checkpoint):
     """Reuse G4's bounded search and guarded progression towards rejected candidates."""
     quads = np.asarray([[index for index, _ in f["corners"]] for f in body["mesh"]["faces"]
@@ -366,30 +386,13 @@ def bounded_fit(basis, body, observations, checkpoint):
     seed = basis.initial.copy()
     candidates = [seed]
 
-    def sweep(parameters, selected, steps, evaluate):
-        best, _ = evaluate(parameters)
-        for step in steps:
-            for key in selected:
-                bounds = (.10, .90) if key in basis.globals else (-.65, .65)
-                if key == "Age":
-                    bounds = (.49, .90)
-                center = parameters[key]
-                for sign in (-1, 1):
-                    value = float(np.clip(center + sign * step, *bounds))
-                    if value == parameters[key]:
-                        continue
-                    trial = parameters | {key: value}
-                    score, _ = evaluate(trial)
-                    if score < best:
-                        best, parameters = score, trial
-        return parameters
 
     for gender in (.28, .72):
-        candidates.append(sweep(seed | {"Gender": gender}, fields, (.18,), low))
+        candidates.append(bounded_parameter_sweep(basis, seed | {"Gender": gender}, fields, (.18,), lambda p: low(p)[0]))
     best = min(candidates, key=lambda p: low(p)[0])
-    best = sweep(best, fields + list(basis.regional), (.12, .055), low)
+    best = bounded_parameter_sweep(basis, best, fields + list(basis.regional), (.12, .055), lambda p: low(p)[0])
     candidates.append(best)
-    candidates.append(sweep(best, fields + list(basis.regional), (.03,), final))
+    candidates.append(bounded_parameter_sweep(basis, best, fields + list(basis.regional), (.03,), lambda p: final(p)[0]))
     ranked = sorted(((final(parameters), parameters) for parameters in candidates), key=lambda entry: entry[0][0])
     rejected = []
     unsafe = None

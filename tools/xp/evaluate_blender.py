@@ -155,14 +155,17 @@ def export_obj(path, vertices, faces):
         np.savetxt(stream, faces + 1, fmt="f %d %d %d")
 
 
-def render(scene, camera, clay, directory, method, points, faces, views, *, closeup):
+def render(scene, camera, clay, directory, method, points, faces, views, *, closeup, smooth=True, wire=False):
     source = directory / (method + "-aligned.obj")
     export_obj(source, points, faces)
     bpy.ops.wm.obj_import(filepath=str(source), forward_axis="NEGATIVE_Z", up_axis="Y")
     obj, = bpy.context.selected_objects
     obj.data.materials.append(clay)
     for polygon in obj.data.polygons:
-        polygon.use_smooth = True
+        polygon.use_smooth = smooth
+    if wire:
+        modifier = obj.modifiers.new("Inspection wireframe", "WIREFRAME")
+        modifier.thickness = .00055
     orientations = [(name, angle, (0, 0, 0), 1.30) for name, angle in views.items()]
     if closeup:
         orientations.append(("torso", 25, (0, 0, .19), .55))
@@ -175,7 +178,8 @@ def render(scene, camera, clay, directory, method, points, faces, views, *, clos
     bpy.data.meshes.remove(mesh)
 
 
-def evaluate(case, directory, scene, camera, clay, render_meshes):
+def evaluate(case, directory, scene, camera, clay, render_meshes, *,
+             methods=("engine-a", "engine-b", "xp"), loader=load_mesh):
     directory.mkdir(parents=True, exist_ok=True)
     fixture = json.loads((case / "fixture.json").read_text())
     camera_matrix = np.asarray(fixture["camera_to_world"])
@@ -197,9 +201,9 @@ def evaluate(case, directory, scene, camera, clay, render_meshes):
         render(scene, camera, clay, directory, "ground-truth", ref_norm, ref_faces, views,
                closeup=fixture["pose"] == "front")
     rows = {}
-    for method in ("engine-a", "engine-b", "xp"):
+    for method in methods:
         try:
-            points, faces, metadata = load_mesh(case, method)
+            points, faces, metadata = loader(case, method)
         except (OSError, ValueError, KeyError) as error:
             info_path = case / (method + ".json")
             record = json.loads(info_path.read_text()) if info_path.exists() else {}
@@ -251,7 +255,7 @@ def evaluate(case, directory, scene, camera, clay, render_meshes):
             row["performance"] = metadata["timings_seconds"]
             row["peak_rss_bytes"] = metadata["process_peak_rss_bytes"]
         else:
-            row["benchmark_wall_seconds"] = metadata["benchmark_wall_seconds"]
+            row["benchmark_wall_seconds"] = metadata.get("benchmark_wall_seconds", metadata.get("duration_seconds"))
             row["estimated_yaw_deg"] = metadata["diagnostics"]["metrics"]["candidate_yaw_degrees"]
         if render_meshes:
             render(scene, camera, clay, directory, method, model, faces, views,
@@ -259,6 +263,7 @@ def evaluate(case, directory, scene, camera, clay, render_meshes):
         rows[method] = row
     (directory / "metrics.json").write_text(json.dumps({"fixture": fixture, "methods": rows}, indent=2))
     print("XP METRICS", case.name, {key: value["status"] for key, value in rows.items()}, flush=True)
+    return rows
 
 
 def main():

@@ -32,7 +32,10 @@ from .xp.backend import LocalPIFuHD
 from .xp.service import ENGINE_ID as XP, XPService, export_obj, verified as verified_xp
 
 
-ENGINE_NAMES = {BASELINE: "Engine A · M6 Baseline", "geometry": "Engine B · Geometry-driven experimental"}
+from .hybrid.engine import ENGINE_ID as HYBRID, HybridEngine, compatible as compatible_xp
+
+
+ENGINE_NAMES = {HYBRID: "Hybrid · XP volumetric transfer", BASELINE: "Engine A · M6 Baseline", "geometry": "Engine B · Geometry-driven experimental"}
 
 
 class Worker(QThread):
@@ -127,7 +130,7 @@ class Comparison(QWidget):
 class EmpiricalWindow(QMainWindow):
     def __init__(self, engines, revision, *, settings=None, reopen=True, runtime_root=None, xp_backend=None):
         super().__init__()
-        self.engines, self.revision = engines, revision
+        self.engines, self.revision = dict(engines), revision
         self.settings = settings if settings is not None else QSettings("Human3D", "Empirical Desktop")
         self.service = None
         self.worker = None
@@ -136,6 +139,8 @@ class EmpiricalWindow(QMainWindow):
         self.xp_worker = None
         self.xp_service = None
         self.xp_viewport_seconds = None
+        self.hybrid_stages = {}
+        self.hybrid_normal = None
         self.runtime_failure = None
         self.runtime_issues = None
         self.runtime_assets = None
@@ -149,6 +154,8 @@ class EmpiricalWindow(QMainWindow):
         xp_root = os.environ.get("HUMAN3D_XP_HOME")
         xp_root = Path(xp_root) if xp_root else Path(self.runtime_root or Path.cwd()) / "local-data" / "xp"
         self.xp_backend = xp_backend if xp_backend is not None else LocalPIFuHD(xp_root.resolve())
+        if self.runtime_assets is not None and "geometry" in self.engines:
+            self.engines[HYBRID] = HybridEngine(self.runtime_assets, self.xp_backend)
         self.state = State.INITIALIZING if self.runtime_assets else State.READY
         self.stage_started = self.last_event = self.last_checkpoint = 0.0
         self.completed_stages = []
@@ -186,7 +193,7 @@ class EmpiricalWindow(QMainWindow):
         actions = [
             ("New Project", self.new_project), ("Open Project", self.open_project),
             ("Import Photos", self.import_dialog), ("Generate 3D", self.generate),
-            ("Generate XP", self.generate_xp), ("Cancel", self.cancel), ("Export 3D", self.export_dialog),
+            ("Generate XP", self.generate_xp), ("Generate Hybrid", self.generate_hybrid), ("Cancel", self.cancel), ("Export 3D", self.export_dialog),
         ]
         self.actions = {}
         icons = {
@@ -195,6 +202,7 @@ class EmpiricalWindow(QMainWindow):
             "Import Photos": QStyle.StandardPixmap.SP_FileDialogDetailedView,
             "Generate 3D": QStyle.StandardPixmap.SP_MediaPlay,
             "Generate XP": QStyle.StandardPixmap.SP_MediaPlay,
+            "Generate Hybrid": QStyle.StandardPixmap.SP_MediaPlay,
             "Cancel": QStyle.StandardPixmap.SP_MediaStop,
             "Export 3D": QStyle.StandardPixmap.SP_DialogSaveButton,
         }
@@ -671,6 +679,18 @@ class EmpiricalWindow(QMainWindow):
             ready and writable and xp_issue is None and self.xp_service is not None
             and self.photos.currentItem() is not None
         )
+        hybrid_ready = self.runtime_issues is not None and self.runtime_issues.get("geometry") == []
+        hybrid_cached = False
+        if ready and self.xp_service is not None and xp_issue is not None and hybrid_ready:
+            photos = self.service.session.store.load().photos
+            target = next((photo for photo in photos.photos if photo.id == photos.target), None)
+            hybrid_cached = target is not None and any(
+                compatible_xp(result, target.digest) for result in self.xp_service.results())
+        hybrid_action = self.actions["Generate Hybrid"]
+        hybrid_action.setEnabled(ready and writable and HYBRID in self.engines and hybrid_ready
+                                 and self.photos.currentItem() is not None and (xp_issue is None or hybrid_cached))
+        hybrid_action.setToolTip("Use the selected photograph and its XP mesh." if hybrid_action.isEnabled()
+                                 else "Requires MakeHuman runtime and local XP setup or a compatible cached result.")
         busy_worker = self.worker or self.runtime_worker or self.xp_worker
         self.actions["Cancel"].setEnabled(busy_worker is not None and not busy_worker.cancel.is_set())
         current = False
@@ -678,8 +698,13 @@ class EmpiricalWindow(QMainWindow):
         if xp_selected:
             current = True
         elif self.active_result is not None and self.service is not None:
-            current = result_matches(self.active_result, self.service.session.store.load(), self.engine.currentData(),
-                                     self.garment.currentData(), self.calibration)
+            is_hybrid = self.active_result.metadata["request"]["engine"] == HYBRID
+            current = result_matches(self.active_result, self.service.session.store.load(),
+                                     HYBRID if is_hybrid else self.engine.currentData(),
+                                     None if is_hybrid else self.garment.currentData(),
+                                     None if is_hybrid else self.calibration)
+            if is_hybrid and isinstance(self.pose.currentData(), str):
+                current = False
             revision = self.active_result.metadata["request"].get("application_revision", "unknown")
             current = (current and self.latest_success == self.active_result.id
                        and self.current_attempt in (None, self.active_result.id) and revision == self.revision)
@@ -688,7 +713,8 @@ class EmpiricalWindow(QMainWindow):
             self.result_label.setToolTip(f"Result: {self.active_result.id}\nApplication revision: {revision}")
         self.actions["Export 3D"].setEnabled(ready and current)
         self.actions["Export 3D"].setToolTip("Export the current validated representation" if current else "Generate a current result first. Historical export is available in advanced settings.")
-        self.history_export_button.setEnabled(ready and self.active_result is not None and not current)
+        self.history_export_button.setEnabled(ready and self.active_result is not None and not current
+                                             and not isinstance(self.pose.currentData(), str))
         self.export_status.setText("Export: validated XP OBJ available" if ready and xp_selected else
                                    "Export: current validated asset available" if ready and current else
                                    "Export: historical asset only (advanced settings)" if ready and self.active_result else
@@ -755,13 +781,20 @@ class EmpiricalWindow(QMainWindow):
         self.state_label.setText(self.state.value)
         self.update_actions()
 
+    def generate_hybrid(self):
+        if self.actions["Generate Hybrid"].isEnabled():
+            self.start_reconstruction(HYBRID)
+
     def generate(self):
-        if not self.actions["Generate 3D"].isEnabled() or self.service is None:
+        if self.actions["Generate 3D"].isEnabled():
+            self.start_reconstruction(self.engine.currentData())
+
+    def start_reconstruction(self, engine):
+        if self.service is None:
             return
 
         def start():
-            engine = self.engine.currentData()
-            request = self.service.request(engine, self.garment.currentData(),
+            request = self.service.request(engine, None if engine == HYBRID else self.garment.currentData(),
                                            self.calibration if engine == "geometry" else None)
             self.current_attempt = request.id
             self.warning_count = 0
@@ -972,6 +1005,8 @@ class EmpiricalWindow(QMainWindow):
 
     def show_result(self, *_):
         selected = self.results.currentData()
+        self.hybrid_stages = {}
+        self.hybrid_normal = None
         self.active_result = None
         self.retire_canvas()
         self.placeholder.setText("No valid reconstruction selected. Generate 3D to create one.")
@@ -1076,6 +1111,12 @@ class EmpiricalWindow(QMainWindow):
             if "target" in preview:
                 self.pose.addItem("Target Pose", True)
                 self.pose.setCurrentIndex(1)
+            if result.metadata["request"]["engine"] == HYBRID:
+                self.hybrid_normal = ((rest, posed), faces)
+                for key, label in (("initial", "Initial MakeHuman"), ("native_fit", "Native Fit"), ("xp_vertices", "Registered XP")):
+                    if key in preview:
+                        self.hybrid_stages[key] = (preview[key], preview["xp_faces"] if key == "xp_vertices" else faces)
+                        self.pose.addItem(label, key)
         self.placeholder.hide()
         self.preview_layout.addWidget(self.canvas, 1)
         self.active_result = result
@@ -1086,7 +1127,15 @@ class EmpiricalWindow(QMainWindow):
         if self.canvas is not None:
             self.canvas.mode = self.style.currentText()
             self.canvas.show_garment = self.layers.isChecked()
-            self.canvas.set_posed(bool(self.pose.currentData()))
+            view = self.pose.currentData()
+            if self.hybrid_normal is not None:
+                if isinstance(view, str):
+                    vertices, self.canvas.faces = self.hybrid_stages[view]
+                    self.canvas.vertices = (vertices, vertices)
+                else:
+                    self.canvas.vertices, self.canvas.faces = self.hybrid_normal
+                self.update_actions()
+            self.canvas.set_posed(view is True)
 
     def set_orbit(self, index):
         if self.canvas is not None:
@@ -1127,7 +1176,7 @@ class EmpiricalWindow(QMainWindow):
 
     def export_dialog(self, historical=False):
         result = self.active_result
-        if result is None or self.busy():
+        if result is None or self.busy() or isinstance(self.pose.currentData(), str):
             return
         if result.metadata["request"]["engine"] == XP:
             destination, _ = QFileDialog.getSaveFileName(self, "Export XP OBJ", "human3d-xp.obj", "Wavefront OBJ (*.obj)")
