@@ -28,6 +28,8 @@ from .reconstruction import BASELINE, M6Engine, ReconstructionService, sha_file
 from .session import Session
 from .runtime_feedback import State, inspect_runtime, result_matches, writable_project, ResourceSampler, explain_failure, processing_activity
 from .thumbnails import thumbnail
+from .xp.backend import LocalPIFuHD
+from .xp.service import ENGINE_ID as XP, XPService, export_obj, verified as verified_xp
 
 
 ENGINE_NAMES = {BASELINE: "Engine A · M6 Baseline", "geometry": "Engine B · Geometry-driven experimental"}
@@ -43,6 +45,16 @@ class Worker(QThread):
         self.service, self.request = service, request
         self.cancel = Event()
 
+    def run(self):
+        try:
+            result = self.service.generate(self.request, self.cancel, self.progress.emit)
+        except Exception as error:
+            self.unsuccessful.emit((type(error).__name__, str(error), format_exc()))
+        else:
+            self.successful.emit(result)
+
+
+class XPWorker(Worker):
     def run(self):
         try:
             result = self.service.generate(self.request, self.cancel, self.progress.emit)
@@ -123,7 +135,7 @@ class Comparison(QWidget):
 
 
 class EmpiricalWindow(QMainWindow):
-    def __init__(self, engines, revision, *, settings=None, reopen=True, runtime_root=None):
+    def __init__(self, engines, revision, *, settings=None, reopen=True, runtime_root=None, xp_backend=None):
         super().__init__()
         self.engines, self.revision = engines, revision
         self.settings = settings if settings is not None else QSettings("Human3D", "Empirical Desktop")
@@ -131,6 +143,8 @@ class EmpiricalWindow(QMainWindow):
         self.worker = None
         self.runtime_worker = None
         self.export_worker = None
+        self.xp_worker = None
+        self.xp_service = None
         self.runtime_failure = None
         self.runtime_issues = None
         self.runtime_assets = None
@@ -141,6 +155,9 @@ class EmpiricalWindow(QMainWindow):
             self.runtime_root = Path(runtime_root).resolve() if runtime_root else self.runtime_assets.parents[1]
         else:
             self.runtime_issues = {key: [] for key in engines}  # Explicitly injected test engines
+        xp_root = os.environ.get("HUMAN3D_XP_HOME")
+        xp_root = Path(xp_root) if xp_root else Path(self.runtime_root or Path.cwd()) / "local-data" / "xp"
+        self.xp_backend = xp_backend if xp_backend is not None else LocalPIFuHD(xp_root.resolve())
         self.state = State.INITIALIZING if self.runtime_assets else State.READY
         self.stage_started = self.last_event = self.last_checkpoint = 0.0
         self.completed_stages = []
@@ -178,7 +195,7 @@ class EmpiricalWindow(QMainWindow):
         actions = [
             ("New Project", self.new_project), ("Open Project", self.open_project),
             ("Import Photos", self.import_dialog), ("Generate 3D", self.generate),
-            ("Cancel", self.cancel), ("Export 3D", self.export_dialog),
+            ("Generate XP", self.generate_xp), ("Cancel", self.cancel), ("Export 3D", self.export_dialog),
         ]
         self.actions = {}
         icons = {
@@ -186,6 +203,7 @@ class EmpiricalWindow(QMainWindow):
             "Open Project": QStyle.StandardPixmap.SP_DialogOpenButton,
             "Import Photos": QStyle.StandardPixmap.SP_FileDialogDetailedView,
             "Generate 3D": QStyle.StandardPixmap.SP_MediaPlay,
+            "Generate XP": QStyle.StandardPixmap.SP_MediaPlay,
             "Cancel": QStyle.StandardPixmap.SP_MediaStop,
             "Export 3D": QStyle.StandardPixmap.SP_DialogSaveButton,
         }
@@ -335,6 +353,8 @@ class EmpiricalWindow(QMainWindow):
         bottom.addWidget(self.state_label)
         bottom.addPermanentWidget(self.readiness_label)
         bottom.addPermanentWidget(self.resources)
+        self.xp_label = QLabel()
+        status_row.addWidget(self.xp_label)
         self.setup_button = QPushButton("Setup / Repair")
         self.setup_button.clicked.connect(lambda: self.start_runtime_check(repair=True))
         status_row.addWidget(self.setup_button)
@@ -442,7 +462,7 @@ class EmpiricalWindow(QMainWindow):
         self.state_label.setText(self.state.value)
 
     def busy(self):
-        return self.worker is not None or self.runtime_worker is not None or self.export_worker is not None
+        return any(worker is not None for worker in (self.worker, self.runtime_worker, self.export_worker, self.xp_worker))
 
     def sample_resources(self):
         cpu, rss, available = self.resource_sampler.sample()
@@ -499,6 +519,7 @@ class EmpiricalWindow(QMainWindow):
             raise RuntimeError("Wait for the active operation to stop.")
         session = Session(Path(directory).resolve(), create=create)
         self.service = ReconstructionService(session, self.engines, self.revision)
+        self.xp_service = XPService(session.store.directory, self.xp_backend, self.revision)
         project_id = session.store.load().id
         self.calibration = self.settings.value("calibration/" + project_id, "") or None
         for control, key in ((self.engine, "engine"), (self.garment, "garment")):
@@ -651,10 +672,21 @@ class EmpiricalWindow(QMainWindow):
         for text in ("New Project", "Open Project", "Import Photos"):
             self.actions[text].setEnabled(ready)
         self.actions["Generate 3D"].setEnabled(ready and issues == [] and writable and self.photos.count() > 0)
-        busy_worker = self.worker or self.runtime_worker
+        xp_issue = self.xp_backend.availability()
+        self.xp_label.setText(f"XP · {self.xp_backend.label}" + (" · Setup required" if xp_issue else " · Ready"))
+        self.xp_label.setToolTip(xp_issue or "XP uses only the selected photograph.")
+        self.actions["Generate XP"].setToolTip(self.xp_label.toolTip())
+        self.actions["Generate XP"].setEnabled(
+            ready and writable and xp_issue is None and self.xp_service is not None
+            and self.photos.currentItem() is not None
+        )
+        busy_worker = self.worker or self.runtime_worker or self.xp_worker
         self.actions["Cancel"].setEnabled(busy_worker is not None and not busy_worker.cancel.is_set())
         current = False
-        if self.active_result is not None and self.service is not None:
+        xp_selected = self.active_result is not None and self.active_result.metadata["request"]["engine"] == XP
+        if xp_selected:
+            current = True
+        elif self.active_result is not None and self.service is not None:
             current = result_matches(self.active_result, self.service.session.store.load(), self.engine.currentData(),
                                      self.garment.currentData(), self.calibration)
             revision = self.active_result.metadata["request"].get("application_revision", "unknown")
@@ -666,7 +698,8 @@ class EmpiricalWindow(QMainWindow):
         self.actions["Export 3D"].setEnabled(ready and current)
         self.actions["Export 3D"].setToolTip("Export the current validated representation" if current else "Generate a current result first. Historical export is available in advanced settings.")
         self.history_export_button.setEnabled(ready and self.active_result is not None and not current)
-        self.export_status.setText("Export: current validated asset available" if ready and current else
+        self.export_status.setText("Export: validated XP OBJ available" if ready and xp_selected else
+                                   "Export: current validated asset available" if ready and current else
                                    "Export: historical asset only (advanced settings)" if ready and self.active_result else
                                    "Export: unavailable during active work" if not ready else "Export: no validated asset")
         self.evidence_button.setEnabled(ready and self.results.count() > 0 and self.results.currentData() is not None)
@@ -676,6 +709,58 @@ class EmpiricalWindow(QMainWindow):
         self.calibration_button.setEnabled(ready and self.service is not None and self.engine.currentData() == "geometry")
         self.garment.setEnabled(ready)
         self.results.setEnabled(ready)
+
+    def generate_xp(self):
+        if not self.actions["Generate XP"].isEnabled():
+            return
+        photos = self.service.session.store.load().photos
+        target = next((photo for photo in photos.photos if photo.id == photos.target), None)
+        if target is None:
+            return
+        self.execution_label.clear()
+        self.progress_heading.setText("XP reconstruction progress")
+        self.progress_detail.setText("Preparing selected target")
+        self.overall_progress.setRange(0, 0)
+        self.stage_progress.hide()
+        self.stage_history.clear()
+        self.progress_box.show()
+        self.state = State.PROCESSING
+        self.xp_worker = XPWorker(self.xp_service, target)
+        self.xp_worker.progress.connect(self.xp_progress)
+        self.xp_worker.successful.connect(self.xp_success)
+        self.xp_worker.unsuccessful.connect(self.xp_failure)
+        self.xp_worker.finished.connect(self.xp_finished)
+        self.status.setText("Running XP on local CPU…")
+        self.state_label.setText(self.state.value)
+        self.update_actions()
+        self.xp_worker.start()
+
+    def xp_progress(self, stage):
+        if self.xp_worker is not None and not self.xp_worker.cancel.is_set():
+            self.progress_detail.setText(stage)
+
+    def xp_success(self, result):
+        started = monotonic()
+        self.refresh_results(result.id)
+        self.state = State.COMPLETED if self.active_result is not None else State.FAILED
+        self.status.setText(f"XP {self.state.value.lower()} · {result.metadata['duration_seconds']:.1f} s")
+        self.execution_label.setText(f"Viewport publication · {monotonic() - started:.2f} s")
+
+    def xp_failure(self, failure):
+        kind, message, traceback = failure
+        cancelled = kind == "Cancelled"
+        self.state = State.CANCELLED if cancelled else State.FAILED
+        self.status.setText("XP cancelled." if cancelled else f"XP failed. {message.splitlines()[0][:240]}")
+        self.diagnostics.appendPlainText(f"{kind}: {message}\n{traceback}")
+
+    def xp_finished(self):
+        self.xp_worker.deleteLater()
+        self.xp_worker = None
+        self.progress_box.hide()
+        self.progress_heading.setText("Reconstruction progress")
+        self.stage_progress.show()
+        self.state_label.setText(self.state.value)
+        self.update_actions()
 
     def generate(self):
         if not self.actions["Generate 3D"].isEnabled() or self.service is None:
@@ -816,6 +901,13 @@ class EmpiricalWindow(QMainWindow):
                 self.placeholder.setText(self.status.text())
 
     def cancel(self):
+        if self.xp_worker is not None:
+            self.xp_worker.cancel.set()
+            self.state = State.CANCELLING
+            self.state_label.setText(self.state.value)
+            self.status.setText("Cancellation pending · stopping XP")
+            self.update_actions()
+            return
         busy = self.worker or self.runtime_worker
         if busy is not None:
             self.state = State.CANCELLING
@@ -866,12 +958,13 @@ class EmpiricalWindow(QMainWindow):
             self.latest_success = next((r.id for r in results if r.metadata["status"] == "complete"), None)
             if self.current_attempt is None and results:
                 self.current_attempt = results[0].id
+            results += self.xp_service.results() if self.xp_service is not None else []
             if not results:
                 self.results.addItem("No completed reconstructions")
             for result in results:
                 info = result.metadata
                 request = info["request"]
-                name = ENGINE_NAMES.get(request["engine"], request["engine"])
+                name = "Generate XP" if request["engine"] == XP else ENGINE_NAMES.get(request["engine"], request["engine"])
                 time = info["finished_at"].replace("T", " ")[:19]
                 target = next(photo["name"] for photo in request["photos"]["photos"]
                               if photo["id"] == request["photos"]["target"])
@@ -897,6 +990,11 @@ class EmpiricalWindow(QMainWindow):
         self.style.clear()
         self.style.addItems(("Clay", "Wireframe"))
         self.diagnostics.clear()
+        if selected is not None and selected.metadata["request"]["engine"] == XP:
+            self.show_xp_result(selected)
+            self.refresh_comparison()
+            self.update_actions()
+            return
         if selected is not None:
             info = selected.metadata
             diagnostics = info["diagnostics"]
@@ -939,6 +1037,31 @@ class EmpiricalWindow(QMainWindow):
                     self.update_photo_state(photo_id, record["status"], record.get("message", ""))
         self.refresh_comparison()
         self.update_actions()
+
+    def show_xp_result(self, result):
+        info = result.metadata
+        target = info["request"]["photos"]["photos"][0]["name"]
+        mesh = info["diagnostics"]["metrics"]
+        self.diagnostics.setPlainText(json.dumps(info, indent=2, ensure_ascii=False))
+        self.result_label.setText(f"XP result · {result.id[:12]}")
+        self.summary_label.setText(f"Target: {target} · Native pose · Unknown absolute scale\n"
+                                   f"{mesh['vertices']:,} vertices · {mesh['faces']:,} triangles · "
+                                   f"{mesh['component_count']} connected components")
+        self.guard(lambda: self.load_xp_preview(result))
+        if self.active_result is None:
+            self.placeholder.setText("Stored XP geometry unavailable · integrity check failed")
+
+    def load_xp_preview(self, result):
+        with np.load(verified_xp(result, "preview.npz"), allow_pickle=False) as preview:
+            vertices, faces = preview["vertices"], preview["faces"]
+        self.canvas = MeshCanvas({"vertices": vertices}, vertices, vertices, minimum=(220, 190),
+                                 face_indices=faces, cache_frames=True)
+        self.pose.addItem("Native Pose", False)
+        self.placeholder.hide()
+        self.preview_layout.addWidget(self.canvas, 1)
+        self.active_result = result
+        self.set_orbit(self.orbit.currentIndex())
+        self.update_preview()
 
     def load_preview(self, result):
         path = result.file("preview.npz")
@@ -996,7 +1119,8 @@ class EmpiricalWindow(QMainWindow):
                     frame = ImageOps.exif_transpose(img).convert("RGBA")
                     frame.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
                     photo = QPixmap.fromImage(ImageQt(frame))
-                label = f"{target['name']} · Projection unavailable"
+                label = (f"{target['name']} · XP target photograph"
+                         if info["request"]["engine"] == XP else f"{target['name']} · Projection unavailable")
                 if "overlay.png" in info["artifacts"]:
                     overlay.load(str(self.active_result.file("overlay.png")))
                     camera = info["diagnostics"]["metrics"]["camera_model"]
@@ -1011,6 +1135,14 @@ class EmpiricalWindow(QMainWindow):
     def export_dialog(self, historical=False):
         result = self.active_result
         if result is None or self.busy():
+            return
+        if result.metadata["request"]["engine"] == XP:
+            destination, _ = QFileDialog.getSaveFileName(self, "Export XP OBJ", "human3d-xp.obj", "Wavefront OBJ (*.obj)")
+            if destination:
+                path = Path(destination)
+                if not path.suffix:
+                    path = path.with_suffix(".obj")
+                self.start_export(lambda: export_obj(result, path), f"Exported {path.name}")
             return
         if not self.actions["Export 3D"].isEnabled():
             if not historical:
@@ -1079,7 +1211,7 @@ class EmpiricalWindow(QMainWindow):
         if self.export_worker is not None:
             self.status.setText("Export is finishing atomically. Close the window when it completes.")
             event.ignore()
-        elif self.worker is not None or self.runtime_worker is not None:
+        elif self.worker is not None or self.runtime_worker is not None or self.xp_worker is not None:
             self.cancel()
             event.ignore()
         else:

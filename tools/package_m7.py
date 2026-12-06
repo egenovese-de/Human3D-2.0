@@ -8,7 +8,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from human3d import __version__
 
 ROOT = Path(__file__).resolve().parents[1]
-INCLUDE = ("src", "DOCS", "tools/provision_m7_assets.py", "requirements-windows.lock",
+INCLUDE = ("src", "DOCS", "tools/provision_m7_assets.py", "tools/setup_xp.py", "requirements-windows.lock",
            "LICENSE", "README.md", "pyproject.toml", "Setup-Human3D.ps1", "Launch-Human3D.cmd")
 
 
