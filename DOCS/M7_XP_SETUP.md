@@ -1,0 +1,26 @@
+# Install Generate XP
+
+Use the Windows distribution for `development/m7-xp` or check out that branch. Complete the [normal M7 setup](M7_WINDOWS_INSTALL.md) with 64-bit Python 3.11.9. Read the [XP backend terms](M7_XP_BACKENDS.md) before the opt-in install. The XP runtime is separate from the desktop Python environment. Budget 5 GB of free disk space for installation and downloads. Model initialization and inference on the Linux qualification host peaked around 4 GiB of process memory.
+
+From the extracted project directory in PowerShell, run once:
+
+```powershell
+$env:PYTHONPATH = "$PWD/src"
+& .\.venv\Scripts\python.exe tools/setup_xp.py --accept-noncommercial
+.\Launch-Human3D.cmd
+```
+
+Setup downloads and verifies the upstream source archive and model weights by SHA-256. It creates `local-data/xp/python`, runs real inference on a pinned synthetic fixture, validates the mesh and writes `ready.json`. Rerunning setup reuses hash-verified downloads. A working directory with a space in its path is supported by argument passing. If using a separate writable disk, pass `--home <path>` and set `HUMAN3D_XP_HOME` to that same path before launch.
+
+On Linux, use the regular app Python environment and run:
+
+```bash
+PYTHONPATH=src python tools/setup_xp.py --accept-noncommercial
+PYTHONPATH=src python -m human3d.empirical_desktop
+```
+
+Use **Import Photos**, select the target and choose **Generate XP**. Prefer a single, fully framed person. If several people are confidently detected, the attempt reports ambiguity. The XP label identifies local CPU execution. All inference stays on the machine. Stage names describe current work rather than elapsed-time estimates. Cancel stops the worker and leaves earlier results available.
+
+Select an XP result in the result list. Use Clay, Wireframe, orbit/zoom/pan and Compare Photo. Export 3D writes the selected XP result as OBJ. In Blender, use **File → Import → Wavefront (.obj)** with Forward **-Z**, Up **Y** to obtain world +Z up and -Y front. The export preserves native scale and uses smooth mesh normals. XP provides no rig, UV/texture, USD or USDZ export. A/B export behavior is unchanged.
+
+The runtime downloads public materials during setup. Inference requires neither a network connection nor credentials. Use the error detail under Diagnostics & Settings to distinguish missing/corrupt setup assets from image admission failures.

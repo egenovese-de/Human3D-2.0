@@ -17,7 +17,7 @@ def qualify(source, output):
             expected.append(list(map(float, terms[1:])))
         elif terms and terms[0] == "f":
             expected_faces.append([int(field.split("/")[0]) - 1 for field in terms[1:]])
-    assert bpy.ops.wm.obj_import(filepath=str(source), forward_axis="Z", up_axis="Y") == {"FINISHED"}
+    assert bpy.ops.wm.obj_import(filepath=str(source), forward_axis="NEGATIVE_Z", up_axis="Y") == {"FINISHED"}
     mesh_object, = (obj for obj in bpy.context.scene.objects if obj.type == "MESH")
     mesh = mesh_object.data
     actual = np.asarray([tuple(mesh_object.matrix_world @ vertex.co) for vertex in mesh.vertices])

@@ -55,7 +55,7 @@ def material(name, color):
     return mat
 
 
-def reference(vertices, faces, height, shape, articulated):
+def reference(vertices, height, shape, articulated):
     points = vertices.copy()
     points[:, 0] -= (points[:, 0].max() + points[:, 0].min()) / 2
     points[:, 1] -= (points[:, 1].max() + points[:, 1].min()) / 2
@@ -96,7 +96,7 @@ def main(bundle, output):
         for view, yaw in VIEWS.items():
             case = output / f"{subject}-{view}"
             case.mkdir(exist_ok=True)
-            points = reference(vertices, faces, height, shape, view == "articulated")
+            points = reference(vertices, height, shape, view == "articulated")
             mesh = bpy.data.meshes.new("Ground truth")
             mesh.from_pydata(points.tolist(), [], faces.tolist())
             mesh.update()

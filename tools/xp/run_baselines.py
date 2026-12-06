@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import shutil
 import tempfile
 from threading import Event
 from time import perf_counter
@@ -13,7 +14,7 @@ from human3d.reconstruction import BASELINE, ReconstructionService
 from human3d.session import Session
 
 
-def run(fixtures, assets, revision, choices):
+def run(fixtures, assets, revision, choices, keep_usd):
     engines = configured_engines(assets)
     for case in sorted(fixtures.glob("*")):
         if not (case / "fixture.json").is_file() or choices and case.name not in choices:
@@ -38,6 +39,10 @@ def run(fixtures, assets, revision, choices):
                     with np.load(result.file("preview.npz"), allow_pickle=False) as preview:
                         np.savez_compressed(case / f"{name}.npz", **{k: preview[k] for k in ("faces", "target") if k in preview})
                         metadata["target_available"] = "target" in preview
+                    if keep_usd:
+                        source = next((name for name in metadata["artifacts"] if name.startswith("target.usd")), None)
+                        if source is not None:
+                            shutil.copyfile(result.file(source), case / f"{name}{Path(source).suffix}")
                 metadata["benchmark_wall_seconds"] = perf_counter() - start
                 metadata_file.write_text(json.dumps(metadata, indent=2))
                 print(f"{case.name} {name} {metadata['status']} {metadata.get('target_available', False)} "
@@ -50,5 +55,6 @@ if __name__ == "__main__":
     parser.add_argument("assets", type=Path)
     parser.add_argument("revision")
     parser.add_argument("cases", nargs="*")
+    parser.add_argument("--keep-usd", action="store_true")
     args = parser.parse_args()
-    run(args.fixtures.resolve(), args.assets.resolve(), args.revision, args.cases)
+    run(args.fixtures.resolve(), args.assets.resolve(), args.revision, args.cases, args.keep_usd)
