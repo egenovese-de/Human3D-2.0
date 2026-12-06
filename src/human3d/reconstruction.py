@@ -246,7 +246,7 @@ class ReconstructionService:
                     self._check_inputs(request)
                     originals = OriginalStore(self.session.store.directory)
                     for photo in request.photos.photos:
-                        if photo.included:
+                        if photo.included and (not getattr(engine, "single_target", False) or photo.id == request.photos.target):
                             originals.verify(photo.digest)
                 canonical = engine.reconstruct(self.session, request, output, execution)
                 if not (output / "preview.npz").is_file() or not any(output.glob("canonical.usd*")):

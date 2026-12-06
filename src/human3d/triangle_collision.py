@@ -75,7 +75,7 @@ def _triangles(values, epsilon):
     return triangles, normals / area_twice[:, None]
 
 
-def triangle_contact_pairs(first, second, *, epsilon=1e-7, self_query=False):
+def triangle_contact_pairs(first, second, *, epsilon=1e-7, self_query=False, vertex_ids=None):
     """Yield indexed contacts, counting each pair once in a self-contact query."""
     if not np.isfinite(epsilon) or epsilon <= 0:
         raise ValueError("invalid_collision_epsilon")
@@ -97,6 +97,8 @@ def triangle_contact_pairs(first, second, *, epsilon=1e-7, self_query=False):
         candidates = candidates[within]
         if self_query:
             candidates = candidates[candidates > i]
+        if vertex_ids is not None:
+            candidates = candidates[~(vertex_ids[candidates, :, None] == vertex_ids[i]).any(axis=(1, 2))]
         for j in candidates:
             contact = _classify(first[i], second[j], normals_a[i], normals_b[j], epsilon)
             if contact:

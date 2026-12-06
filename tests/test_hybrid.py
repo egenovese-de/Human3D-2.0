@@ -30,3 +30,11 @@ class HybridTests(TestCase):
         self.assertAlmostEqual(lattice.min_determinant(controls), 1.)
         controls[:, 0] = -2 * grid[:, 0]
         self.assertLess(lattice.min_determinant(controls), 0.)
+
+    def test_self_contact_guard_ignores_shared_vertices(self):
+        from human3d.hybrid.geometry import transverse_crossings
+
+        points = np.array([[-1., -1, 0], [1, -1, 0], [0, 1, 0], [0, .8, 1],
+                           [0, .8, -1], [0, -0.5, 0], [2, -1, 1]])
+        triangles = np.array([[0, 1, 2], [3, 4, 5], [0, 1, 6]])
+        self.assertEqual(transverse_crossings(points, triangles, lambda: None), {(0, 1)})

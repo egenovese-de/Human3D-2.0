@@ -15,7 +15,7 @@ from make_fixtures import configure, material
 
 BASELINES = ("engine-a", "engine-b", "xp")
 STAGES = {"initial": "initial_posed", "native-fit": "native_posed", "coarse-ffd": "ffd_4_posed",
-          "hybrid": "target"}
+          "fine-ffd": "ffd_6_posed", "hybrid": "target"}
 
 
 def crossings(vertices, triangles):

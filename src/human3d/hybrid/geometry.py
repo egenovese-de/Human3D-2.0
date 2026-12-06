@@ -1,13 +1,16 @@
 """Target-pose registration and bounded anatomical transfer of XP evidence."""
 from dataclasses import dataclass
+from time import perf_counter
 
 import numpy as np
-from scipy.sparse import coo_matrix
+from scipy.sparse import coo_matrix, diags
 from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import spsolve
 from scipy.spatial import cKDTree
 
 from ..experimental import bounded_parameter_sweep
 from ..native_rig import pose_transforms, rebind_joints, validate_pose, validate_rebind
+from ..triangle_collision import triangle_contact_pairs
 from .ffd import Lattice
 
 
@@ -242,6 +245,20 @@ def loss(regions, points, height):
     return {key: float(np.mean([row[key] for row in per_region.values()])) for key in ("surface", "sections")}, per_region
 
 
+def transverse_crossings(vertices, triangles, checkpoint):
+    points = vertices[triangles]
+    areas = np.linalg.norm(np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]), axis=1)
+    keep = areas > 1e-9
+    indices = np.flatnonzero(keep)
+    geometry = points[keep]
+    checkpoint()
+    pairs = triangle_contact_pairs(geometry, geometry, self_query=True, epsilon=1e-9,
+                                   vertex_ids=triangles[keep])
+    crossings = {(int(indices[a]), int(indices[b])) for a, b, contact in pairs if contact == "crossing"}
+    checkpoint()
+    return crossings
+
+
 def quality(vertices, triangles):
     edges = np.stack((vertices[triangles[:, 1]] - vertices[triangles[:, 0]],
                       vertices[triangles[:, 2]] - vertices[triangles[:, 0]]), axis=1)
@@ -260,9 +277,21 @@ def quality(vertices, triangles):
             "nonmanifold_edge_count": int((counts > 2).sum()), "degenerate_faces": int((area < 1e-12).sum())}
 
 
+def local_displacement(triangles, size, ids, residual, weights):
+    """Screened Laplacian on displacement, with a fixed unobserved region."""
+    edges = np.unique(np.sort(triangles[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1), axis=0)
+    # Hold the unobserved vertices fixed, including transition boundaries.
+    i, j = edges.T
+    adjacency = coo_matrix((np.ones(len(i) * 2), (np.r_[i, j], np.r_[j, i])), shape=(size, size)).tocsr()
+    degree = np.asarray(adjacency.sum(axis=1)).ravel()[ids]
+    system = diags(degree + 3 + weights) - adjacency[ids][:, ids]
+    return spsolve(system.tocsc(), residual * weights[:, None])
+
+
 def fit(body, basis, alignment, reference, ref_faces, registration, quads, silhouette, checkpoint,
         *, confidence=True, volume_weight=.30, canonical_proxy=False):
     """Fit native controls then test guarded coarse and fine G6 fields."""
+    stage_started = perf_counter()
     rig_skin = packed_skin(body)
     neutral = basis.evaluate({})
     ids = np.unique(quads)
@@ -289,6 +318,9 @@ def fit(body, basis, alignment, reference, ref_faces, registration, quads, silho
         field_samples[~acceptable] = neutral[anchors[~acceptable]] + 3 * height
         field_pose = neutral
     regions, coverage = build_regions(labels, ids, field_pose, field_samples, ref_faces, height, confidence=confidence)
+
+    timing = {"regional_registration_and_evidence": perf_counter() - stage_started}
+    stage_started = perf_counter()
 
     def geometry(points):
         return pose(body, points, alignment, rig_skin)
@@ -319,7 +351,14 @@ def fit(body, basis, alignment, reference, ref_faces, registration, quads, silho
     native = basis.evaluate(parameters)
     validate_rebind(body, native)
     highest = objective(native, parameters)
+    timing["native_modifier_search"] = perf_counter() - stage_started
+    stage_started = perf_counter()
     selected, selected_score = native, highest
+    # Retain contacts that predate FFD as diagnostics and forbid new transverse
+    # crossing pairs during accepted deformation. Existing pose contact is not edited.
+    neutral_contacts = transverse_crossings(native, triangles, checkpoint)
+    posed_contacts = transverse_crossings(highest[3], triangles, checkpoint)
+    initial_crossing_count = [len(neutral_contacts), len(posed_contacts)]
     stages = {"initial": neutral, "native": native}
     reports = {"initial": initial_score[1], "native": highest[1]}
     fields = []
@@ -329,7 +368,8 @@ def fit(body, basis, alignment, reference, ref_faces, registration, quads, silho
         indices, residual, weights = matches(regions, selected if canonical_proxy else posed @ axes.T, height)
         safe = np.linalg.det(linear[indices]) > .30
         indices, residual, weights = indices[safe], residual[safe], weights[safe]
-        report = {"dimensions": list(dims), "correspondences": len(indices), "selected_step": 0.}
+        report = {"dimensions": list(dims), "correspondences": len(indices), "selected_step": 0.,
+                  "rejected_crossing_steps": []}
         if len(indices):
             # Undo camera yaw and locally invert blend rotation. Rebind and re-pose
             # every candidate before evaluating it, so this is a search direction only.
@@ -350,16 +390,63 @@ def fit(body, basis, alignment, reference, ref_faces, registration, quads, silho
                     continue
                 trial = objective(candidate, parameters)
                 if trial[0] < selected_score[0] - 1e-5 and trial[1]["photo_iou"] >= highest[1]["photo_iou"] - .035:
+                    neutral_trial = transverse_crossings(candidate, triangles, checkpoint)
+                    posed_trial = transverse_crossings(trial[3], triangles, checkpoint)
+                    if neutral_trial - neutral_contacts or posed_trial - posed_contacts:
+                        report["rejected_crossing_steps"].append(step)
+                        continue
+                    neutral_contacts, posed_contacts = neutral_trial, posed_trial
                     selected, selected_score = candidate, trial
                     report.update(selected_step=step, minimum_sampled_jacobian=determinant)
                     break
         fields.append(report)
         stages[f"ffd_{dims[0]}"] = selected
         reports[f"ffd_{dims[0]}"] = selected_score[1]
+    timing["guarded_volumetric_ffd"] = perf_counter() - stage_started
+    stage_started = perf_counter()
+    posed, linear = pose(body, selected, alignment, rig_skin, rotations=True)
+    indices, residual, weights = matches(regions, selected if canonical_proxy else posed @ axes.T, height)
+    safe = np.linalg.det(linear[indices]) > .30
+    indices, residual, weights = indices[safe], residual[safe], weights[safe]
+    refinement = {"admitted": False, "reason": "insufficient local support"}
+    if len(indices):
+        if not canonical_proxy:
+            residual = np.linalg.solve(linear[indices], (residual @ axes)[..., None])[..., 0]
+        proposal = local_displacement(triangles, len(selected), indices, residual, weights * 20)
+        magnitude = np.linalg.norm(proposal, axis=1)
+        proposal *= min(1., height * .004 / max(float(magnitude.max()), 1e-8))
+        candidate = selected.copy()
+        candidate[indices] += proposal
+        trial = objective(candidate, parameters)
+        refinement["reason"] = "objective, volume or roughness gate"
+        old_roughness = quality(selected, triangles)["edge_normal_angle_p95_deg"]
+        new_roughness = quality(candidate, triangles)["edge_normal_angle_p95_deg"]
+        if (trial[0] < selected_score[0] - 1e-5
+                and trial[1]["sections"] <= selected_score[1]["sections"] + .01
+                and trial[1]["photo_iou"] >= selected_score[1]["photo_iou"] - .005
+                and new_roughness <= old_roughness + .20):
+            refinement["reason"] = "structural or crossing gate"
+            try:
+                validate_rebind(body, candidate)
+                validate_pose(body, candidate, trial[3])
+                neutral_trial = transverse_crossings(candidate, triangles, checkpoint)
+                posed_trial = transverse_crossings(trial[3], triangles, checkpoint)
+                if not (neutral_trial - neutral_contacts or posed_trial - posed_contacts):
+                    neutral_contacts, posed_contacts = neutral_trial, posed_trial
+                    selected, selected_score = candidate, trial
+                    refinement = {"admitted": True, "max_displacement_over_height": float(
+                        np.linalg.norm(proposal, axis=1).max() / height)}
+            except ValueError:
+                pass
+    stages["local"] = selected
+    reports["local"] = selected_score[1]
     result = objective(selected, parameters)
-    diagnostics = {"pose_transfer_lane": "canonical proxy" if canonical_proxy else "pose template before fitting",
+    timing["local_refinement"] = perf_counter() - stage_started
+    diagnostics = {"phase_seconds": timing, "pose_transfer_lane": "canonical proxy" if canonical_proxy else "pose template before fitting",
                    "registration": registration_info, "coverage": coverage, "objective": reports,
-                   "regions": result[2], "ffd": fields, "anatomical_controls": parameters,
+                   "regions": result[2], "ffd": fields, "local_refinement": refinement, "anatomical_controls": parameters,
+                   "transverse_crossings": {"native_canonical": initial_crossing_count[0], "native_target": initial_crossing_count[1],
+                                             "final_canonical": len(neutral_contacts), "final_target": len(posed_contacts)},
                    "saturated_controls": [key for key, value in parameters.items()
                                           if key in basis.regional and abs(value) >= .65 - 1e-7
                                           or key in globals_ and (value <= .10 + 1e-7 or value >= .90 - 1e-7)],

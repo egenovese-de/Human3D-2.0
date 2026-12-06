@@ -55,6 +55,7 @@ def cached(service, digest):
 
 
 class HybridEngine:
+    single_target = True
     revision = "xp.1-" + G6_REVISION[:12]
     progress_stages = ("Validate project inputs", "Acquire target XP geometry", "Initialize and register anatomy",
                        "Fit native modifiers and guarded FFD", "Validate rig and publish canonical and target",
@@ -153,7 +154,7 @@ class HybridEngine:
             fitted = body | {"mesh": body["mesh"] | {"vertices": final.tolist()}}
             rest = Alignment(Camera(0, 1, 0, 1), 0, {})
             content = Fit({}, report["objective"]["initial"]["photo_iou"],
-                          report["objective"]["ffd_6"]["photo_iou"])
+                          report["objective"]["local"]["photo_iou"])
             export_body(output / "canonical.usd", fitted, content, rest)
             export_body(output / "target.usd", fitted, content, align)
             packed = geometry.packed_skin(body)
@@ -165,7 +166,7 @@ class HybridEngine:
                                 native_normals=normals, camera_rotation=axes)
             np.savez_compressed(output / "preview.npz", canonical=final, target=posed, faces=quads,
                                 initial=stages["initial"], native_fit=stages["native"],
-                                xp_vertices=registered, xp_faces=ref_faces)
+                                xp_vertices=registered @ axes, xp_faces=ref_faces)
             comparison_overlay(output / "overlay.png", view, align.camera, posed, quads)
             report.update(xp_reused=reused, xp_result_id=result.id, xp_mesh=mesh_report,
                           xp_provenance=info["backend"], xp_preprocessing=info["preprocessing"],

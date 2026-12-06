@@ -27,12 +27,10 @@ from .originals import OriginalStore
 from .reconstruction import BASELINE, M6Engine, ReconstructionService, sha_file
 from .session import Session
 from .runtime_feedback import State, inspect_runtime, result_matches, writable_project, ResourceSampler, explain_failure, processing_activity
+from .hybrid.engine import ENGINE_ID as HYBRID, HybridEngine, compatible as compatible_xp
 from .thumbnails import thumbnail
 from .xp.backend import LocalPIFuHD
 from .xp.service import ENGINE_ID as XP, XPService, export_obj, verified as verified_xp
-
-
-from .hybrid.engine import ENGINE_ID as HYBRID, HybridEngine, compatible as compatible_xp
 
 
 ENGINE_NAMES = {HYBRID: "Hybrid · XP volumetric transfer", BASELINE: "Engine A · M6 Baseline", "geometry": "Engine B · Geometry-driven experimental"}
