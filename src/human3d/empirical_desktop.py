@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from subprocess import DEVNULL, SubprocessError, check_output
 from threading import Event
 from traceback import format_exc
 from runpy import run_path
@@ -890,7 +891,7 @@ class EmpiricalWindow(QMainWindow):
             vertices, faces = event.preview
             if self.worker.request.engine == REGIONAL_XP:
                 self.hybrid_stages[event.stage] = (vertices, faces)
-                if event.stage == "Best reconstruction":
+                if event.stage.startswith("Deformation ") or event.stage == "Best reconstruction":
                     self.hybrid_stages["Current reconstruction"] = (vertices, faces)
                     if self.pose.findData("Current reconstruction") == -1:
                         self.pose.addItem("Current reconstruction", "Current reconstruction")
@@ -995,7 +996,7 @@ class EmpiricalWindow(QMainWindow):
         self.progress_box.hide()
         failed = next((r for r in self.service.results(include_failures=True) if r.id == self.current_attempt), None)
         retained = failed is not None and exportable(failed)
-        self.refresh_results(failed.id if retained else self.latest_success)
+        self.refresh_results(failed.id if failed is not None and (retained or self.worker.request.engine == REGIONAL_XP) else self.latest_success)
         if retained:
             self.latest_success = failed.id
         if failed is not None:
@@ -1077,6 +1078,8 @@ class EmpiricalWindow(QMainWindow):
             ]
             if info["error"]:
                 lines.append(info["error"])
+            if info.get("traceback"):
+                lines.append(info["traceback"])
             self.diagnostics.setPlainText("\n".join(lines) + "\n\n" + json.dumps(info, indent=2, ensure_ascii=False))
             if exportable(selected):
                 self.guard(lambda: self.load_preview(selected))
@@ -1146,17 +1149,22 @@ class EmpiricalWindow(QMainWindow):
                 self.layers.show()
             if colors:
                 self.style.addItem("Textured")
-            self.pose.addItem("Canonical", False)
+            self.pose.addItem("Deformed MakeHuman" if "deformation_steps" in preview else "Canonical", False)
             if "target" in preview:
                 self.pose.addItem("Target Pose", True)
                 self.pose.setCurrentIndex(1)
             if result.metadata["request"]["engine"] in (HYBRID, REGIONAL_XP):
                 self.hybrid_normal = ((rest, posed), faces)
-                for key, label in (("initial", "Initial MakeHuman"), ("native_fit", "Native Fit"), ("raw_xp", "Raw XP"),
+                for key, label in (("initial", "Initial MakeHuman"), ("initial_posed", "Registered starting MakeHuman"), ("native_fit", "Native Fit"), ("raw_xp", "Raw XP"),
                                    ("xp_vertices", "Registered XP"), ("best", "Best reconstruction")):
                     if key in preview:
                         self.hybrid_stages[key] = (preview[key], preview["xp_faces"] if key in ("xp_vertices", "raw_xp") else faces)
                         self.pose.addItem(label, key)
+                if "deformation_steps" in preview:
+                    for index, vertices in enumerate(preview["deformation_steps"], 1):
+                        key = f"Deformation {index}"
+                        self.hybrid_stages[key] = (vertices, faces)
+                        self.pose.addItem(key, key)
         self.placeholder.hide()
         self.preview_layout.addWidget(self.canvas, 1)
         self.active_result = result
@@ -1318,8 +1326,12 @@ def main():
     parser.add_argument("--smoke", type=Path, help="Save a screenshot of the shown window and exit")
     args = parser.parse_args()
     stamp = root / "M7-REVISION.txt"
-    revision = os.environ.get("HUMAN3D_REVISION") or (stamp.read_text(encoding="utf-8").strip()
-                                                      if stamp.exists() else "unrecorded source checkout")
+    try:
+        revision = check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent,
+                                text=True, stderr=DEVNULL, timeout=3).strip()
+    except (OSError, SubprocessError):
+        revision = os.environ.get("HUMAN3D_REVISION") or (stamp.read_text(encoding="utf-8").strip()
+                                                          if stamp.exists() else "unrecorded source checkout")
     app = QApplication([sys.argv[0]])
     window = EmpiricalWindow(configured_engines(args.assets), revision, reopen=args.smoke is None, runtime_root=root)
     window.show()

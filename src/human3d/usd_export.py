@@ -64,6 +64,35 @@ def _texture_material(stage, mesh, texture, directory, roughness, *, material_pa
     UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
 
 
+def _write_mesh(stage, path, vertices, faces, texcoords, used, remap):
+    mesh = UsdGeom.Mesh.Define(stage, path)
+    points = Vt.Vec3fArray([Gf.Vec3f(*map(float, vertices[index])) for index in used])
+    mesh.CreatePointsAttr(points)
+    mesh.CreateExtentAttr(UsdGeom.PointBased.ComputeExtent(points))
+    mesh.CreateFaceVertexCountsAttr([len(face) for face in faces])
+    mesh.CreateFaceVertexIndicesAttr([remap[index] for face in faces for index, _ in face])
+    mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+    uv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying)
+    uv.Set(Vt.Vec2fArray([Gf.Vec2f(*point) for point in texcoords]))
+    uv.SetIndices([index for face in faces for _, index in face])
+    return mesh
+
+
+def export_experimental_mesh(destination, body, vertices):
+    """Write the measured surface and original face/UV connectivity without skinning."""
+    source = body["mesh"]
+    faces = [face["corners"] for face in source["faces"] if face["group"] == "body"]
+    used = sorted({index for face in faces for index, _ in face})
+    remap = {index: local for local, index in enumerate(used)}
+    stage = Usd.Stage.CreateNew(str(destination))
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
+    UsdGeom.SetStageMetersPerUnit(stage, .1)
+    root = UsdGeom.Xform.Define(stage, "/Human")
+    stage.SetDefaultPrim(root.GetPrim())
+    _write_mesh(stage, "/Human/Body", vertices, faces, source["texcoords"], used, remap)
+    stage.GetRootLayer().Save()
+
+
 def _bind_mesh(stage, path, vertices, faces, texcoords, skin, joint_indices, skeleton_path):
     used = sorted({index for face in faces for index, _ in face})
     remap = {index: local_index for local_index, index in enumerate(used)}
@@ -78,16 +107,7 @@ def _bind_mesh(stage, path, vertices, faces, texcoords, skin, joint_indices, ske
         indices.extend([joint_indices[name] for name, _ in influences] + [0] * (width - len(influences)))
         weights.extend([weight for _, weight in influences] + [0.0] * (width - len(influences)))
 
-    mesh = UsdGeom.Mesh.Define(stage, path)
-    points = Vt.Vec3fArray([Gf.Vec3f(*map(float, vertices[index])) for index in used])
-    mesh.CreatePointsAttr(points)
-    mesh.CreateExtentAttr(UsdGeom.PointBased.ComputeExtent(points))
-    mesh.CreateFaceVertexCountsAttr([len(face) for face in faces])
-    mesh.CreateFaceVertexIndicesAttr([remap[index] for face in faces for index, _ in face])
-    mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
-    uv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying)
-    uv.Set(Vt.Vec2fArray([Gf.Vec2f(*point) for point in texcoords]))
-    uv.SetIndices([index for face in faces for _, index in face])
+    mesh = _write_mesh(stage, path, vertices, faces, texcoords, used, remap)
     binding = UsdSkel.BindingAPI.Apply(mesh.GetPrim())
     binding.CreateSkeletonRel().SetTargets([skeleton_path])
     binding.CreateGeomBindTransformAttr(Gf.Matrix4d(1))

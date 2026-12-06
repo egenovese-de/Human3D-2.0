@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Event, Lock
+from traceback import format_exception
 from time import perf_counter
 from typing import Callable, Protocol
 from uuid import uuid4
@@ -250,6 +251,7 @@ class ReconstructionService:
             output.mkdir()
             canonical = None
             failure = None
+            error_traceback = None
             try:
                 with execution.stage("Validate project inputs"):
                     self._check_inputs(request)
@@ -266,6 +268,7 @@ class ReconstructionService:
                              for path in output.iterdir()}
             except Exception as error:
                 failure = error
+                error_traceback = "".join(format_exception(error))
                 if execution.cancel.is_set() and not isinstance(error, Cancelled):
                     failure = Cancelled("Reconstruction cancelled.")
             with writer_lock(self.session.store.directory):
@@ -282,6 +285,7 @@ class ReconstructionService:
                                 raise StaleRequest("Photographic evidence changed. Run Generate 3D again.")
                     except (Cancelled, StaleRequest) as error:
                         failure = error
+                        error_traceback = "".join(format_exception(error))
                 if failure is not None:
                     preserve = getattr(engine, "preserve_experimental_artifacts", False)
                     if preserve:
@@ -289,6 +293,7 @@ class ReconstructionService:
                             self._check_inputs(request)
                         except StaleRequest as error:
                             failure = error
+                            error_traceback = "".join(format_exception(error))
                             preserve = False
                     if preserve and not (isinstance(failure, Cancelled) and canonical and
                                          (output / "preview.npz").is_file() and (output / "canonical.usd").is_file()):
@@ -320,6 +325,8 @@ class ReconstructionService:
                             "diagnostics": asdict(diagnostics), "artifacts": artifacts,
                             "finished_at": utc_now(), "duration_seconds": perf_counter() - start,
                             "error": str(failure) if failure is not None else None}
+                if error_traceback is not None:
+                    metadata["traceback"] = error_traceback
                 write_json(output / "result.json", metadata)
                 if destination.exists():
                     raise FileExistsError("Reconstruction identity was already published.")
@@ -386,6 +393,10 @@ class ReconstructionService:
                 if metadata["error"]:
                     summary.extend(("", metadata["error"]))
                 archive.writestr("summary.md", "\n".join(summary) + "\n")
+                partial = diagnostics.get("metrics", {}).get("failure_detail")
+                trace = metadata.get("traceback") or (partial.get("traceback") if isinstance(partial, dict) else None)
+                if trace:
+                    archive.writestr("traceback.txt", trace)
                 if metadata["request"]["engine"] == "regional-xp":
                     for name, record in metadata["artifacts"].items():
                         path = result.file(name)

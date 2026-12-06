@@ -148,6 +148,12 @@ class ReconstructionTests(unittest.TestCase):
         stale = service.results(include_failures=True)[0]
         self.assertEqual(stale.metadata["artifacts"], {})
         self.assertIsNone(stale.metadata["canonical_id"])
+        service.export_evidence(stale, self.root / "failed.zip")
+        with ZipFile(self.root / "failed.zip") as archive:
+            trace = archive.read("traceback.txt").decode()
+            self.assertIn("Traceback (most recent call last)", trace)
+            self.assertIn("StaleRequest", trace)
+
 
     def test_remove_target_preserves_history_and_original(self):
         first = self.generate()

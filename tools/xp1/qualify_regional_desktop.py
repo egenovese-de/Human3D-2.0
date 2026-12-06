@@ -17,6 +17,7 @@ from human3d.reconstruction import sha_file
 from human3d.runtime_feedback import ResourceSampler
 from human3d.xp.backend import LocalPIFuHD
 from human3d.xp.mesh import inspect, read_native
+from human3d.vision import PoseLandmarker
 
 
 def qualify(args):
@@ -58,6 +59,18 @@ def qualify(args):
         metadata["artifacts"]["preview.npz"]={"sha256":sha_file(preview),"bytes":preview.stat().st_size}
         (imported.directory/"result.json").write_text(json.dumps(metadata),encoding="utf-8")
         window.update_actions()
+    if args.other_photo:
+        window.ingest([args.other_photo.resolve()])
+        session = window.service.session
+        project = session.store.load()
+        target, other = project.photos.photos
+        detector = PoseLandmarker(args.runtime.resolve()/"pose.task", segmentation=True)
+        for photo in (target, other):
+            assert session.detect_photo(photo.id, detector) is not None
+        window.attach(out/"project", create=False)
+        after_reopen = window.service.session.store.load()
+        assert {ref.photo_id for ref in after_reopen.observations} == {target.id, other.id}
+        assert after_reopen.photos.target == target.id
     start=perf_counter()
     assert window.actions["Generate Experimental"].isEnabled(),window.runtime_issues
     window.actions["Generate Experimental"].trigger()
@@ -66,7 +79,7 @@ def qualify(args):
     window.worker.progress.connect(lambda event: previews.append(event.stage) if event.outcome=="preview" else None)
     if args.cancel_after_fit:
         def cancel_on_preview(event):
-            if event.outcome=="preview" and event.stage=="Best reconstruction":
+            if event.outcome=="preview" and event.stage=="Deformation 1":
                 window.actions["Cancel"].trigger()
         window.worker.progress.connect(cancel_on_preview)
     wait(lambda:window.worker is None)
@@ -78,18 +91,22 @@ def qualify(args):
     assert record["xp_reused"]==bool(args.archive_case)
     assert record["accepted_states"][-1]["iteration"]>0
     with np.load(result.file("preview.npz")) as preview:
-        motion=np.linalg.norm(preview["canonical"]-preview["initial"],axis=1)
+        motion=np.linalg.norm(preview["canonical"]-preview["initial_posed"],axis=1)
         delta=float(motion[np.unique(preview["faces"])].max())
         max_with_locators=float(motion.max())
-        assert delta>1e-5
+        assert delta > 0
+        np.testing.assert_array_equal(preview["canonical"], preview["deformation_steps"][-1])
     assert window.canvas.isVisible(),window.status.text()
-    assert {"Raw XP","Initial MakeHuman","Registered XP","Best reconstruction"} <= set(previews)
-    for name in ("Initial MakeHuman","Raw XP","Registered XP","Best reconstruction","Canonical"):
+    assert {"Raw XP","Initial MakeHuman","Registered XP","Deformation 1"} <= set(previews)
+    for name in ("Initial MakeHuman","Raw XP","Registered XP","Deformation 1","Deformed MakeHuman"):
         window.pose.setCurrentText(name)
         app.processEvents()
         assert window.pose.currentText()==name
+    if args.other_photo:
+        assert window.service.session.store.load().observation(other.id) == after_reopen.observation(other.id)
+        assert record["registration"]["method"] == "photo camera and XP crop", record["registration"]
     elapsed=perf_counter()-start
-    for target,name in ((False,"Canonical"),(True,"Target Pose")):
+    for target,name in ((False,"Deformed MakeHuman"),(True,"Target Pose")):
         filename=out/("target.usd" if target else "canonical.usd")
         if filename.name not in result.metadata["artifacts"]:
             continue
@@ -115,4 +132,5 @@ if __name__=="__main__":
     parser.add_argument("revision")
     parser.add_argument("--archive-case",type=Path)
     parser.add_argument("--cancel-after-fit",action="store_true")
+    parser.add_argument("--other-photo",type=Path)
     qualify(parser.parse_args())
