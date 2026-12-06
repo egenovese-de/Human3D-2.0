@@ -1,5 +1,6 @@
 """PySide6 workspace for the three-action empirical reconstruction workflow."""
 import argparse
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -24,16 +25,17 @@ from . import __version__
 from .body_preview import MeshCanvas
 from .garments import CATEGORIES
 from .originals import OriginalStore
-from .reconstruction import BASELINE, M6Engine, ReconstructionService, sha_file
+from .reconstruction import BASELINE, M6Engine, ReconstructionService, exportable, sha_file
 from .session import Session
 from .runtime_feedback import State, inspect_runtime, result_matches, writable_project, ResourceSampler, explain_failure, processing_activity
 from .hybrid.engine import ENGINE_ID as HYBRID, HybridEngine, compatible as compatible_xp
+from .regional_xp.desktop_engine import ENGINE_ID as REGIONAL_XP, RegionalXPEngine
 from .thumbnails import thumbnail
 from .xp.backend import LocalPIFuHD
 from .xp.service import ENGINE_ID as XP, XPService, export_obj, verified as verified_xp
 
 
-ENGINE_NAMES = {HYBRID: "Hybrid · XP volumetric transfer", BASELINE: "Engine A · M6 Baseline", "geometry": "Engine B · Geometry-driven experimental"}
+ENGINE_NAMES = {REGIONAL_XP: "Experimental · M8-R sparse XP transfer", HYBRID: "Hybrid · XP volumetric transfer", BASELINE: "Engine A · M6 Baseline", "geometry": "Engine B · Geometry-driven experimental"}
 
 
 class Worker(QThread):
@@ -139,6 +141,7 @@ class EmpiricalWindow(QMainWindow):
         self.xp_viewport_seconds = None
         self.hybrid_stages = {}
         self.hybrid_normal = None
+        self.live_fit = ""
         self.runtime_failure = None
         self.runtime_issues = None
         self.runtime_assets = None
@@ -154,6 +157,7 @@ class EmpiricalWindow(QMainWindow):
         self.xp_backend = xp_backend if xp_backend is not None else LocalPIFuHD(xp_root.resolve())
         if self.runtime_assets is not None and "geometry" in self.engines:
             self.engines[HYBRID] = HybridEngine(self.runtime_assets, self.xp_backend)
+            self.engines[REGIONAL_XP] = RegionalXPEngine(self.runtime_assets, self.xp_backend)
         self.state = State.INITIALIZING if self.runtime_assets else State.READY
         self.stage_started = self.last_event = self.last_checkpoint = 0.0
         self.completed_stages = []
@@ -191,7 +195,7 @@ class EmpiricalWindow(QMainWindow):
         actions = [
             ("New Project", self.new_project), ("Open Project", self.open_project),
             ("Import Photos", self.import_dialog), ("Generate 3D", self.generate),
-            ("Generate XP", self.generate_xp), ("Generate Hybrid", self.generate_hybrid), ("Cancel", self.cancel), ("Export 3D", self.export_dialog),
+            ("Generate XP", self.generate_xp), ("Generate Hybrid", self.generate_hybrid), ("Generate Experimental", self.generate_experimental), ("Cancel", self.cancel), ("Export 3D", self.export_dialog),
         ]
         self.actions = {}
         icons = {
@@ -201,6 +205,7 @@ class EmpiricalWindow(QMainWindow):
             "Generate 3D": QStyle.StandardPixmap.SP_MediaPlay,
             "Generate XP": QStyle.StandardPixmap.SP_MediaPlay,
             "Generate Hybrid": QStyle.StandardPixmap.SP_MediaPlay,
+            "Generate Experimental": QStyle.StandardPixmap.SP_MediaPlay,
             "Cancel": QStyle.StandardPixmap.SP_MediaStop,
             "Export 3D": QStyle.StandardPixmap.SP_DialogSaveButton,
         }
@@ -689,6 +694,9 @@ class EmpiricalWindow(QMainWindow):
                                  and self.photos.currentItem() is not None and (xp_issue is None or hybrid_cached))
         hybrid_action.setToolTip("Use the selected photograph and its XP mesh." if hybrid_action.isEnabled()
                                  else "Requires MakeHuman runtime and local XP setup or a compatible cached result.")
+        experimental = self.actions["Generate Experimental"]
+        experimental.setEnabled(hybrid_action.isEnabled() and REGIONAL_XP in self.engines)
+        experimental.setToolTip("Fit the selected photo’s XP surface with the experimental M8-R sparse solver.")
         busy_worker = self.worker or self.runtime_worker or self.xp_worker
         self.actions["Cancel"].setEnabled(busy_worker is not None and not busy_worker.cancel.is_set())
         current = False
@@ -696,11 +704,17 @@ class EmpiricalWindow(QMainWindow):
         if xp_selected:
             current = True
         elif self.active_result is not None and self.service is not None:
-            is_hybrid = self.active_result.metadata["request"]["engine"] == HYBRID
-            current = result_matches(self.active_result, self.service.session.store.load(),
-                                     HYBRID if is_hybrid else self.engine.currentData(),
+            active_engine = self.active_result.metadata["request"]["engine"]
+            is_hybrid = active_engine in (HYBRID, REGIONAL_XP)
+            project = self.service.session.store.load()
+            current = result_matches(self.active_result, project,
+                                     active_engine if is_hybrid else self.engine.currentData(),
                                      None if is_hybrid else self.garment.currentData(),
                                      None if is_hybrid else self.calibration)
+            if active_engine == REGIONAL_XP and self.active_result.metadata["status"] == "cancelled":
+                photos = self.active_result.metadata["request"]["photos"]
+                current = (project.id == self.active_result.metadata["request"]["project_id"]
+                           and json.loads(json.dumps(asdict(project.photos))) == photos)
             if is_hybrid and isinstance(self.pose.currentData(), str):
                 current = False
             revision = self.active_result.metadata["request"].get("application_revision", "unknown")
@@ -783,6 +797,10 @@ class EmpiricalWindow(QMainWindow):
         if self.actions["Generate Hybrid"].isEnabled():
             self.start_reconstruction(HYBRID)
 
+    def generate_experimental(self):
+        if self.actions["Generate Experimental"].isEnabled():
+            self.start_reconstruction(REGIONAL_XP)
+
     def generate(self):
         if self.actions["Generate 3D"].isEnabled():
             self.start_reconstruction(self.engine.currentData())
@@ -792,10 +810,15 @@ class EmpiricalWindow(QMainWindow):
             return
 
         def start():
-            request = self.service.request(engine, None if engine == HYBRID else self.garment.currentData(),
+            request = self.service.request(engine, None if engine in (HYBRID, REGIONAL_XP) else self.garment.currentData(),
                                            self.calibration if engine == "geometry" else None)
             self.current_attempt = request.id
             self.warning_count = 0
+            self.live_fit = ""
+            self.hybrid_stages = {}
+            self.hybrid_normal = None
+            if engine == REGIONAL_XP:
+                self.pose.clear()
             self.execution_label.clear()
             self.state = State.PROCESSING
             self.clear_view("Starting reconstruction · provisional")
@@ -861,8 +884,20 @@ class EmpiricalWindow(QMainWindow):
                 self.stage_progress.setValue(event.completed)
                 self.stage_progress.setFormat("%v / %m photographs")
                 self.photo_units = event.completed, event.total
+        elif event.outcome == "fit":
+            self.live_fit = event.message
         elif event.outcome == "preview" and event.preview is not None and not self.worker.cancel.is_set():
             vertices, faces = event.preview
+            if self.worker.request.engine == REGIONAL_XP:
+                self.hybrid_stages[event.stage] = (vertices, faces)
+                if event.stage == "Best reconstruction":
+                    self.hybrid_stages["Current reconstruction"] = (vertices, faces)
+                    if self.pose.findData("Current reconstruction") == -1:
+                        self.pose.addItem("Current reconstruction", "Current reconstruction")
+                if self.pose.findData(event.stage) == -1:
+                    self.pose.addItem(event.stage, event.stage)
+                self.hybrid_normal = ((vertices, vertices), faces)
+                self.pose.setCurrentIndex(self.pose.findData(event.stage))
             self.clear_view(f"PROVISIONAL · {event.stage} · {self.current_attempt[:12]}")
             self.canvas = MeshCanvas({"vertices": vertices}, vertices, vertices, minimum=(220, 190),
                                      face_indices=faces, cache_frames=True)
@@ -919,7 +954,8 @@ class EmpiricalWindow(QMainWindow):
                           if self.photo_units and self.photo_units[0] else "")
             self.progress_heading.setText(f"{self.state.value} · {self.stage}")
             self.progress_detail.setText(f"Elapsed {now - self.started:.0f} s · Stage {stage_seconds:.0f} s"
-                                         f"{throughput} · {self.warning_count} warnings · ETA unavailable{note}")
+                                         f"{throughput} · {self.warning_count} warnings · ETA unavailable{note}"
+                                         + (f"\n{self.live_fit}" if self.live_fit else ""))
             self.state_label.setText(self.state.value)
             if self.canvas is None:
                 self.placeholder.setText(self.status.text())
@@ -949,20 +985,25 @@ class EmpiricalWindow(QMainWindow):
         warnings = len(result.metadata["diagnostics"]["warnings"])
         self.state = State.WARNINGS if warnings else State.COMPLETED
         self.progress_box.hide()
-        self.status.setText(f"{self.state.value} · {result.metadata['duration_seconds']:.1f} s · {warnings} warnings")
+        display = result.metadata["diagnostics"]["metrics"].get("experimental_status", self.state.value)
+        self.status.setText(f"{display} · {result.metadata['duration_seconds']:.1f} s · {warnings} warnings")
 
     def on_failure(self, failure):
         self.clock.stop()
         kind, message, traceback = failure
         self.state = State.CANCELLED if kind == "Cancelled" else State.FAILED
         self.progress_box.hide()
-        self.refresh_results(self.latest_success)
         failed = next((r for r in self.service.results(include_failures=True) if r.id == self.current_attempt), None)
+        retained = failed is not None and exportable(failed)
+        self.refresh_results(failed.id if retained else self.latest_success)
+        if retained:
+            self.latest_success = failed.id
         if failed is not None:
             meta = failed.metadata
             self.execution_label.setText(f"Latest attempt: {self.state.value} · {meta['duration_seconds']:.1f} s · "
                                          f"{len(meta['diagnostics']['warnings'])} warnings. "
-                                         + ("Viewport shows an earlier validated result." if self.active_result else "No validated geometry produced.")
+                                         + ("Viewport shows the retained experimental partial result." if retained else
+                                            "Viewport shows an earlier validated result." if self.active_result else "No validated geometry produced.")
                                          + "\n" + explain_failure(kind, message))
         self.diagnostics.appendPlainText(f"Current execution {self.current_attempt}: {kind}: {message}\n{traceback}")
         self.status.setText(explain_failure(kind, message))
@@ -979,7 +1020,7 @@ class EmpiricalWindow(QMainWindow):
         try:
             self.results.clear()
             results = self.service.results(include_failures=True)
-            self.latest_success = next((r.id for r in results if r.metadata["status"] == "complete"), None)
+            self.latest_success = next((r.id for r in results if exportable(r)), None)
             if self.current_attempt is None and results:
                 self.current_attempt = results[0].id
             results += self.xp_service.results() if self.xp_service is not None else []
@@ -995,7 +1036,7 @@ class EmpiricalWindow(QMainWindow):
                 self.results.addItem(f"{name} · {target} · {time} UTC · {info['status']}", result)
             index = next((i for i, result in enumerate(results) if result.id == selected), None)
             if index is None:
-                index = next((i for i, result in enumerate(results) if result.metadata["status"] == "complete"), 0)
+                index = next((i for i, result in enumerate(results) if exportable(result)), 0)
             self.results.setCurrentIndex(index)
         finally:
             self.results.blockSignals(False)
@@ -1037,7 +1078,7 @@ class EmpiricalWindow(QMainWindow):
             if info["error"]:
                 lines.append(info["error"])
             self.diagnostics.setPlainText("\n".join(lines) + "\n\n" + json.dumps(info, indent=2, ensure_ascii=False))
-            if info["status"] == "complete":
+            if exportable(selected):
                 self.guard(lambda: self.load_preview(selected))
                 if self.active_result is None:
                     self.result_label.setText("Stored geometry unavailable · integrity check failed")
@@ -1049,7 +1090,7 @@ class EmpiricalWindow(QMainWindow):
             imported = metrics.get("imported_photos", len(info["request"]["photos"]["photos"]))
             self.summary_label.setText(
                 f"{ENGINE_NAMES.get(info['request']['engine'], info['request']['engine'])} · Target: {target} · "
-                f"{info['status']} · {info['duration_seconds']:.1f} s\n"
+                f"{metrics.get('experimental_status', info['status'])} · {info['duration_seconds']:.1f} s\n"
                 f"Photos: {imported} imported · {metrics.get('analyzed_photos', '—')} analyzed · "
                 f"{metrics.get('contributing_photos', '—')} included · {metrics.get('excluded_photos', '—')} excluded\n"
                 f"Pose: {metrics.get('target_pose', 'unavailable')} · Scale: {metrics.get('metric_scale', 'unknown')} · "
@@ -1109,11 +1150,12 @@ class EmpiricalWindow(QMainWindow):
             if "target" in preview:
                 self.pose.addItem("Target Pose", True)
                 self.pose.setCurrentIndex(1)
-            if result.metadata["request"]["engine"] == HYBRID:
+            if result.metadata["request"]["engine"] in (HYBRID, REGIONAL_XP):
                 self.hybrid_normal = ((rest, posed), faces)
-                for key, label in (("initial", "Initial MakeHuman"), ("native_fit", "Native Fit"), ("xp_vertices", "Registered XP")):
+                for key, label in (("initial", "Initial MakeHuman"), ("native_fit", "Native Fit"), ("raw_xp", "Raw XP"),
+                                   ("xp_vertices", "Registered XP"), ("best", "Best reconstruction")):
                     if key in preview:
-                        self.hybrid_stages[key] = (preview[key], preview["xp_faces"] if key == "xp_vertices" else faces)
+                        self.hybrid_stages[key] = (preview[key], preview["xp_faces"] if key in ("xp_vertices", "raw_xp") else faces)
                         self.pose.addItem(label, key)
         self.placeholder.hide()
         self.preview_layout.addWidget(self.canvas, 1)

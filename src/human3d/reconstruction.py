@@ -102,6 +102,15 @@ class Result:
         return self.directory / name
 
 
+def exportable(result):
+    info = result.metadata
+    return info["status"] == "complete" or (
+        info["request"]["engine"] == "regional-xp" and info["status"] == "cancelled"
+        and info["canonical_id"] is not None and "canonical.usd" in info["artifacts"]
+        and "preview.npz" in info["artifacts"]
+    )
+
+
 class Cancelled(RuntimeError):
     pass
 
@@ -274,10 +283,29 @@ class ReconstructionService:
                     except (Cancelled, StaleRequest) as error:
                         failure = error
                 if failure is not None:
-                    shutil.rmtree(output)
-                    output.mkdir()
-                    artifacts = {}
-                    canonical = None
+                    preserve = getattr(engine, "preserve_experimental_artifacts", False)
+                    if preserve:
+                        try:
+                            self._check_inputs(request)
+                        except StaleRequest as error:
+                            failure = error
+                            preserve = False
+                    if preserve and not (isinstance(failure, Cancelled) and canonical and
+                                         (output / "preview.npz").is_file() and (output / "canonical.usd").is_file()):
+                        canonical = None
+                        for path in output.iterdir():
+                            if path.name.startswith(("canonical.", "target.")) or path.name == "preview.npz":
+                                path.unlink()
+                    if preserve:
+                        diagnostics.metrics["experimental_status"] = ("cancelled · validated partial retained" if canonical else
+                                                                        "cancelled" if isinstance(failure, Cancelled) else "failed")
+                        artifacts = {path.name: {"sha256": sha_file(path), "bytes": path.stat().st_size}
+                                     for path in output.iterdir()}
+                    else:
+                        shutil.rmtree(output)
+                        output.mkdir()
+                        artifacts = {}
+                        canonical = None
                 status = ("complete" if failure is None else "cancelled" if isinstance(failure, Cancelled)
                           else "stale" if isinstance(failure, StaleRequest) else "failed")
                 request_metadata = asdict(request)
@@ -318,8 +346,8 @@ class ReconstructionService:
                       reverse=True)
 
     def export(self, result, destination: Path, *, target=True):
-        if result.metadata["status"] != "complete":
-            raise ValueError("Select a completed reconstruction.")
+        if not exportable(result):
+            raise ValueError("Select a validated reconstruction.")
         prefix = "target." if target else "canonical."
         name = next((name for name in result.metadata["artifacts"] if name.startswith(prefix + "usd")), None)
         if name is None:
@@ -358,7 +386,13 @@ class ReconstructionService:
                 if metadata["error"]:
                     summary.extend(("", metadata["error"]))
                 archive.writestr("summary.md", "\n".join(summary) + "\n")
-                if "overlay.png" in metadata["artifacts"]:
+                if metadata["request"]["engine"] == "regional-xp":
+                    for name, record in metadata["artifacts"].items():
+                        path = result.file(name)
+                        if sha_file(path) != record["sha256"]:
+                            raise ValueError(f"Evidence integrity check failed for {name}.")
+                        archive.write(path, name)
+                elif "overlay.png" in metadata["artifacts"]:
                     archive.write(result.file("overlay.png"), "overlay.png")
                 if viewport_png is not None:
                     archive.writestr("viewport.png", viewport_png)
