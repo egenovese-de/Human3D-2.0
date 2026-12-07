@@ -191,9 +191,9 @@ class HighPolyStartupTests(unittest.TestCase):
                 source = root / "source.png"
                 Image.new("RGB", (64, 64)).save(source)
                 window.ingest([str(source)])
-                self.assertFalse(window.actions["Generate 3D"].isEnabled())
-                self.assertTrue(window.actions["Generate Experimental XP"].isEnabled())
-                window.actions["Generate Experimental XP"].trigger()
+                self.assertNotIn("Generate 3D", window.actions)
+                self.assertTrue(window.actions["Generate HighPoly"].isEnabled())
+                window.actions["Generate HighPoly"].trigger()
                 wait_until(lambda: window.xp_worker is None)
                 self.assertIsNotNone(window.runtime_worker)
                 self.assertEqual(window.active_result.metadata["stage"], RAW)

@@ -1,4 +1,4 @@
-"""PySide6 workspace for the three-action empirical reconstruction workflow."""
+"""PySide6 workspace for empirical reconstruction and inspection."""
 import argparse
 from dataclasses import replace
 from dataclasses import asdict
@@ -30,7 +30,7 @@ from .originals import OriginalStore
 from .reconstruction import BASELINE, M6Engine, ReconstructionService, exportable, sha_file
 from .session import Session
 from .runtime_feedback import State, inspect_runtime, result_matches, writable_project, ResourceSampler, explain_failure, processing_activity
-from .hybrid.engine import ENGINE_ID as HYBRID, HybridEngine, compatible as compatible_xp
+from .hybrid.engine import ENGINE_ID as HYBRID, HybridEngine
 from .regional_xp.desktop_engine import ENGINE_ID as REGIONAL_XP, RegionalXPEngine
 from .regional_xp.xp_asset_engine import ENGINE_ID as EXPERIMENTAL_XP, LEGACY_STAGE_NAMES as XP_ASSET_LEGACY_STAGES
 from .thumbnails import thumbnail
@@ -39,6 +39,7 @@ from .xp.highpoly import ENGINE_ID as HIGHPOLY, HighPolyService
 from .xp.highpoly_canvas import HighPolyCanvas
 from .xp.highpoly_mesh import export as export_highpoly
 from .xp.highpoly_settings import GRIDS, HighPolySettings
+from .xp.postxp import PostXPService, PostXPSettings
 from .xp.service import ENGINE_ID as XP, XPService, export_obj, verified as verified_xp
 
 
@@ -204,20 +205,17 @@ class EmpiricalWindow(QMainWindow):
 
         actions = [
             ("New Project", self.new_project), ("Open Project", self.open_project),
-            ("Import Photos", self.import_dialog), ("Generate 3D", self.generate),
-            ("Generate XP", self.generate_xp), ("Generate Hybrid", self.generate_hybrid), ("Generate Experimental", self.generate_experimental),
-            ("Generate Experimental XP", self.generate_experimental_xp), ("Cancel", self.cancel), ("Export 3D", self.export_dialog),
+            ("Import Photos", self.import_dialog),
+            ("Generate HighPoly", self.generate_highpoly), ("Experimental postXP", self.generate_postxp),
+            ("Cancel", self.cancel), ("Export 3D", self.export_dialog),
         ]
         self.actions = {}
         icons = {
             "New Project": QStyle.StandardPixmap.SP_FileIcon,
             "Open Project": QStyle.StandardPixmap.SP_DialogOpenButton,
             "Import Photos": QStyle.StandardPixmap.SP_FileDialogDetailedView,
-            "Generate 3D": QStyle.StandardPixmap.SP_MediaPlay,
-            "Generate XP": QStyle.StandardPixmap.SP_MediaPlay,
-            "Generate Hybrid": QStyle.StandardPixmap.SP_MediaPlay,
-            "Generate Experimental": QStyle.StandardPixmap.SP_MediaPlay,
-            "Generate Experimental XP": QStyle.StandardPixmap.SP_MediaPlay,
+            "Generate HighPoly": QStyle.StandardPixmap.SP_MediaPlay,
+            "Experimental postXP": QStyle.StandardPixmap.SP_MediaPlay,
             "Cancel": QStyle.StandardPixmap.SP_MediaStop,
             "Export 3D": QStyle.StandardPixmap.SP_DialogSaveButton,
         }
@@ -226,11 +224,11 @@ class EmpiricalWindow(QMainWindow):
             action = toolbar.addAction(self.style().standardIcon(icons[text]), text)
             action.triggered.connect(handler)
             self.actions[text] = action
-        primary = toolbar.widgetForAction(self.actions["Generate 3D"])
-        primary.setObjectName("generate3d")
+        primary = toolbar.widgetForAction(self.actions["Experimental postXP"])
+        primary.setObjectName("generatePostXP")
         primary.setStyleSheet(
-            "QToolButton#generate3d:enabled {background:#1769ad;color:white;padding:6px 9px;border-radius:3px;}"
-            "QToolButton#generate3d:hover {background:#105685;}"
+            "QToolButton#generatePostXP:enabled {background:#1769ad;color:white;padding:6px 9px;border-radius:3px;}"
+            "QToolButton#generatePostXP:hover {background:#105685;}"
         )
 
         split = QSplitter()
@@ -418,6 +416,9 @@ class EmpiricalWindow(QMainWindow):
         settings_row.addWidget(QLabel("HighPoly grid"), 2, 0)
         settings_row.addWidget(self.highpoly_grid, 2, 1)
         settings_row.addWidget(self.highpoly_options, 2, 2)
+        self.postxp_options = QPushButton("postXP options…")
+        self.postxp_options.clicked.connect(self.configure_postxp)
+        settings_row.addWidget(self.postxp_options, 2, 3)
         detail_layout.addLayout(settings_row)
         detail_layout.addWidget(QLabel("Technical diagnostics and stage timings"))
         self.diagnostics = QPlainTextEdit()
@@ -561,7 +562,7 @@ class EmpiricalWindow(QMainWindow):
         session = Session(Path(directory).resolve(), create=create)
         self.service = ReconstructionService(session, self.engines, self.revision)
         self.xp_service = XPService(session.store.directory, self.xp_backend, self.revision)
-        local_pose = getattr(self.xp_backend, "root", directory) / "pose.task"
+        local_pose = getattr(self.xp_backend, "root", session.store.directory) / "pose.task"
         pose = local_pose if local_pose.is_file() else self.runtime_assets / "pose.task" if self.runtime_assets else None
         self.highpoly_service = HighPolyService(session.store.directory, self.xp_backend, self.revision, pose_model=pose)
         project_id = session.store.load().id
@@ -664,7 +665,7 @@ class EmpiricalWindow(QMainWindow):
         photo_id = current.data(Qt.ItemDataRole.UserRole)
         self.guard(lambda: self.service.session.select_target(photo_id))
         self.refresh_photos()
-        self.status.setText("Target selected. Generate 3D to update the result.")
+        self.status.setText("Target selected. Choose HighPoly or Experimental postXP.")
 
     def remove_photo(self):
         item = self.photos.currentItem()
@@ -715,36 +716,20 @@ class EmpiricalWindow(QMainWindow):
         self.setup_button.setEnabled(ready and self.runtime_assets is not None and self.runtime_worker is None)
         for text in ("New Project", "Open Project", "Import Photos"):
             self.actions[text].setEnabled(ready)
-        self.actions["Generate 3D"].setEnabled(ready and issues == [] and writable and self.photos.count() > 0)
         xp_issue = self.xp_backend.availability()
         self.xp_label.setText(f"XP · {self.xp_backend.label}" + (" · Setup required" if xp_issue else " · Ready"))
         self.xp_label.setToolTip(xp_issue or "XP uses only the selected photograph.")
-        self.actions["Generate XP"].setToolTip(self.xp_label.toolTip())
-        self.actions["Generate XP"].setEnabled(
-            ready and writable and xp_issue is None and self.xp_service is not None
-            and self.photos.currentItem() is not None
-        )
-        hybrid_ready = self.runtime_issues is not None and self.runtime_issues.get("geometry") == []
-        hybrid_cached = False
-        if ready and self.xp_service is not None and xp_issue is not None:
-            photos = self.service.session.store.load().photos
-            target = next((photo for photo in photos.photos if photo.id == photos.target), None)
-            hybrid_cached = target is not None and any(
-                compatible_xp(result, target.digest) for result in self.xp_service.results())
-        hybrid_action = self.actions["Generate Hybrid"]
-        hybrid_action.setEnabled(ready and writable and HYBRID in self.engines and hybrid_ready
-                                 and self.photos.currentItem() is not None and (xp_issue is None or hybrid_cached))
-        hybrid_action.setToolTip("Use the selected photograph and its XP mesh." if hybrid_action.isEnabled()
-                                 else "Requires MakeHuman runtime and local XP setup or a compatible cached result.")
-        experimental = self.actions["Generate Experimental"]
-        experimental.setEnabled(hybrid_action.isEnabled() and REGIONAL_XP in self.engines)
-        experimental.setToolTip("Fit the selected photo’s XP surface with the experimental M8-R sparse solver.")
-        xp_asset = self.actions["Generate Experimental XP"]
+        xp_asset = self.actions["Generate HighPoly"]
         xp_asset.setEnabled(ready and writable and self.highpoly_service is not None
                             and self.photos.currentItem() is not None
                             and (xp_issue is None or bool(self.highpoly_service.results())))
         xp_asset.setToolTip("Generate staged HighPoly geometry from the selected photograph."
                             if xp_asset.isEnabled() else "Requires a selected photograph and the local XP runtime.")
+        postxp = self.actions["Experimental postXP"]
+        postxp.setEnabled(ready and writable and self.highpoly_service is not None
+                          and self.photos.currentItem() is not None)
+        postxp.setToolTip("Integrate registered normals into independent anterior torso surfaces.")
+        self.postxp_options.setEnabled(ready)
         self.highpoly_grid.setEnabled(ready)
         self.highpoly_options.setEnabled(ready)
         busy_worker = self.xp_worker or self.worker or (self.runtime_worker if self.repairing_runtime() else None)
@@ -793,12 +778,7 @@ class EmpiricalWindow(QMainWindow):
         self.calibration_button.setEnabled(ready and self.service is not None and self.engine.currentData() == "geometry")
         self.garment.setEnabled(ready)
         self.results.setEnabled(ready or (self.xp_worker is not None
-                                          and isinstance(self.xp_worker.service, HighPolyService)))
-
-    def generate_xp(self):
-        if not self.actions["Generate XP"].isEnabled():
-            return
-        self.start_xp_worker(self.xp_service)
+                                          and isinstance(self.xp_worker.service, (HighPolyService, PostXPService))))
 
     def start_xp_worker(self, service):
         photos = self.service.session.store.load().photos
@@ -806,7 +786,8 @@ class EmpiricalWindow(QMainWindow):
         if target is None:
             return
         self.execution_label.clear()
-        self.progress_heading.setText("XP reconstruction progress")
+        postxp = isinstance(service, PostXPService)
+        self.progress_heading.setText("Experimental postXP" if postxp else "XP reconstruction progress")
         self.progress_detail.setText("Preparing selected target")
         self.overall_progress.setRange(0, 0)
         self.stage_progress.hide()
@@ -819,7 +800,7 @@ class EmpiricalWindow(QMainWindow):
         self.xp_worker.successful.connect(self.xp_success)
         self.xp_worker.unsuccessful.connect(self.xp_failure)
         self.xp_worker.finished.connect(self.xp_finished)
-        self.status.setText(f"Running XP · {self.xp_backend.label}…")
+        self.status.setText("Running Experimental postXP…" if postxp else f"Running XP · {self.xp_backend.label}…")
         self.state_label.setText(self.state.value)
         self.update_actions()
         self.xp_worker.start()
@@ -851,7 +832,8 @@ class EmpiricalWindow(QMainWindow):
         kind, message, traceback = failure
         cancelled = kind == "Cancelled"
         self.state = State.CANCELLED if cancelled else State.FAILED
-        self.status.setText("XP cancelled." if cancelled else f"XP failed. {message.splitlines()[0][:240]}")
+        name = "Experimental postXP" if isinstance(self.xp_worker.service, PostXPService) else "XP"
+        self.status.setText(f"{name} cancelled." if cancelled else f"{name} failed. {message.splitlines()[0][:240]}")
         self.diagnostics.appendPlainText(f"{kind}: {message}\n{traceback}")
 
     def xp_finished(self):
@@ -863,16 +845,47 @@ class EmpiricalWindow(QMainWindow):
         self.state_label.setText(self.state.value)
         self.update_actions()
 
-    def generate_hybrid(self):
-        if self.actions["Generate Hybrid"].isEnabled():
-            self.start_reconstruction(HYBRID)
+    def postxp_configuration(self, text=None):
+        value = self.settings.value("postxp/options", "{}") if text is None else text
+        try:
+            return PostXPSettings(**json.loads(value))
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"Invalid postXP options: {error}") from error
 
-    def generate_experimental(self):
-        if self.actions["Generate Experimental"].isEnabled():
-            self.start_reconstruction(REGIONAL_XP)
+    def choose_postxp_evidence(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select registered postXP evidence",
+                                             self.settings.value("postxp/evidence", ""),
+                                             "postXP evidence (*.npz)")
+        if path:
+            self.settings.setValue("postxp/evidence", path)
+        return path
 
-    def generate_experimental_xp(self):
-        if self.actions["Generate Experimental XP"].isEnabled():
+    def configure_postxp(self):
+        value, accepted = QInputDialog.getMultiLineText(
+            self, "Experimental postXP options",
+            'JSON options. Example {"sources":["S1","S2","S3"],"weights":[0,25,250],"resolution":512}. '
+            "After saving, select the registered evidence bundle.",
+            self.settings.value("postxp/options", "{}"))
+        if accepted:
+            def save():
+                self.postxp_configuration(value)
+                self.settings.setValue("postxp/options", value)
+                self.choose_postxp_evidence()
+            self.guard(save)
+
+    def generate_postxp(self):
+        if self.actions["Experimental postXP"].isEnabled():
+            def start():
+                options = self.postxp_configuration()
+                path = self.settings.value("postxp/evidence", "")
+                if not path or not Path(path).is_file():
+                    path = self.choose_postxp_evidence()
+                if path:
+                    self.start_xp_worker(PostXPService(self.highpoly_service, Path(path), options))
+            self.guard(start)
+
+    def generate_highpoly(self):
+        if self.actions["Generate HighPoly"].isEnabled():
             def start():
                 options = self.highpoly_configuration()
                 self.start_xp_worker(replace(self.highpoly_service, settings=options))
@@ -897,10 +910,6 @@ class EmpiricalWindow(QMainWindow):
                 self.highpoly_configuration(value)
                 self.settings.setValue("highpoly/options", value)
             self.guard(save)
-
-    def generate(self):
-        if self.actions["Generate 3D"].isEnabled():
-            self.start_reconstruction(self.engine.currentData())
 
     def start_reconstruction(self, engine):
         if self.service is None:
@@ -1157,9 +1166,9 @@ class EmpiricalWindow(QMainWindow):
         self.xp_rig_segments = None
         self.active_result = None
         self.retire_canvas()
-        self.placeholder.setText("No valid reconstruction selected. Generate 3D to create one.")
+        self.placeholder.setText("No reconstruction selected.")
         self.result_label.setText("No valid reconstruction selected")
-        self.summary_label.setText("Import photos, select the target and generate 3D.")
+        self.summary_label.setText("Import a photo and select HighPoly or Experimental postXP.")
         self.placeholder.show()
         self.pose.clear()
         self.layers.hide()
@@ -1229,8 +1238,10 @@ class EmpiricalWindow(QMainWindow):
         metrics = info["diagnostics"]
         self.diagnostics.setPlainText(json.dumps(info, indent=2, ensure_ascii=False))
         self.result_label.setText(f"{info['stage']} · {result.id[:12]}")
+        grid = (f"Surface grid {metrics['surface_resolution']} · reference grid {info['settings']['grid']}"
+                if metrics.get("experimental_method") == "postXP" else f"Grid {info['settings']['grid']}")
         self.summary_label.setText(f"{metrics['vertices']:,} vertices · {metrics['triangles']:,} triangles · "
-                                   f"Grid {info['settings']['grid']} · native pose · unknown absolute scale")
+                                   f"{grid} · native pose · unknown absolute scale")
         with np.load(verified_xp(result, "preview.npz"), allow_pickle=False) as data:
             vertices, faces = data["vertices"], data["faces"]
         self.canvas = HighPolyCanvas(vertices, faces)
@@ -1376,7 +1387,7 @@ class EmpiricalWindow(QMainWindow):
         if not self.compare_toggle.isChecked():
             return
         photo, overlay = QPixmap(), QPixmap()
-        label = "Generate 3D to compare a photo with its projected model."
+        label = "Select a reconstruction with a projected model to compare it with the photo."
         try:
             if self.active_result is not None:
                 info = self.active_result.metadata
@@ -1406,7 +1417,7 @@ class EmpiricalWindow(QMainWindow):
             if not self.actions["Export 3D"].isEnabled():
                 return
             destination, selected_format = QFileDialog.getSaveFileName(
-                self, "Export HighPoly stage", result.metadata["stage"].lower().replace(" ", "-") + ".obj",
+                self, "Export selected surface", result.metadata["stage"].lower().replace(" ", "-") + ".obj",
                 "Wavefront OBJ (*.obj);;OpenUSD (*.usd)")
             if destination:
                 path = Path(destination)

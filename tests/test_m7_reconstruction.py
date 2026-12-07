@@ -186,22 +186,23 @@ class DesktopTests(unittest.TestCase):
             window = EmpiricalWindow({"m6": engine, "geometry": engine}, "fixture-app", settings=settings, reopen=False)
             self.addCleanup(window.close)
             window.show()
-            self.assertFalse(window.actions["Generate 3D"].isEnabled())
+            self.assertNotIn("Generate 3D", window.actions)
+            self.assertFalse(window.actions["Experimental postXP"].isEnabled())
             window.attach(root / "project", create=True)
             photo = root / "photo.jpg"
             Image.new("RGB", (30, 45), "white").save(photo)
             self.assertEqual(window.ingest([photo, photo])[1].status, "duplicate")
             self.assertIn("TARGET", window.photos.currentItem().text())
-            self.assertTrue(window.actions["Generate 3D"].isEnabled())
+            self.assertTrue(window.actions["Experimental postXP"].isEnabled())
             window.engine.setCurrentIndex(1)
-            window.actions["Generate 3D"].trigger()
+            window.start_reconstruction(window.engine.currentData())
             self.wait_worker(window)
             first = window.active_result
             self.assertEqual(first.metadata["diagnostics"]["executed_engine"], "geometry")
             self.assertTrue(window.actions["Export 3D"].isEnabled())
             self.assertTrue(window.evidence_button.isEnabled())
             engine.release.clear()
-            window.actions["Generate 3D"].trigger()
+            window.start_reconstruction(window.engine.currentData())
             self.assertIsNone(window.active_result)
             self.assertFalse(window.actions["Export 3D"].isEnabled())
             processed = []
@@ -216,13 +217,13 @@ class DesktopTests(unittest.TestCase):
             self.assertFalse(window.actions["Export 3D"].isEnabled())
             self.assertTrue(window.history_export_button.isEnabled())
             engine.error = True
-            window.actions["Generate 3D"].trigger()
+            window.start_reconstruction(window.engine.currentData())
             self.wait_worker(window)
             self.assertEqual(window.active_result.id, first.id)
             self.assertIn("Reconstruction failed", window.status.text())
             self.assertFalse(window.actions["Export 3D"].isEnabled())
             engine.error = False
-            window.actions["Generate 3D"].trigger()
+            window.start_reconstruction(window.engine.currentData())
             self.wait_worker(window)
             self.assertTrue(window.actions["Export 3D"].isEnabled())
             first = window.active_result
