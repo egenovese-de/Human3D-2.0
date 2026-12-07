@@ -142,6 +142,7 @@ class EmpiricalWindow(QMainWindow):
         self.service = None
         self.worker = None
         self.runtime_worker = None
+        self.close_after_runtime = False
         self.export_worker = None
         self.xp_worker = None
         self.xp_service = None
@@ -442,7 +443,7 @@ class EmpiricalWindow(QMainWindow):
             self.start_runtime_check()
 
     def start_runtime_check(self, repair=False):
-        if self.runtime_assets is None or self.busy():
+        if self.runtime_assets is None or self.runtime_worker is not None or self.busy():
             return
         self.runtime_failure = None
         self.runtime_issues = None
@@ -475,10 +476,19 @@ class EmpiricalWindow(QMainWindow):
         self.runtime_worker.deleteLater()
         self.runtime_worker = None
         self.update_actions()
+        if self.close_after_runtime and not self.busy():
+            self.close()
+            return
         issues = (self.runtime_issues or {}).get(self.engine.currentData(), [])
         if issues:
-            self.status.setText("Required runtime resources are missing or invalid. Use Setup / Repair.")
             self.diagnostics.appendPlainText("\n".join(issues))
+        if self.busy():
+            return
+        if issues:
+            if self.xp_backend.availability() is None:
+                self.status.setText("Local XP ready. Other engines need Setup / Repair.")
+            else:
+                self.status.setText("Required runtime resources are missing or invalid. Use Setup / Repair.")
         elif self.runtime_failure:
             self.state = State.READY
             self.status.setText("Setup interrupted; selected engine resources verified. Retry repair if needed.")
@@ -486,8 +496,12 @@ class EmpiricalWindow(QMainWindow):
             self.status.setText("Runtime verified. Ready to generate when photos are selected.")
         self.state_label.setText(self.state.value)
 
+    def repairing_runtime(self):
+        return self.runtime_worker is not None and self.runtime_worker.repair
+
     def busy(self):
-        return any(worker is not None for worker in (self.worker, self.runtime_worker, self.export_worker, self.xp_worker))
+        return self.repairing_runtime() or any(
+            worker is not None for worker in (self.worker, self.export_worker, self.xp_worker))
 
     def sample_resources(self):
         cpu, rss, available = self.resource_sampler.sample()
@@ -698,7 +712,7 @@ class EmpiricalWindow(QMainWindow):
             if self.state in (State.INITIALIZING, State.SETUP_REQUIRED):
                 self.state = State.READY
         self.state_label.setText(self.state.value)
-        self.setup_button.setEnabled(ready and self.runtime_assets is not None)
+        self.setup_button.setEnabled(ready and self.runtime_assets is not None and self.runtime_worker is None)
         for text in ("New Project", "Open Project", "Import Photos"):
             self.actions[text].setEnabled(ready)
         self.actions["Generate 3D"].setEnabled(ready and issues == [] and writable and self.photos.count() > 0)
@@ -733,7 +747,7 @@ class EmpiricalWindow(QMainWindow):
                             if xp_asset.isEnabled() else "Requires a selected photograph and the local XP runtime.")
         self.highpoly_grid.setEnabled(ready)
         self.highpoly_options.setEnabled(ready)
-        busy_worker = self.worker or self.runtime_worker or self.xp_worker
+        busy_worker = self.xp_worker or self.worker or (self.runtime_worker if self.repairing_runtime() else None)
         self.actions["Cancel"].setEnabled(busy_worker is not None and not busy_worker.cancel.is_set())
         current = False
         xp_selected = self.active_result is not None and self.active_result.metadata["request"]["engine"] == XP
@@ -762,7 +776,7 @@ class EmpiricalWindow(QMainWindow):
             self.result_label.setText(f"{label} · {self.active_result.id[:12]} · Source {revision[:12]}")
             self.result_label.setToolTip(f"Result: {self.active_result.id}\nApplication revision: {revision}")
         may_export_stage = (highpoly_selected and self.export_worker is None
-                            and self.worker is None and self.runtime_worker is None)
+                            and self.worker is None and not self.repairing_runtime())
         self.actions["Export 3D"].setEnabled((ready and current) or may_export_stage)
         self.actions["Export 3D"].setToolTip("Export the current validated representation" if current else "Generate a current result first. Historical export is available in advanced settings.")
         self.history_export_button.setEnabled(ready and self.active_result is not None and not current
@@ -1052,12 +1066,12 @@ class EmpiricalWindow(QMainWindow):
             self.status.setText("Cancellation pending · stopping XP")
             self.update_actions()
             return
-        busy = self.worker or self.runtime_worker
+        busy = self.worker or (self.runtime_worker if self.repairing_runtime() else None)
         if busy is not None:
             self.state = State.CANCELLING
             busy.cancel.set()
             self.tick()
-            if self.runtime_worker is not None:
+            if self.repairing_runtime():
                 self.status.setText("Cancellation pending · waiting for safe download checkpoint")
             self.update_actions()
 
@@ -1479,8 +1493,12 @@ class EmpiricalWindow(QMainWindow):
         if self.export_worker is not None:
             self.status.setText("Export is finishing atomically. Close the window when it completes.")
             event.ignore()
-        elif self.worker is not None or self.runtime_worker is not None or self.xp_worker is not None:
+        elif self.worker is not None or self.repairing_runtime() or self.xp_worker is not None:
             self.cancel()
+            event.ignore()
+        elif self.runtime_worker is not None:
+            self.close_after_runtime = True
+            self.status.setText("Closing when the runtime check finishes…")
             event.ignore()
         else:
             if isinstance(self.canvas, HighPolyCanvas):

@@ -144,3 +144,61 @@ class HighPolyViewportTests(unittest.TestCase):
         finally:
             canvas.stop_render()
             canvas.close()
+
+
+class HighPolyStartupTests(unittest.TestCase):
+    def test_import_and_highpoly_work_during_historical_runtime_check(self):
+        import os
+        from time import monotonic, sleep
+        from unittest.mock import patch
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication
+        from human3d.empirical_desktop import EmpiricalWindow
+        from human3d.reconstruction import M6Engine
+
+        class ReadyProvider(Provider):
+            label = "Test XP"
+
+            def availability(self):
+                return None
+
+        def wait_until(predicate):
+            deadline = monotonic() + 8
+            while not predicate() and monotonic() < deadline:
+                app.processEvents()
+                sleep(0.01)
+            self.assertTrue(predicate())
+
+        def inspect(*_):
+            release.wait(10)
+            return {"m6": ["MakeHuman assets missing"], "geometry": ["MakeHuman assets missing"]}
+
+        release = Event()
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as work, patch("human3d.empirical_desktop.inspect_runtime", side_effect=inspect):
+            root = Path(work)
+            settings = QSettings(str(root / "test.ini"), QSettings.Format.IniFormat)
+            settings.setValue("highpoly/options", '{"repair":false,"anatomy":false,"refine":false}')
+            window = EmpiricalWindow({"m6": M6Engine(root / "makehuman", root / "pose.task")},
+                                     "test", settings=settings, reopen=False, runtime_root=root,
+                                     xp_backend=ReadyProvider())
+            try:
+                self.assertIsNotNone(window.runtime_worker)
+                self.assertTrue(window.actions["Import Photos"].isEnabled())
+                window.attach(root / "project", create=True)
+                source = root / "source.png"
+                Image.new("RGB", (64, 64)).save(source)
+                window.ingest([str(source)])
+                self.assertFalse(window.actions["Generate 3D"].isEnabled())
+                self.assertTrue(window.actions["Generate Experimental XP"].isEnabled())
+                window.actions["Generate Experimental XP"].trigger()
+                wait_until(lambda: window.xp_worker is None)
+                self.assertIsNotNone(window.runtime_worker)
+                self.assertEqual(window.active_result.metadata["stage"], RAW)
+                self.assertTrue(window.actions["Export 3D"].isEnabled())
+            finally:
+                release.set()
+                wait_until(lambda: window.runtime_worker is None)
+                window.close()
