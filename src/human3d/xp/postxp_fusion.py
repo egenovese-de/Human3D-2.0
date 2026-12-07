@@ -53,14 +53,26 @@ def observe(triangles, front, back, variation):
     return centers, (rows, cols), visible, in_frame
 
 
-def solve_patch(front, domain, normals, options, weight, cancel):
+def solve_patch(front, domain, normals, options, weight, cancel, *, rear=None, attachment=None):
     active = domain & np.isfinite(front)
     if not active.any():
         return None
     low = low_frequency(front, active, options.depth_filter)
     vectors = registered_normals(normals, active)
-    matrix, rhs, ids = normal_system(vectors, active, low, cancel)
-    depth = integrate(matrix, rhs, low[active], weight, options.resolution, cancel)
+    intervals = (front, rear) if rear is not None else None
+    matrix, rhs, ids = normal_system(vectors, active, low, cancel, depth_interval=intervals)
+    seam = None
+    if attachment is not None:
+        # Where the native shell is retained, impose its exact depth on the
+        # joining contour so the interior solve approaches it continuously.
+        boundary = active & ~ndimage.binary_erosion(attachment)
+        seam = np.where(boundary[active], front[active], np.nan)
+    depth = integrate(matrix, rhs, low[active], weight, options.resolution, cancel, seam=seam)
+    if rear is not None:
+        # The reconstructed front cannot pass through the opposite native
+        # surface. This bound is per ray, with no arbitrary displacement cap.
+        floor = np.nextafter(rear[active], np.float32(np.inf))
+        depth = np.maximum(depth, np.minimum(floor, front[active]))
     surface = np.full(front.shape, np.nan, np.float32)
     surface[active] = depth
     return surface, triangulate(ids, depth)
@@ -127,3 +139,58 @@ def stitch(vertices, faces, groups, displacements, cancel):
     result = np.concatenate((faces[~replaced], np.column_stack((a, b, center_ids)),
                              np.column_stack((b, c, center_ids)), np.column_stack((c, a, center_ids))))
     return np.concatenate((moved, centers)), result
+
+
+def sample_front_residual(points, valid, residual):
+    xy = project(points, len(valid))[:, ::-1].T
+    values = ndimage.map_coordinates(residual, xy, order=1, mode="constant", cval=0)
+    weights = ndimage.map_coordinates(valid.astype(np.float32), xy, order=1, mode="constant", cval=0)
+    return np.divide(values, weights, out=np.zeros_like(values), where=weights > 0)
+
+
+def fuse_front(vertices, faces, selected, front, domain, field, cancel):
+    """Project the integrated depth difference onto the shared native vertices.
+
+    The dense reference already resolves the image lattice. Adding a center
+    to every triangle produced alternating fan slopes and amplified seams.
+    Only undersampled triangles receive a center to carry the independent field.
+    """
+    retained = np.zeros(len(vertices), bool)
+    for start in range(0, len(faces), BLOCK):
+        check_cancel(cancel)
+        end = start + BLOCK
+        retained[faces[start:end][~selected[start:end]]] = True
+    candidates = np.unique(faces[selected])
+    interior = candidates[~retained[candidates]]
+    valid, residual = seam_residual(front, field, domain)
+    moved = vertices.copy()
+    moved[interior, 2] += sample_front_residual(vertices[interior], valid, residual)
+    # Posterior, unresolved and silhouette vertices shared with other faces
+    # retain their original coordinates and edge identities.
+    fan_faces, fan_centers = [], []
+    for start in range(0, len(faces), BLOCK):
+        check_cancel(cancel)
+        end = start + BLOCK
+        indices = np.flatnonzero(selected[start:end])
+        triangles = vertices[faces[start:end][indices]]
+        width = np.ptp(triangles[:, :, :2], axis=1).max(axis=1)
+        undersampled = width > 2 / len(front)
+        if not undersampled.any():
+            continue
+        centers = triangles[undersampled].mean(axis=1)
+        ids = indices[undersampled] + start
+        centers[:, 2] += sample_front_residual(centers, valid, residual)
+        necessary = centers[:, 2] != moved[faces[ids], 2].mean(axis=1)
+        fan_faces.append(ids[necessary])
+        fan_centers.append(centers[necessary])
+    if not fan_faces:
+        return moved, faces
+    ids, centers = np.concatenate(fan_faces), np.concatenate(fan_centers)
+    keep = np.ones(len(faces), bool)
+    keep[ids] = False
+    a, b, c = faces[ids].T
+    index_type = np.result_type(faces.dtype, np.min_scalar_type(len(vertices) + len(centers)))
+    center = np.arange(len(centers), dtype=index_type) + len(vertices)
+    triangles = np.concatenate((faces[keep], np.column_stack((a, b, center)),
+                                np.column_stack((b, c, center)), np.column_stack((c, a, center))))
+    return np.concatenate((moved, centers)), triangles

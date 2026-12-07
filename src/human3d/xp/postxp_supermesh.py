@@ -16,9 +16,9 @@ from .backend import check_cancel, sha
 from .highpoly import HighPolyService
 from .highpoly_mesh import BLOCK
 from .highpoly_photo import project
-from .postxp import LABELS, PostXPSettings
+from .postxp import LABELS, PostXPSettings, triangulate
 from .postxp_evidence import cached, normal_evidence
-from .postxp_fusion import depths, observe, patch_displacements, pixel_depth_range, seam_residual, solve_patch, stitch
+from .postxp_fusion import depths, fuse_front, observe, patch_displacements, pixel_depth_range, seam_residual, solve_patch, stitch
 from .postxp_views import REGIONS, UNASSIGNED, label_points, register, segments, view_evidence, view_identity
 from .service import verified
 
@@ -41,13 +41,14 @@ def region_map(front, parts):
     return indices
 
 
-def initial_attribution(vertices, faces, front, back, view, cancel):
+def initial_attribution(vertices, faces, front, back, view, cancel, *, image_labels=False):
     foreground, skin, covered, framed = view.raster(len(front))
     rows, cols, points = pixel_points(front)
     mid = (points[:, 2] + back[rows, cols]) * .5
     finite = mid[np.isfinite(mid)]
     joints = view.joints(float(np.median(finite)) if len(finite) else 0.)
-    parts = segments(joints) or segments(view.crop_points())
+    image_parts = segments(view.crop_points())
+    parts = (image_parts if image_labels else segments(joints)) or image_parts
     dimension = next(iter(parts.values()))[0].size if parts else 3
     labels = np.full(len(faces), len(REGIONS), np.int16)
     # Separate target-visible patches, possible clothing and skin-color candidates.
@@ -85,6 +86,8 @@ class _Attempt:
         self.originals = OriginalStore(self.highpoly.directory)
         self.attempt = uuid4().hex
         self.started = perf_counter()
+        self.solver_revision = [sha(Path(__file__).with_name(module))
+                                for module in ("postxp.py", "postxp_fusion.py")]
         self.warnings = {}
         self.regional = []
         self.normals = {}
@@ -134,13 +137,11 @@ class _Attempt:
         self.working_normal = key, normal
         return normal
 
-    def patches(self, view, region, front, domain, options, job, parent, *, transform=None):
+    def patches(self, view, region, front, domain, options, job, parent, *, transform=None, rear=None, attachment=None):
         if not (domain & np.isfinite(front)).any():
             return
         selected = False
-        for name in dict.fromkeys((*options.sources, "S1")):
-            if name not in options.sources and selected:
-                break
+        for name in dict.fromkeys(options.sources):
             normal = self.normal(view, name, job)
             if normal is None:
                 continue
@@ -148,16 +149,19 @@ class _Attempt:
             for weight in dict.fromkeys(options.weights):
                 def build():
                     self.progress(f"Integrating {region} · {view.photo.name} · {LABELS[name]}")
-                    solved = solve_patch(front, domain, vectors, options, weight, self.cancel)
+                    solved = solve_patch(front, domain, vectors, options, weight, self.cancel,
+                                         rear=rear, attachment=attachment)
                     if solved is None:
                         raise ValueError("No visible projected geometry for this region.")
                     surface, (points, faces) = solved
                     return {"field": surface, "vertices": points, "faces": faces}
 
                 try:
-                    identity = [self.mesh_identity, view_identity(view), region, provenance["cache_asset"],
+                    identity = [self.mesh_identity, self.solver_revision, view_identity(view), region, provenance["cache_asset"],
                                 options.resolution, options.depth_filter, weight,
-                                sha256(domain.tobytes() + front.tobytes()).hexdigest()]
+                                sha256(domain.tobytes() + front.tobytes()).hexdigest(),
+                                sha256(rear.tobytes()).hexdigest() if rear is not None else None,
+                                sha256(attachment.tobytes()).hexdigest() if attachment is not None else None]
                     cache, data = cached(self.directory, "surface", identity, ("field", "vertices", "faces"),
                                          build, self.cancel)
                     points = data["vertices"] if transform is None else transform.inverse(data["vertices"])
@@ -238,7 +242,7 @@ class _Attempt:
                 self.warnings[photo.name] = str(error)
         base = self.depth_maps(self.vertices, self.faces, self.settings.resolution)
         self.labels, observation, joints, parts = initial_attribution(
-            self.vertices, self.faces, *base, primary, self.cancel)
+            self.vertices, self.faces, *base, primary, self.cancel, image_labels=not secondary)
         protected = (observation == 2) | (observation == 4)
         self.groups = np.full(len(self.faces), -1, np.int32)
         self.delta = np.zeros((len(self.faces), 3), dtype=self.vertices.dtype)
@@ -253,6 +257,9 @@ class _Attempt:
                     self.vertices[start:start + BLOCK, :dimension], parts)
             self.vertex_regions = [np.flatnonzero(vertex_labels == index) for index in range(len(NAMES))]
         support_info = {view.photo.digest: {"name": view.photo.name, "regions": {}} for view in secondary}
+        if not secondary and not self.settings.regional:
+            with TemporaryDirectory(prefix=".postxp-", dir=self.highpoly.results_directory) as work:
+                return self.single_view(primary, raw, base, observation, parts, Path(work))
         registrations = []
         for view in secondary:
             other = view.joints()
@@ -332,6 +339,78 @@ class _Attempt:
                                 replacement_source=self.groups)
             return self.publish("Experimental postXP · SuperMesh", (fused["vertices"], fused["faces"]),
                                 details, raw.id, [diagnostic, mapping])
+
+    def single_view(self, primary, raw, base, observation, parts, folder):
+        front, back = base
+        foreground, _, _, _ = primary.raster(self.settings.resolution)
+        domain = foreground & np.isfinite(front) & np.isfinite(back)
+        # A sole target provides the visible outer surface, including clothing.
+        # Material guesses remain provenance and cannot cut holes in that surface.
+        protected = observation >= 2
+        selected = np.flatnonzero(protected)
+        unresolved = {}
+        labels = region_map(front, parts)
+        output = None
+        for solved, field in self.patches(primary, "connected photo surface", front, domain,
+                                          self.settings, folder, raw.id, rear=back, attachment=domain):
+            configuration = solved.metadata["diagnostics"]
+            output = self.coherent_result(primary, raw, front, back, field, domain, selected,
+                                          configuration, observation, folder)
+            for index, name in enumerate(NAMES):
+                self.progress(f"Publishing {name} · {primary.photo.name}")
+                active = (labels == index) & np.isfinite(field)
+                if not active.any():
+                    unresolved[name] = "No localized visible sample"
+                    continue
+                ids = np.full(active.shape, -1, np.int32)
+                ids[active] = np.arange(np.count_nonzero(active))
+                try:
+                    mesh = triangulate(ids, field[active])
+                except ValueError:
+                    unresolved[name] = "Visible samples do not span a triangular patch"
+                    continue
+                details = {**configuration, "region": name, "regional_partition": "projected pose landmarks"}
+                region = self.publish(f"postXP · {name} · {configuration['configuration']}", mesh, details, solved.id)
+                self.regional.append(region.id)
+        if output is not None:
+            mesh, details, mapping = output
+            return self.publish("Experimental postXP · SuperMesh", mesh,
+                                {**details, "regional_results": self.regional,
+                                 "unresolved": {**details["unresolved"], **unresolved},
+                                 "warnings": self.warnings}, raw.id, [mapping])
+        details = self.details({"body": "Selected normal prediction unavailable or unsolvable"}, {})
+        details["reference_result"] = raw.id
+        details["requested_normal_sources"] = list(self.settings.sources)
+        return self.publish("Experimental postXP · SuperMesh (reference only)", (self.vertices, self.faces),
+                            details, raw.id)
+
+    def coherent_result(self, primary, raw, front, back, field, domain, indices, configuration, observation, folder):
+        count = self.assign(indices, self.vertices, (front, back), domain, field, 0)
+        self.reference_use["target"] = count
+        self.group_info.append({"source": self.target.digest, "triangles": count, "region": "connected photo surface"})
+        inferred = self.groups < 0
+        unresolved = {name: int(np.count_nonzero(inferred & (self.labels == index)))
+                      for index, name in enumerate(NAMES) if np.any(inferred & (self.labels == index))}
+        details = {**self.details(unresolved, {}), "reference_result": raw.id,
+                   "normal_prediction": configuration["normal_prediction"],
+                   "configuration": configuration["configuration"],
+                   "depth_reference_weight": configuration["depth_reference_weight"],
+                   "depth_filter": configuration["depth_filter"],
+                   "fusion": "connected screened depth with native attachment, shared native vertices",
+                   "requested_normal_sources": list(self.settings.sources),
+                   "single_photo_region_transforms": "identity"}
+        selected = ~inferred
+        identity = [self.mesh_identity, view_identity(primary), configuration["surface_cache_asset"],
+                    sha256(selected.tobytes()).hexdigest(), *self.solver_revision]
+        def assemble():
+            self.progress("Applying the continuous depth field through shared mesh edges")
+            return dict(zip(("vertices", "faces"),
+                            fuse_front(self.vertices, self.faces, selected, front, domain, field, self.cancel)))
+        _, fused = cached(self.directory, "supermesh", identity, ("vertices", "faces"), assemble, self.cancel)
+        mapping = folder / "postxp-face-provenance.npz"
+        np.savez_compressed(mapping, native_region=self.labels, native_observation=observation,
+                            replacement_source=self.groups)
+        return (fused["vertices"], fused["faces"]), details, mapping
 
     def support_proxy(self, view, transforms):
         if self.working_support is not None and self.working_support[0] == view.photo.digest:

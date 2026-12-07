@@ -19,9 +19,9 @@ LABELS = {
 @dataclass(frozen=True)
 class PostXPSettings:
     sources: tuple[str, ...] = ("S1",)
-    weights: tuple[float, ...] = (25.0,)
+    weights: tuple[float, ...] = (400.0,)
     resolution: int = 512
-    depth_filter: float = .045
+    depth_filter: float = .015
     regional: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -58,12 +58,12 @@ def registered_normals(normals, active):
                         for channel in np.moveaxis(normals, -1, 0)], axis=-1)
     lengths = np.linalg.norm(vectors[active], axis=1)
     if not np.all(np.isfinite(lengths) & (lengths > 0)):
-        raise ValueError("The normal map has missing or invalid vectors inside the torso domain.")
+        raise ValueError("The normal map has missing or invalid vectors inside the visible surface domain.")
     vectors[active] /= lengths[:, None]
     return vectors
 
 
-def normal_system(normals, active, low, cancel):
+def normal_system(normals, active, low, cancel, *, depth_interval=None):
     """Assemble two one-sided tangency observations per grid edge."""
     size = len(active)
     step = 2 / size
@@ -78,6 +78,11 @@ def normal_system(normals, active, low, cancel):
     for left, right, axis, distance in edges:
         check_cancel(cancel)
         eligible = active[left] & active[right]
+        if depth_interval is not None:
+            front, rear = depth_interval
+            # A disjoint native interval identifies separate depth layers at
+            # touching image contours, so gradients cannot bridge the gap.
+            eligible &= (front[left] >= rear[right]) & (front[right] >= rear[left])
         first, second = ids[left][eligible], ids[right][eligible]
         reference_slope = (low[right][eligible] - low[left][eligible]) / distance
         a, b = normals[left][eligible], normals[right][eligible]
@@ -102,22 +107,33 @@ def normal_system(normals, active, low, cancel):
     return matrix, rhs, ids
 
 
-def integrate(matrix, rhs, low, weight, size, cancel):
+def integrate(matrix, rhs, low, weight, size, cancel, *, seam=None):
     check_cancel(cancel)
     screen = weight * (2 / size) ** 2
+    fixed = np.isfinite(seam) if seam is not None else np.zeros(len(rhs), dtype=bool)
+    free = ~fixed
+    values = np.empty(len(rhs))
+    if seam is not None:
+        values[fixed] = seam[fixed]
     if screen:
         system = matrix + sparse.eye(len(rhs), format="csc") * screen
-        values = spsolve(system, rhs + screen * low)
+        force = rhs + screen * low
     else:
-        # Gradients alone leave one unobservable depth offset per component.
-        # Fix each gauge during the solve and then align its mean to the reference.
+        # Gradients leave one unobservable depth offset in each connected
+        # component that has no seam data.
         _, components = connected_components(matrix, directed=False)
         _, anchors = np.unique(components, return_index=True)
+        floating = ~np.isin(components[anchors], components[fixed])
         diagonal = np.zeros(len(rhs))
-        diagonal[anchors] = 1
-        values = spsolve(matrix + sparse.diags(diagonal, format="csc"), rhs)
+        diagonal[anchors[floating]] = 1
+        system = matrix + sparse.diags(diagonal, format="csc")
+        force = rhs
+    if free.any():
+        values[free] = spsolve(system[free][:, free].tocsc(),
+                               force[free] - system[free][:, fixed] @ values[fixed])
+    if not screen:
         offset = np.bincount(components, weights=low - values) / np.bincount(components)
-        values += offset[components]
+        values += (offset * floating)[components]
     check_cancel(cancel)
     if not np.isfinite(values).all():
         raise ArithmeticError("Normal integration produced non-finite depth.")
@@ -138,5 +154,5 @@ def triangulate(ids, depth):
                        np.where(alternate, se, ne)], axis=-1).reshape(-1, 3)
     faces = np.concatenate((first[(first >= 0).all(axis=1)], second[(second >= 0).all(axis=1)]))
     if not len(faces):
-        raise ValueError("The selected torso domain contains no triangle cells.")
+        raise ValueError("The selected surface domain contains no triangle cells.")
     return compact(vertices.astype(np.float32), faces)

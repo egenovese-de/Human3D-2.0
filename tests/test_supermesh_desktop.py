@@ -75,6 +75,7 @@ def normals(directory, source, photo, isolation, mask, job, name, highpoly, canc
     if name != "S1":
         raise RuntimeError("Optional predictor unavailable")
     array = np.broadcast_to(np.array([.32, .12, 1], np.float32), (32, 32, 3)).copy()
+    array[..., 0] += np.linspace(-.3, .3, 32)
     path = directory / f"{photo.digest}-{name}.npz"
     np.savez(path, normals=array)
     return array, {"cache_asset": path.name}
@@ -155,3 +156,27 @@ class SuperMeshDesktopTests(unittest.TestCase):
 
     def test_partial_support_registration_preserves_target_priority(self):
         self.exercise(True)
+
+
+    def test_unavailable_selected_predictor_never_invokes_native_normals(self):
+        with TemporaryDirectory() as work:
+            folder = Path(work)
+            settings = QSettings(str(folder / "fixture.ini"), QSettings.Format.IniFormat)
+            settings.setValue("highpoly/grid", 128)
+            settings.setValue("postxp/options", json.dumps({"sources": ["S3"], "resolution": 32}))
+            window = EmpiricalWindow({}, "fixture", settings=settings, reopen=False, xp_backend=Provider())
+            self.addCleanup(window.close)
+            window.attach(folder / "project", create=True)
+            primary = folder / "target.png"
+            Image.new("RGB", (80, 80), "#828282").save(primary)
+            window.ingest([primary])
+            with (patch("human3d.xp.postxp_supermesh.view_evidence", side_effect=views),
+                  patch("human3d.xp.postxp_supermesh.normal_evidence", side_effect=normals) as prediction):
+                window.actions["Experimental postXP"].trigger()
+                self.complete(window, "xp_worker")
+            self.assertEqual([call.args[6] for call in prediction.call_args_list], ["S3"])
+            result = window.active_result.metadata
+            self.assertIn("reference only", result["stage"])
+            self.assertEqual(result["diagnostics"]["requested_normal_sources"], ["S3"])
+            self.assertFalse(result["diagnostics"]["regional_results"])
+            window.close()
