@@ -159,20 +159,39 @@ class HighPolyService:
             return self.process(target, source, raw, attempt, key, cancel, progress)
 
     def process(self, target, source, raw, attempt, key, cancel, progress):
+        from .highpoly_anatomy import landmarks, reconstruct
         from .highpoly_repair import repair
 
-        if not self.settings.repair:
-            return raw
-        started = perf_counter()
-        progress("Diagnosing and repairing the native triangle surface")
+        last = raw
         vertices, faces = self.mesh(raw)
-        points, triangles, details = repair(vertices, faces, self.settings.repair_strength, cancel,
-                                            connectivity=self.settings.repair_connectivity,
-                                            denoise=self.settings.repair_denoise)
-        repaired = self.publish(target, attempt, REPAIRED, (points, triangles), details,
-                                (), raw.id, key, started, cancel)
-        progress(repaired)
-        return repaired
+        isolation = raw.metadata["diagnostics"]["backend"]["subject_isolation"]
+        if self.settings.repair:
+            started = perf_counter()
+            progress("Diagnosing and repairing the native triangle surface")
+            vertices, faces, details = repair(vertices, faces, self.settings.repair_strength, cancel,
+                                               connectivity=self.settings.repair_connectivity,
+                                               denoise=self.settings.repair_denoise)
+            last = self.publish(target, attempt, REPAIRED, (vertices, faces), details,
+                                (), last.id, key, started, cancel)
+            progress(last)
+        joints, pose_evidence = {}, {}
+        if self.settings.anatomy or self.settings.refine:
+            progress("Matching independent photographic landmarks to the selected target")
+            try:
+                joints, pose_evidence = landmarks(source, target.digest, isolation, self.pose_model, cancel)
+            except (OSError, ValueError, RuntimeError) as error:
+                check_cancel(cancel)
+                pose_evidence = {"reason": str(error)}
+        if self.settings.anatomy:
+            started = perf_counter()
+            progress("Reconstructing regional section contours in native pose")
+            vertices, details = reconstruct(vertices, faces, joints, self.settings.grid,
+                                             self.settings.anatomy_strength, cancel)
+            last = self.publish(target, attempt, ANATOMICAL, (vertices, faces),
+                                {**details, "pose_evidence": pose_evidence}, (),
+                                last.id, key, started, cancel)
+            progress(last)
+        return last
 
     @staticmethod
     def mesh(result):
