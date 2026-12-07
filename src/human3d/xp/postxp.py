@@ -16,8 +16,9 @@ from scipy.sparse.linalg import spsolve
 from ..originals import OriginalStore
 from ..reconstruction import write_json
 from .backend import check_cancel, sha
-from .highpoly import RAW, HighPolyService
+from .highpoly import HighPolyService
 from .highpoly_photo import project, rasterize
+from .postxp_evidence import cached, normal_evidence, torso_polygon
 from .service import verified
 
 LABELS = {
@@ -48,11 +49,16 @@ def compact(vertices, faces):
     return vertices[used], remapped.reshape(faces.shape).astype(np.int32)
 
 
-def torso_domain(mask, crop, polygon, threshold, resolution):
+def torso_domain(mask, crop, polygon, threshold, resolution, source_wh):
     left, top, right, bottom = crop
     side = right - left
-    with Image.open(BytesIO(mask)) as image:
-        silhouette = np.asarray(image.convert("L").crop(crop).resize(
+    if mask is None:
+        image = Image.new("L", tuple(source_wh), 255)
+    else:
+        with Image.open(BytesIO(mask)) as stored:
+            image = stored.convert("L")
+    with image:
+        silhouette = np.asarray(image.crop(crop).resize(
             (resolution, resolution), Image.Resampling.NEAREST)) >= threshold * 255
     region = Image.new("1", (resolution, resolution))
     ImageDraw.Draw(region).polygon(
@@ -196,92 +202,70 @@ def triangulate(ids, depth):
 @dataclass(frozen=True)
 class PostXPService:
     highpoly: HighPolyService
-    evidence: Path
     settings: PostXPSettings = PostXPSettings()
 
     def generate(self, target, cancel, progress):
-        source = OriginalStore(self.highpoly.directory).path(target.digest)
-        if sha(source, cancel) != target.digest:
-            raise ValueError("The selected original failed its integrity check.")
-        digest = sha(self.evidence, cancel)
-        with np.load(self.evidence, allow_pickle=False) as bundle:
-            return self.reconstruct(target, bundle, digest, cancel, progress)
-
-    def reconstruct(self, target, bundle, digest, cancel, progress):
         started = perf_counter()
-        manifest = json.loads(bundle["manifest"].item())
-        if manifest.get("schema") != 1 or manifest.get("photo_sha256") != target.digest:
-            raise ValueError("Choose a postXP evidence bundle registered to the selected photograph.")
-        crop = manifest["crop_xyxy"]
-        left, top, right, bottom = crop
-        if right <= left or right - left != bottom - top:
-            raise ValueError("The evidence must specify the original square orthographic crop.")
-        mask = bundle["subject_mask_png"].tobytes()
-        polygon = np.asarray(manifest["torso_polygon_xy"], dtype=float)
-        if polygon.ndim != 2 or polygon.shape[1] != 2 or len(polygon) < 3 or not np.isfinite(polygon).all():
-            raise ValueError("The evidence must specify a finite torso polygon in photo pixels.")
-        threshold = manifest["mask_threshold"]
-        if not 0 <= threshold <= 1:
-            raise ValueError("The recorded segmentation threshold must lie between zero and one.")
-        sampling = manifest.get("native_sampling", {})
-        publisher = replace(self.highpoly, settings=replace(self.highpoly.settings, grid=manifest["native_grid"]))
-        parent = None
-        progress("Reading saved native HighPoly and registered normal evidence")
-        for raw in publisher.results():
-            info = raw.metadata
-            if (info["stage"] != RAW or info["settings"]["grid"] != manifest["native_grid"]
-                    or info["request"]["photos"]["photos"][0]["digest"] != target.digest
-                    or any(info["settings"].get(key) != value for key, value in sampling.items())
-                    or info["diagnostics"].get("backend", {}).get("subject_isolation", {}).get("crop_xyxy") != crop):
-                continue
-            if ("subject-mask.png" not in info["artifacts"]
-                    or verified(raw, "subject-mask.png").read_bytes() != mask):
-                continue
-            vertices, faces = publisher.mesh(raw)
-            parent = raw.id
-            break
-        else:
-            if "native_vertices" not in bundle or "native_faces" not in bundle:
-                raise ValueError("No matching saved native HighPoly was found. Use an evidence bundle containing its native mesh.")
-            vertices, faces = bundle["native_vertices"], bundle["native_faces"]
-        if (vertices.ndim != 2 or vertices.shape[1] != 3 or not np.isfinite(vertices).all()
-                or faces.ndim != 2 or faces.shape[1] != 3 or not len(faces)
-                or faces.dtype.kind not in "iu" or faces.min() < 0 or faces.max() >= len(vertices)):
-            raise ValueError("The reference must contain finite vertices and valid triangular face indices.")
+        progress("Finding compatible Raw HighPoly for the selected photograph")
+        raw = self.highpoly.generate(target, cancel, progress, raw_only=True)
+        source = OriginalStore(self.highpoly.directory).path(target.digest)
+        isolation = raw.metadata["diagnostics"]["backend"]["subject_isolation"]
+        crop = isolation["crop_xyxy"]
+        mask_file = verified(raw, "subject-mask.png") if "subject-mask.png" in raw.metadata["artifacts"] else None
+        mask = mask_file.read_bytes() if mask_file else None
         size = self.settings.resolution
-        domain = torso_domain(mask, crop, polygon, threshold, size)
-        progress("Rasterizing the saved native torso depth reference")
-        torso, front, back, low, active = native_reference(vertices, faces, domain, cancel)
-        publisher.results_directory.mkdir(exist_ok=True)
-        attempt = uuid4().hex
-        provenance = {"experimental_method": "postXP", "evidence_sha256": digest,
-                      "registration": manifest, "reference_result": parent,
-                      "reference_origin": "project cache" if parent else "archived native arrays",
-                      "surface_resolution": size, "native_mesh_vertices": len(vertices),
-                      "native_mesh_triangles": len(faces),
+        directory = self.highpoly.directory / "postxp-cache"
+        pose_model = self.highpoly.pose_model
+        pose_digest = sha(pose_model, cancel) if pose_model and pose_model.is_file() else None
+        identity = [target.digest, isolation, raw.metadata["artifacts"]["vertices.npy"]["sha256"],
+                    raw.metadata["artifacts"]["faces.npy"]["sha256"],
+                    raw.metadata["artifacts"].get("subject-mask.png"), pose_digest, size]
+
+        def build_reference():
+            progress("Registering the torso and rasterizing the native depth reference")
+            vertices, faces = self.highpoly.mesh(raw)
+            polygon, registration = torso_polygon(source, target.digest, isolation, vertices, pose_model, cancel)
+            domain = torso_domain(mask, crop, polygon, isolation["mask_threshold"], size, isolation["source_wh"])
+            (points, triangles), front, back, low, active = native_reference(vertices, faces, domain, cancel)
+            manifest = {**isolation, "photo_sha256": target.digest, "torso_polygon_xy": polygon,
+                        "torso_registration": registration}
+            return {"vertices": points, "faces": triangles, "front": front, "back": back,
+                    "low_frequency": low, "domain": active, "registration": json.dumps(manifest)}
+
+        keys = ("vertices", "faces", "front", "back", "low_frequency", "domain", "registration")
+        reference, data = cached(directory, "reference", identity, keys, build_reference, cancel)
+        front, back, low, active = (data[key] for key in ("front", "back", "low_frequency", "domain"))
+        provenance = {"experimental_method": "postXP", "reference_cache_asset": reference.name,
+                      "registration": json.loads(data["registration"].item()), "reference_result": raw.id,
+                      "reference_origin": "project Raw HighPoly",
+                      "surface_resolution": size, "native_mesh_vertices": raw.metadata["diagnostics"]["vertices"],
+                      "native_mesh_triangles": raw.metadata["diagnostics"]["triangles"],
                       "reference_depth_grid_area": float(active.sum() * (2 / size) ** 2),
                       "reference_torso_volume": float(np.sum(front[active] - back[active]) * (2 / size) ** 2),
                       "depth_filter_sigma_normalized": .045}
+        attempt = uuid4().hex
+        publisher = self.highpoly
         with TemporaryDirectory(prefix=".postxp-", dir=publisher.results_directory) as work:
             folder = Path(work)
-            reference = folder / "postxp-depth-reference.npz"
-            mask_path = folder / "subject-mask.png"
             metadata = folder / "postxp-evidence.json"
-            mask_path.write_bytes(mask)
             write_json(metadata, provenance)
-            np.savez_compressed(reference, front=front, back=back, low_frequency=low, domain=active)
+            files = [reference, metadata] + ([mask_file] if mask_file else [])
+            torso = data["vertices"], data["faces"]
             result = publisher.publish(target, attempt, "postXP S0 · " + LABELS["S0"], torso,
-                                       {**provenance, "configuration": "S0"}, [reference, mask_path, metadata],
-                                       parent, None, started, cancel)
+                                       {**provenance, "configuration": "S0"}, files,
+                                       raw.id, None, started, cancel)
             progress(result)
             baseline = result.id
             failures = []
             for name in dict.fromkeys(self.settings.sources):
                 check_cancel(cancel)
                 try:
-                    normals = registered_normals(bundle[name], active)
+                    normals, normal_provenance = normal_evidence(
+                        directory, source, target, isolation, mask, folder, name, publisher, cancel, progress)
+                    normals = registered_normals(normals, active)
                     matrix, rhs, ids = normal_system(normals, active, low, cancel)
-                except (KeyError, ValueError) as error:
+                except (OSError, ValueError, RuntimeError) as error:
+                    check_cancel(cancel)
                     failures.append(f"{name}: {error}")
                     continue
                 for weight in dict.fromkeys(self.settings.weights):
@@ -295,6 +279,7 @@ class PostXPService:
                         continue
                     delta = depth - front[active]
                     details = {**provenance, "configuration": name, "depth_reference_weight": weight,
+                               "normal_prediction": normal_provenance,
                                "integration_seconds": perf_counter() - stage_start,
                                "native_depth_rms_difference": float(np.sqrt(np.mean(delta ** 2)))}
                     result = publisher.publish(target, attempt,

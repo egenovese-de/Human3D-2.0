@@ -140,7 +140,7 @@ class HighPolyService:
             sync_directory(self.results_directory)
         return Result(destination, metadata)
 
-    def generate(self, target, cancel, progress):
+    def generate(self, target, cancel, progress, *, raw_only=False):
         self.results_directory.mkdir(exist_ok=True)
         attempt = uuid4().hex
         source = OriginalStore(self.directory).path(target.digest)
@@ -179,7 +179,7 @@ class HighPolyService:
                                    None, key, started, cancel)
                 del vertices, faces  # Release Windows mappings before removing the job.
             progress(raw)
-            return self.process(target, source, raw, attempt, key, job, cancel, progress)
+            return raw if raw_only else self.process(target, source, raw, attempt, key, job, cancel, progress)
 
     def process(self, target, source, raw, attempt, key, job, cancel, progress):
         from .highpoly_anatomy import landmarks, reconstruct

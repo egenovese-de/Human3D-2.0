@@ -21,6 +21,15 @@ NORMAL_SOURCE_HASHES = {
     "models/conv_encoder_decoder/submodules.py": "1d174f519d805026a28f2e36331fd674bab63d6b1a18e639f1e3249693ba6c7d",
     "utils/rotation.py": "c2b012204fd1f1efa04d2a9b04a55634fa53a35a8e811df2dc680df7799d3c94",
 }
+METRIC_REV = "ee63b95d92d2f629b3e019e88f57eea7c1e97d4b"
+METRIC_SHA = "674a665052f01bb2b64687200182f3380f0a462f4b6ef2e51fefd06c84d8ee75"
+METRIC_FILE = "metric3d-vit-small.onnx"
+PREDICTOR_FILES = {
+    "depth": ("g5-depth.onnx",),
+    "normal": ("g5-dsine.pt", "dsine/models/dsine/v02.py"),
+    "metric": (METRIC_FILE,),
+    "pifu": ("pifuhd.pt", "maskrcnn_resnet50_fpn_coco-bf2d0c1e.pth", "pifuhd/lib/model/HGPIFuMRNet.py"),
+}
 MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 STD = np.array([0.229, 0.224, 0.225], np.float32)
 
@@ -96,9 +105,52 @@ def normal(frame, weight, source, threads, fov):
                      "assumed_crop_fov_degrees": fov, "coordinates": "physical outward XP camera frame"}
 
 
+def pifu_front(frame, root, threads):
+    from pifuhd import COMMIT, Model, PIFU_HASH, SEGMENTER, SEGMENTER_HASH
+
+    for name, digest in (("pifuhd.pt", PIFU_HASH), (SEGMENTER, SEGMENTER_HASH)):
+        verify_weight(root / name, digest)
+    model = Model(root, SimpleNamespace(threads=threads))
+    del model.segmenter
+    rgb = np.array(frame.resize((512, 512), Image.Resampling.BILINEAR))
+    tensor = model.torch.from_numpy(rgb).permute(2, 0, 1).float()[None] / 127.5 - 1
+    with model.torch.inference_mode():
+        vectors = model.net.netG.netF(tensor)[0].permute(1, 2, 0).numpy()
+    return vectors, {"source_revision": COMMIT, "input_size": 512, "weight_sha256": PIFU_HASH,
+                     "coordinates": "native PIFuHD outward XP camera frame"}
+
+
+def metric_front(frame, weight, threads):
+    import onnxruntime as ort
+
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = threads
+    options.inter_op_num_threads = 1
+    session = ort.InferenceSession(str(weight), options, providers=["CPUExecutionProvider"])
+    size, pad = 616, 224
+    rgb = np.asarray(frame.resize((size, size), Image.Resampling.BILINEAR), dtype=np.float32)
+    # This pinned ONNX export normalizes internally. Supply RGB in [0, 255].
+    canvas = np.broadcast_to(MEAN * 255, (size, size + 2 * pad, 3)).copy()
+    canvas[:, pad:pad + size] = rgb
+    tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None])
+    result = session.run(["predicted_normal"], {"pixel_values": tensor})[0]
+    if result.shape != (1, 3, size, size + 2 * pad):
+        raise ValueError(f"Unexpected Metric3D V2 normal shape: {result.shape}")
+    vectors = result[0, :, :, pad:pad + size].transpose(1, 2, 0)
+    return vectors * np.array([1, -1, -1], np.float32), {
+        "source_revision": METRIC_REV, "input_wh": [size + 2 * pad, size], "padding_left_right": [pad, pad],
+        "runtime": ort.__version__, "coordinates": "physical outward XP camera frame"}
+
+
+def verify_weight(weight, expected):
+    with weight.open("rb") as stream:
+        if file_digest(stream, "sha256").hexdigest() != expected:
+            raise ValueError(f"Unexpected model weight digest: {weight.name}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("depth", "normal"))
+    parser.add_argument("kind", choices=PREDICTOR_FILES)
     parser.add_argument("root", type=Path)
     parser.add_argument("frame", type=Path)
     parser.add_argument("output", type=Path)
@@ -106,21 +158,24 @@ def main():
     parser.add_argument("fov", type=float)
     args = parser.parse_args()
     started = perf_counter()
-    is_depth = args.kind == "depth"
-    name, expected = ("g5-depth.onnx", DEPTH_SHA) if is_depth else ("g5-dsine.pt", NORMAL_SHA)
-    weight = args.root / name
-    with weight.open("rb") as stream:
-        if file_digest(stream, "sha256").hexdigest() != expected:
-            raise ValueError(f"Unexpected G5 weight digest: {name}")
     with Image.open(args.frame) as image:
-        if is_depth:
-            result, provenance = depth(image, weight, args.threads)
+        if args.kind == "pifu":
+            result, provenance = pifu_front(image, args.root, args.threads)
         else:
-            result, provenance = normal(image, weight, args.root / "dsine", args.threads, args.fov)
+            expected = {"depth": DEPTH_SHA, "normal": NORMAL_SHA, "metric": METRIC_SHA}[args.kind]
+            weight = args.root / PREDICTOR_FILES[args.kind][0]
+            verify_weight(weight, expected)
+            if args.kind == "depth":
+                result, provenance = depth(image, weight, args.threads)
+            elif args.kind == "normal":
+                result, provenance = normal(image, weight, args.root / "dsine", args.threads, args.fov)
+            else:
+                result, provenance = metric_front(image, weight, args.threads)
+            provenance["weight_sha256"] = expected
     if not np.isfinite(result).all():
-        raise ValueError(f"The G5 {args.kind} predictor returned nonfinite data.")
+        raise ValueError(f"The {args.kind} predictor returned nonfinite data.")
     np.save(args.output, result.astype(np.float32))
-    print(json.dumps({**provenance, "weight_sha256": expected, "seconds": perf_counter() - started}))
+    print(json.dumps({**provenance, "seconds": perf_counter() - started}))
 
 
 if __name__ == "__main__":

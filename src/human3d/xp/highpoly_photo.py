@@ -21,14 +21,16 @@ def prediction(kind, job, provider, settings, cancel):
     if root is None:
         return None, {"reason": "No local G5 runtime configured"}
     root = Path(root)
-    required = ("g5-depth.onnx",) if kind == "depth" else ("g5-dsine.pt", "dsine/models/dsine/v02.py")
+    from .highpoly_predict import PREDICTOR_FILES
+
+    required = PREDICTOR_FILES[kind]
     if not all((root / name).is_file() for name in required):
-        return None, {"reason": "Optional G5 model files unavailable", "required": list(required)}
+        return None, {"reason": f"Missing XP model assets: {', '.join(required)}. Run XP runtime setup."}
     python = sys.executable if kind == "depth" else str(provider.python)
     output = job / f"photo-{kind}.npy"
     log = job / f"photo-{kind}.log"
     command = [python, str(Path(__file__).with_name("highpoly_predict.py")), kind, str(root),
-               str(job / "photo-crop.png"), str(output), str(settings.threads or logical_cpus()), str(settings.normal_fov)]
+               str(job / ("pifu-crop.png" if kind == "pifu" else "photo-crop.png")), str(output), str(settings.threads or logical_cpus()), str(settings.normal_fov)]
     with log.open("wb") as stream, subprocess.Popen(
             command, stdout=stream, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), cwd=job) as process:

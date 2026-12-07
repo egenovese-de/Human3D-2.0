@@ -15,6 +15,7 @@ from zipfile import ZipFile
 from PIL import Image
 
 from human3d.xp.backend import ASSETS, LocalPIFuHD, sha
+from human3d.xp.highpoly_predict import METRIC_FILE, METRIC_REV, METRIC_SHA, NORMAL_REV, NORMAL_SHA, NORMAL_SOURCE_HASHES
 from human3d.xp.mesh import inspect, read_native
 from human3d.xp.pifuhd import COMMIT
 
@@ -29,8 +30,24 @@ FIXTURE = (
 CPU_REQUIREMENTS = ("torch==2.7.1", "torchvision==0.22.1")
 IMAGE_REQUIREMENTS = (
     "numpy==2.3.5", "scipy==1.17.0", "pillow==13.0.0", "scikit-image==0.26.0",
-    "opencv-python-headless==5.1.0.95",
+    "opencv-python-headless==5.1.0.95", "geffnet==1.0.2", "onnxruntime==1.22.1",
 )
+
+
+NORMAL_ASSETS = {
+    "g5-dsine.pt": ("https://huggingface.co/camenduru/DSINE/resolve/"
+                   "eb7c7991e19351cef4ead99811fc1117595b6bff/dsine.pt", NORMAL_SHA, 291298581),
+    METRIC_FILE: (f"https://huggingface.co/onnx-community/metric3d-vit-small/resolve/{METRIC_REV}/onnx/model.onnx",
+                  METRIC_SHA, 150739433),
+}
+DSINE_FILES = {
+    "LICENSE": (11713, "ec5c61024c3ce6fc3cb3e4b66592971921a679941150846dc9cd60154bff9844"),
+    "models/dsine/v02.py": (12046, NORMAL_SOURCE_HASHES["models/dsine/v02.py"]),
+    "models/dsine/submodules.py": (2568, NORMAL_SOURCE_HASHES["models/dsine/submodules.py"]),
+    "models/conv_encoder_decoder/__init__.py": (2367, NORMAL_SOURCE_HASHES["models/conv_encoder_decoder/__init__.py"]),
+    "models/conv_encoder_decoder/submodules.py": (8160, NORMAL_SOURCE_HASHES["models/conv_encoder_decoder/submodules.py"]),
+    "utils/rotation.py": (7334, NORMAL_SOURCE_HASHES["utils/rotation.py"]),
+}
 
 
 def download(destination, asset):
@@ -89,10 +106,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", type=Path, default=ROOT / "local-data/xp")
     parser.add_argument("--accept-noncommercial", action="store_true",
-                        help="Confirm use under the upstream PIFuHD noncommercial terms.")
+                        help="Confirm use under the upstream PIFuHD and DSINE noncommercial terms.")
     args = parser.parse_args()
     if not args.accept_noncommercial:
-        parser.error("Read DOCS/M7_XP_BACKENDS.md and pass --accept-noncommercial after reviewing the upstream terms.")
+        parser.error("Read DOCS/M7_XP_SETUP.md and pass --accept-noncommercial after reviewing the upstream terms.")
     root = args.home.resolve()
     root.mkdir(parents=True, exist_ok=True)
     receipt = root / "ready.json"
@@ -104,8 +121,12 @@ def main():
     subprocess.run([*pip, "--index-url", "https://download.pytorch.org/whl/cpu", *CPU_REQUIREMENTS], check=True)
     subprocess.run([*pip, *IMAGE_REQUIREMENTS], check=True)
     install_source(root)
-    for name, asset in ASSETS.items():
+    for name, asset in {**ASSETS, **NORMAL_ASSETS}.items():
         download(root / name, asset)
+    for name, (size, digest) in DSINE_FILES.items():
+        path = root / "dsine" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        download(path, (f"https://raw.githubusercontent.com/baegwangbin/DSINE/{NORMAL_REV}/{name}", digest, size))
     fixture = smoke_fixture(root)
     with TemporaryDirectory() as temp:
         job = Path(temp)

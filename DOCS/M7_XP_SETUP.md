@@ -1,6 +1,6 @@
 # Install Generate XP
 
-Use the Windows distribution for `development/m7-xp` or check out that branch. Complete the [normal M7 setup](M7_WINDOWS_INSTALL.md) with 64-bit Python 3.11.9. Read the [XP backend terms](M7_XP_BACKENDS.md) before the opt-in install. The XP runtime is separate from the desktop Python environment. Budget 5 GB of free disk space for installation and downloads. Model initialization and inference on the Linux qualification host peaked around 4 GiB of process memory.
+Use the Windows distribution for `development/m7-xp` or check out that branch. Complete the [normal M7 setup](M7_WINDOWS_INSTALL.md) with 64-bit Python 3.11.9. Read the [XP backend terms](M7_XP_BACKENDS.md) and [DSINE license](https://github.com/baegwangbin/DSINE/blob/ef0c2afa32b4dd19cb8ca4567c652802cd92591c/LICENSE) before the opt-in install. The XP runtime is separate from the desktop Python environment. Budget 6 GB of free disk space for installation and downloads. Model initialization and inference on the Linux qualification host peaked around 4 GiB of process memory.
 
 From the extracted project directory in PowerShell, run once:
 
@@ -10,7 +10,7 @@ $env:PYTHONPATH = "$PWD/src"
 .\Launch-Human3D.cmd
 ```
 
-Setup downloads and verifies the upstream source archive and model weights by SHA-256. It creates `local-data/xp/python`, runs real inference on a pinned synthetic fixture, validates the mesh and writes `ready.json`. Rerunning setup reuses hash-verified downloads. A working directory with a space in its path is supported by argument passing. If using a separate writable disk, pass `--home <path>` and set `HUMAN3D_XP_HOME` to that same path before launch.
+Setup downloads and verifies the upstream code and weights for PIFuHD, DSINE and Metric3D V2 by SHA-256. It creates `local-data/xp/python`, runs real inference on a pinned synthetic fixture, validates the mesh and writes `ready.json`. Rerunning setup reuses hash-verified downloads. A working directory with a space in its path is supported by argument passing. If using a separate writable disk, pass `--home <path>` and set `HUMAN3D_XP_HOME` to that same path before launch.
 
 On Linux, use the regular app Python environment and run:
 
@@ -19,7 +19,7 @@ PYTHONPATH=src python tools/setup_xp.py --accept-noncommercial
 PYTHONPATH=src python -m human3d.empirical_desktop
 ```
 
-Use **Import Photos**, select the target and choose **Generate XP**. Prefer a single, fully framed person. If several people are confidently detected, the attempt reports ambiguity. The XP label identifies local CPU execution. All inference stays on the machine. Stage names describe current work rather than elapsed-time estimates. Cancel stops the worker and leaves earlier results available.
+Use **Import Photos**, select the target and choose **Generate HighPoly** or **Experimental postXP**. Prefer a single, fully framed person. If several people are confidently detected, the attempt reports ambiguity. The XP label identifies local CPU execution. All inference stays on the machine. Stage names describe current work rather than elapsed-time estimates. Cancel stops the worker and leaves earlier results available.
 
 Select an XP result in the result list. Use Clay, Wireframe, orbit/zoom/pan and Compare Photo. Export 3D writes the selected XP result as OBJ. In Blender, use **File → Import → Wavefront (.obj)** with Forward **-Z**, Up **Y** to obtain world +Z up and -Y front. The export preserves native scale and uses smooth mesh normals. XP provides no rig, UV/texture, USD or USDZ export. A/B export behavior is unchanged.
 

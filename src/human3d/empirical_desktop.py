@@ -853,36 +853,23 @@ class EmpiricalWindow(QMainWindow):
         except (TypeError, ValueError) as error:
             raise ValueError(f"Invalid postXP options: {error}") from error
 
-    def choose_postxp_evidence(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Select registered postXP evidence",
-                                             self.settings.value("postxp/evidence", ""),
-                                             "postXP evidence (*.npz)")
-        if path:
-            self.settings.setValue("postxp/evidence", path)
-        return path
-
     def configure_postxp(self):
         value, accepted = QInputDialog.getMultiLineText(
             self, "Experimental postXP options",
-            'JSON options. Example {"sources":["S1","S2","S3"],"weights":[0,25,250],"resolution":512}. '
-            "After saving, select the registered evidence bundle.",
+            'JSON options. Example {"sources":["S1","S2","S3"],"weights":[0,25,250],"resolution":512}.',
             self.settings.value("postxp/options", "{}"))
         if accepted:
             def save():
                 self.postxp_configuration(value)
                 self.settings.setValue("postxp/options", value)
-                self.choose_postxp_evidence()
             self.guard(save)
 
     def generate_postxp(self):
         if self.actions["Experimental postXP"].isEnabled():
             def start():
                 options = self.postxp_configuration()
-                path = self.settings.value("postxp/evidence", "")
-                if not path or not Path(path).is_file():
-                    path = self.choose_postxp_evidence()
-                if path:
-                    self.start_xp_worker(PostXPService(self.highpoly_service, Path(path), options))
+                highpoly = replace(self.highpoly_service, settings=self.highpoly_configuration())
+                self.start_xp_worker(PostXPService(highpoly, options))
             self.guard(start)
 
     def generate_highpoly(self):
