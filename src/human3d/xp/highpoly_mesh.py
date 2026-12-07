@@ -91,7 +91,10 @@ def stable_step(vertices, faces, proposed, cancel, sweeps):
 
     points = np.asarray(vertices, dtype=np.float64)
     delta = np.asarray(proposed, dtype=np.float64) - points
-    def count_inversions(updated):
+    from scipy.spatial import cKDTree
+
+    def inversions(updated):
+        affected = np.zeros(len(points), bool)
         count = 0
         for start in range(0, len(faces), BLOCK):
             check_cancel(cancel)
@@ -100,22 +103,33 @@ def stable_step(vertices, faces, proposed, cancel, sweeps):
             normal_a = np.cross(a[:, 1] - a[:, 0], a[:, 2] - a[:, 0])
             normal_b = np.cross(b[:, 1] - b[:, 0], b[:, 2] - b[:, 0])
             flipped = (np.einsum("ij,ij->i", normal_a, normal_b) <= 0) & np.any(normal_a != 0, axis=1)
+            affected[selected[flipped]] = True
             count += int(np.count_nonzero(flipped))
-        return count
+        return count, affected
 
-    best_step = 1.0
+    # A spatial taper avoids jumps at the edge of a one-ring vertex selection.
+    # This is local numerical step control, so well-supported regions keep
+    # their original proposal when a distant, skinny triangle would turn over.
+    radius = max(float(np.ptp(points, axis=0).max(initial=0)) / 48, 1e-8)
+    amount = np.ones(len(points))
+    best_scale = amount.copy()
     best = points + delta
-    initial = best_count = count_inversions(best)
+    initial, affected = inversions(best)
+    best_count = initial
     iterations = 0
-    for exponent in range(1, sweeps + 1):
-        if not best_count:
+    for _ in range(sweeps):
+        if not affected.any():
             break
         iterations += 1
-        factor = 2.0 ** -exponent
-        candidate = points + factor * delta
-        count = count_inversions(candidate)
+        distances, _ = cKDTree(points[affected]).query(points, distance_upper_bound=radius)
+        t = np.minimum(distances / radius, 1)
+        amount *= 0.5 + 0.5 * (t ** 2 * (3 - 2 * t))
+        candidate = points + amount[:, None] * delta
+        count, affected = inversions(candidate)
         if count < best_count:
-            best, best_count, best_step = candidate, count, factor
+            best, best_count, best_scale = candidate, count, amount.copy()
     return best, {"proposed_face_orientation_reversals": initial,
                   "remaining_face_orientation_reversals": best_count,
-                  "step_damping_iterations": iterations, "deformation_step_fraction": best_step}
+                  "step_damping_iterations": iterations,
+                  "locally_damped_vertices": int(np.count_nonzero(best_scale < 1)),
+                  "mean_deformation_step_fraction": float(best_scale.mean()) if len(best_scale) else 1.0}

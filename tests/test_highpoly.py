@@ -13,6 +13,7 @@ from human3d.xp.highpoly import ANATOMICAL, RAW, REFINED, REPAIRED, HighPolyServ
 from human3d.xp.highpoly_field import evaluate
 from human3d.xp.highpoly_mesh import export, stable_step
 from human3d.xp.highpoly_photo import rasterize
+from human3d.xp.highpoly_repair import self_intersections
 from human3d.xp.highpoly_settings import HighPolySettings
 
 
@@ -110,3 +111,12 @@ class HighPolyTests(unittest.TestCase):
         self.assertEqual(details["proposed_face_orientation_reversals"], 1)
         self.assertEqual(details["remaining_face_orientation_reversals"], 0)
         self.assertLess(updated[2, 1], points[2, 1])
+
+
+    def test_self_contact_scan_reports_crossings_without_changing_triangles(self):
+        points = np.array([[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.],
+                           [0., -0.5, -1.], [0., -0.5, 1.], [0., 0.75, 0.]])
+        faces = np.array([[0, 1, 2], [3, 4, 5]])
+        actual = self_intersections(points, faces, Event())
+        self.assertEqual(actual["crossing"], 1)
+        self.assertEqual(actual["skipped_numerically_degenerate_faces"], 0)
