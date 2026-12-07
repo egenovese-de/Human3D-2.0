@@ -73,7 +73,8 @@ class HighPolyService:
     def raw_key(self, digest, mask_digest):
         settings = asdict(self.settings)
         for key in ("mask", "repair", "repair_connectivity", "repair_denoise", "anatomy", "refine",
-                    "repair_strength", "anatomy_strength", "photo_strength"):
+                    "repair_strength", "anatomy_strength", "photo_strength", "photo_raster",
+                    "normal_fov", "photo_solver_tolerance", "photo_solver_iterations"):
             del settings[key]
         implementation = {
             name: sha(Path(__file__).with_name(name))
@@ -156,10 +157,11 @@ class HighPolyService:
                                    None, key, started, cancel)
                 del vertices, faces  # Release Windows mappings before removing the job.
             progress(raw)
-            return self.process(target, source, raw, attempt, key, cancel, progress)
+            return self.process(target, source, raw, attempt, key, job, cancel, progress)
 
-    def process(self, target, source, raw, attempt, key, cancel, progress):
+    def process(self, target, source, raw, attempt, key, job, cancel, progress):
         from .highpoly_anatomy import landmarks, reconstruct
+        from .highpoly_photo import refine
         from .highpoly_repair import repair
 
         last = raw
@@ -189,6 +191,15 @@ class HighPolyService:
                                              self.settings.anatomy_strength, cancel)
             last = self.publish(target, attempt, ANATOMICAL, (vertices, faces),
                                 {**details, "pose_evidence": pose_evidence}, (),
+                                last.id, key, started, cancel)
+            progress(last)
+        if self.settings.refine:
+            started = perf_counter()
+            mask = verified(raw, "subject-mask.png") if "subject-mask.png" in raw.metadata["artifacts"] else None
+            vertices, details, artifacts = refine(vertices, faces, source, mask, isolation, joints,
+                                                   self.provider, self.settings, job, cancel, progress)
+            last = self.publish(target, attempt, REFINED, (vertices, faces),
+                                {**details, "pose_evidence": pose_evidence}, artifacts,
                                 last.id, key, started, cancel)
             progress(last)
         return last

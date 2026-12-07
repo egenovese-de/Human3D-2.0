@@ -27,6 +27,10 @@ class HighPolySettings:
     repair_strength: float = 0.55
     anatomy_strength: float = 0.65
     photo_strength: float = 0.65
+    photo_raster: int = 768
+    normal_fov: float = 45
+    photo_solver_tolerance: float = 1e-5
+    photo_solver_iterations: int | None = None
     repair: bool = True
     repair_connectivity: bool = True
     repair_denoise: bool = True
@@ -44,6 +48,12 @@ class HighPolySettings:
                 raise ValueError("HighPoly probability and strength settings must lie between 0 and 1.")
         if not math.isfinite(self.padding) or self.padding < 0:
             raise ValueError("HighPoly crop padding must be finite and nonnegative.")
+        if self.photo_raster < 8 or not 1 <= self.normal_fov < 180:
+            raise ValueError("HighPoly photograph raster or normal-model field of view is invalid.")
+        if not 0 < self.photo_solver_tolerance < 1:
+            raise ValueError("HighPoly solver tolerance must lie strictly between 0 and 1.")
+        if self.photo_solver_iterations is not None and self.photo_solver_iterations < 1:
+            raise ValueError("The optional HighPoly solver iteration budget must be positive.")
         if self.subject_index is not None and self.subject_index < 0:
             raise ValueError("HighPoly subject index is zero-based.")
         if self.crop is not None:
