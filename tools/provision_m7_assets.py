@@ -15,6 +15,14 @@ from human3d.vision import MODEL_SHA256
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def provision_pose(destination, *, notify=lambda message: None, cancel=lambda: False):
+    model = json.loads((ROOT / "DOCS/manifests/m7-pose-model.json").read_text(encoding="utf-8"))
+    if model["sha256"] != MODEL_SHA256:
+        raise ValueError("Pose model manifest does not match the application.")
+    download(destination / "pose.task", model["url"], model["bytes"], MODEL_SHA256,
+             notify=notify, cancel=cancel)
+
+
 def provision(destination, *, experimental=True, notify=lambda message: None, cancel=lambda: False):
     def fetch(path, url, size, digest):
         notify(f"Verifying {path.name}")
@@ -30,13 +38,10 @@ def provision(destination, *, experimental=True, notify=lambda message: None, ca
                 found[name] = (base + data.get("source_prefix", "") + item["path"], item["bytes"])
     if found.keys() != expected.keys():
         raise ValueError("Runtime asset manifests do not match the application.")
-    model = json.loads((ROOT / "DOCS/manifests/m7-pose-model.json").read_text(encoding="utf-8"))
-    if model["sha256"] != MODEL_SHA256:
-        raise ValueError("Pose model manifest does not match the application.")
     assets = destination / "makehuman"
     for name, (url, size) in found.items():
         fetch(assets / name, url, size, expected[name])
-    fetch(destination / "pose.task", model["url"], model["bytes"], MODEL_SHA256)
+    provision_pose(destination, notify=notify, cancel=cancel)
     report = verify_assets(destination / "pose.task", assets)
     if report["status"] != "PASS":
         raise ValueError(json.dumps(report))
@@ -142,10 +147,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--pose-only", action="store_true")
     scope.add_argument("--baseline-only", action="store_true")
     scope.add_argument("--experimental-only", action="store_true")
     args = parser.parse_args()
-    if args.experimental_only:
+    if args.pose_only:
+        provision_pose(args.destination)
+    elif args.experimental_only:
         args.destination.mkdir(parents=True, exist_ok=True)
         provision_native(args.destination)
     else:

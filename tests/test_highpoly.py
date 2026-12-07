@@ -185,6 +185,8 @@ class HighPolyStartupTests(unittest.TestCase):
                                      "test", settings=settings, reopen=False, runtime_root=root,
                                      xp_backend=ReadyProvider())
             try:
+                self.assertIsNone(window.runtime_worker)
+                window.start_runtime_check()
                 self.assertIsNotNone(window.runtime_worker)
                 self.assertTrue(window.actions["Import Photos"].isEnabled())
                 window.attach(root / "project", create=True)

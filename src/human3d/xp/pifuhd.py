@@ -116,10 +116,10 @@ class Model:
         return field, calib[0].numpy() @ grid_to_world
 
     @staticmethod
-    def extract(field, transform):
+    def extract(field, transform, level=0.5):
         from skimage.measure import marching_cubes
 
-        vertices, faces, _, _ = marching_cubes(field, level=0.5)
+        vertices, faces, _, _ = marching_cubes(field, level=level)
         vertices = vertices @ transform[:3, :3].T + transform[:3, 3]
         # Matches the native exporter: reflection correction, then OBJ winding.
         if np.linalg.det(transform[:3, :3]) < 0:

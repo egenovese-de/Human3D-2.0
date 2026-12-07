@@ -27,6 +27,16 @@ RAW, REPAIRED, ANATOMICAL, REFINED = (
 )
 SCHEMA = 1
 CACHE_VERSION = 1
+# Pre-configurable-isovalue revisions produce identical geometry at 0.5.
+# Preserve their exact cache identities for LF and Windows CRLF checkouts.
+LEGACY_EXTRACTOR_HASHES = {
+    'highpoly_inference.py': (
+        'f56234affb7f06e11e548790700412d0970abc6556ffcc0abbdc6546db29e6c7',
+        'f49794f55cb9e54c6e14b4985eee2f8c1bd1cbb2f7446feb11f7ecc82e362ac8'),
+    'pifuhd.py': (
+        'c1fa6886c1c0d4152092666b8a7b83b5b137273104c5cd20eb23e218a39becf6',
+        'e2d2a587cdd5187c470d1f9af7f838823fbeae355ff8463663830e4018087260'),
+}
 
 
 def prepare(source, destination):
@@ -70,7 +80,7 @@ class HighPolyService:
                 continue
         return sorted(results, key=lambda result: (result.metadata["finished_at"], result.id), reverse=True)
 
-    def raw_key(self, digest, mask_digest):
+    def raw_key(self, digest, mask_digest, *, legacy_line_endings=None):
         settings = asdict(self.settings)
         for key in ("mask", "repair", "repair_connectivity", "repair_denoise", "repair_self_intersections",
                     "deformation_sweeps", "anatomy", "refine",
@@ -82,6 +92,10 @@ class HighPolyService:
             name: sha(Path(__file__).with_name(name))
             for name in ("highpoly_field.py", "highpoly_inference.py", "pifuhd.py")
         }
+        if legacy_line_endings is not None:
+            del settings["isovalue"]
+            implementation.update({name: choices[legacy_line_endings]
+                                   for name, choices in LEGACY_EXTRACTOR_HASHES.items()})
         identity = [CACHE_VERSION, digest, mask_digest, COMMIT, PIFU_HASH, SEGMENTER_HASH,
                     type(self.provider).__module__, type(self.provider).__qualname__, implementation, settings]
         runtime = getattr(self.provider, "root", None)
@@ -97,10 +111,10 @@ class HighPolyService:
                 identity.append(dependency_metadata)
         return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
-    def find_raw(self, key):
+    def find_raw(self, *keys):
         for result in self.results():
             info = result.metadata
-            if info.get("raw_cache_key") == key and info.get("stage") == RAW:
+            if info.get("raw_cache_key") in keys and info.get("stage") == RAW:
                 return result
         return None
 
@@ -151,8 +165,12 @@ class HighPolyService:
             alternate = job / "alternate-mask.png"
             if self.settings.mask:
                 shutil.copyfile(self.settings.mask, alternate)
-            key = self.raw_key(target.digest, sha(alternate, cancel) if alternate.exists() else None)
-            raw = self.find_raw(key)
+            mask_digest = sha(alternate, cancel) if alternate.exists() else None
+            key = self.raw_key(target.digest, mask_digest)
+            legacy = []
+            if self.settings.isovalue == 0.5:
+                legacy = [self.raw_key(target.digest, mask_digest, legacy_line_endings=index) for index in (0, 1)]
+            raw = self.find_raw(key, *legacy)
             if raw is not None:
                 try:
                     for name in raw.metadata["artifacts"]:

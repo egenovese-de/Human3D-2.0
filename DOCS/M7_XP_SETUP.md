@@ -1,6 +1,6 @@
-# Install Generate XP
+# Install the HighPoly and postXP CPU runtime
 
-Use the Windows distribution for `development/m7-xp` or check out that branch. Complete the [normal M7 setup](M7_WINDOWS_INSTALL.md) with 64-bit Python 3.11.9. Read the [XP backend terms](M7_XP_BACKENDS.md) and [DSINE license](https://github.com/baegwangbin/DSINE/blob/ef0c2afa32b4dd19cb8ca4567c652802cd92591c/LICENSE) before the opt-in install. The XP runtime is separate from the desktop Python environment. Budget 6 GB of free disk space for installation and downloads. Model initialization and inference on the Linux qualification host peaked around 4 GiB of process memory.
+Use the `test` branch and 64-bit Python 3.11.9. Run `Setup-Human3D.ps1` once for the desktop and pose runtime. Read the [XP backend terms](M7_XP_BACKENDS.md) and [DSINE license](https://github.com/baegwangbin/DSINE/blob/ef0c2afa32b4dd19cb8ca4567c652802cd92591c/LICENSE) before the opt-in install. The XP runtime is separate from the desktop Python environment. Budget 6 GB of free disk space for installation and downloads. Model initialization and inference on the Linux qualification host peaked around 4 GiB of process memory.
 
 From the extracted project directory in PowerShell, run once:
 
@@ -10,7 +10,7 @@ $env:PYTHONPATH = "$PWD/src"
 .\Launch-Human3D.cmd
 ```
 
-Setup downloads and verifies the upstream code and weights for PIFuHD, DSINE and Metric3D V2 by SHA-256. It creates `local-data/xp/python`, runs real inference on a pinned synthetic fixture, validates the mesh and writes `ready.json`. Rerunning setup reuses hash-verified downloads. A working directory with a space in its path is supported by argument passing. If using a separate writable disk, pass `--home <path>` and set `HUMAN3D_XP_HOME` to that same path before launch.
+Setup downloads and verifies the PIFuHD code and weights by SHA-256. Add `--with-optional-normals` to install DSINE and Metric3D V2 after reviewing their upstream terms. It creates `local-data/xp/python`, runs real inference on a pinned synthetic fixture, validates the mesh and writes `ready.json`. Rerunning setup reuses hash-verified downloads. A working directory with a space in its path is supported by argument passing. If using a separate writable disk, pass `--home <path>` and set `HUMAN3D_XP_HOME` to that same path before launch.
 
 On Linux, use the regular app Python environment and run:
 

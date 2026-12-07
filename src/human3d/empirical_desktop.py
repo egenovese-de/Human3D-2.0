@@ -19,7 +19,7 @@ from PySide6.QtCore import QBuffer, QIODevice, QSettings, QSize, QStandardPaths,
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QInputDialog,
+    QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
     QPushButton, QProgressBar, QSlider, QSplitter, QStyle, QToolBar, QVBoxLayout, QWidget,
 )
 
@@ -29,9 +29,10 @@ from .garments import CATEGORIES
 from .originals import OriginalStore
 from .reconstruction import BASELINE, M6Engine, ReconstructionService, exportable, sha_file
 from .session import Session
-from .runtime_feedback import State, inspect_runtime, result_matches, writable_project, ResourceSampler, explain_failure, processing_activity
-from .hybrid.engine import ENGINE_ID as HYBRID, HybridEngine
-from .regional_xp.desktop_engine import ENGINE_ID as REGIONAL_XP, RegionalXPEngine
+from .process_resources import ProcessTreeSampler
+from .runtime_feedback import State, inspect_runtime, result_matches, writable_project, explain_failure, processing_activity
+from .hybrid.engine import ENGINE_ID as HYBRID
+from .regional_xp.desktop_engine import ENGINE_ID as REGIONAL_XP
 from .regional_xp.xp_asset_engine import ENGINE_ID as EXPERIMENTAL_XP, LEGACY_STAGE_NAMES as XP_ASSET_LEGACY_STAGES
 from .thumbnails import thumbnail
 from .xp.backend import LocalPIFuHD
@@ -39,7 +40,9 @@ from .xp.highpoly import ENGINE_ID as HIGHPOLY, RAW as RAW_HIGHPOLY, HighPolySer
 from .xp.highpoly_canvas import HighPolyCanvas
 from .xp.highpoly_mesh import export as export_highpoly
 from .xp.highpoly_settings import GRIDS, HighPolySettings
-from .xp.postxp import PostXPService, PostXPSettings
+from .xp.postxp import PostXPSettings
+from .xp.postxp_controls import edit_highpoly, edit_postxp
+from .xp.postxp_supermesh import PostXPService
 from .xp.service import ENGINE_ID as XP, XPService, export_obj, verified as verified_xp
 
 
@@ -149,6 +152,8 @@ class EmpiricalWindow(QMainWindow):
         self.xp_service = None
         self.highpoly_service = None
         self.xp_viewport_seconds = None
+        self.xp_steps = []
+        self.xp_started = 0.
         self.hybrid_stages = {}
         self.hybrid_normal = None
         self.xp_rig_segments = None
@@ -166,9 +171,6 @@ class EmpiricalWindow(QMainWindow):
         xp_root = os.environ.get("HUMAN3D_XP_HOME")
         xp_root = Path(xp_root) if xp_root else Path(self.runtime_root or Path.cwd()) / "local-data" / "xp"
         self.xp_backend = xp_backend if xp_backend is not None else LocalPIFuHD(xp_root.resolve())
-        if self.runtime_assets is not None and "geometry" in self.engines:
-            self.engines[HYBRID] = HybridEngine(self.runtime_assets, self.xp_backend)
-            self.engines[REGIONAL_XP] = RegionalXPEngine(self.runtime_assets, self.xp_backend)
         self.state = State.INITIALIZING if self.runtime_assets else State.READY
         self.stage_started = self.last_event = self.last_checkpoint = 0.0
         self.completed_stages = []
@@ -183,7 +185,7 @@ class EmpiricalWindow(QMainWindow):
         self.photo_progress = {}
         self.current_attempt = None
         self.latest_success = None
-        self.resource_sampler = ResourceSampler()
+        self.resource_sampler = ProcessTreeSampler()
         self.active_result = None
         self.canvas = None
         self.photo_icons = {}
@@ -360,7 +362,7 @@ class EmpiricalWindow(QMainWindow):
         self.readiness_label = QLabel("Checking runtime")
         self.state_label = QLabel(self.state.value)
         self.resources = QLabel()
-        self.resources.setToolTip("Application process CPU (100% = one logical core), process working set, system available RAM. Child processes and GPU usage are not measured.")
+        self.resources.setToolTip("Application and live child processes. CPU 100% is one logical core. RAM sums working sets. Peak is the highest sampled sum during this run.")
         bottom = self.statusBar()
         bottom.addWidget(self.state_label)
         bottom.addPermanentWidget(self.readiness_label)
@@ -383,20 +385,18 @@ class EmpiricalWindow(QMainWindow):
         requested = self.engine.findData(self.settings.value("engine", BASELINE))
         self.engine.setCurrentIndex(max(requested, 0))
         self.engine.currentIndexChanged.connect(self.settings_changed)
-        settings_row.addWidget(QLabel("Reconstruction engine"), 0, 0)
-        settings_row.addWidget(self.engine, 0, 1)
+        self.engine.hide()
         self.garment = QComboBox()
         self.garment.addItem("Body only", None)
         for category in CATEGORIES:
             self.garment.addItem(category.capitalize(), category)
         self.garment.setCurrentIndex(max(self.garment.findData(self.settings.value("garment", "")), 0))
         self.garment.currentIndexChanged.connect(self.settings_changed)
-        settings_row.addWidget(QLabel("Optional garment"), 1, 0)
-        settings_row.addWidget(self.garment, 1, 1)
+        self.garment.hide()
         self.calibration = None
         self.calibration_button = QPushButton("Calibration Manifest")
         self.calibration_button.clicked.connect(self.choose_calibration)
-        settings_row.addWidget(self.calibration_button, 0, 2)
+        self.calibration_button.hide()
         settings_row.setColumnStretch(1, 1)
         self.evidence_button = QPushButton("Export Evidence")
         self.evidence_button.clicked.connect(self.evidence_dialog)
@@ -407,8 +407,8 @@ class EmpiricalWindow(QMainWindow):
         self.highpoly_grid = QComboBox()
         for grid in GRIDS:
             self.highpoly_grid.addItem(str(grid), grid)
-        index = self.highpoly_grid.findData(self.settings.value("highpoly/grid", 512, type=int))
-        self.highpoly_grid.setCurrentIndex(index if index >= 0 else GRIDS.index(512))
+        index = self.highpoly_grid.findData(self.settings.value("highpoly/grid", 1024, type=int))
+        self.highpoly_grid.setCurrentIndex(index if index >= 0 else GRIDS.index(1024))
         self.highpoly_grid.currentIndexChanged.connect(
             lambda: self.settings.setValue("highpoly/grid", self.highpoly_grid.currentData()))
         self.highpoly_options = QPushButton("HighPoly options…")
@@ -440,8 +440,6 @@ class EmpiricalWindow(QMainWindow):
         previous = self.settings.value("last_project", "") if reopen else ""
         if previous and (Path(previous) / "project.json").exists():
             self.guard(lambda: self.attach(previous))
-        if self.runtime_assets is not None:
-            self.start_runtime_check()
 
     def start_runtime_check(self, repair=False):
         if self.runtime_assets is None or self.runtime_worker is not None or self.busy():
@@ -487,7 +485,7 @@ class EmpiricalWindow(QMainWindow):
             return
         if issues:
             if self.xp_backend.availability() is None:
-                self.status.setText("Local XP ready. Other engines need Setup / Repair.")
+                self.status.setText("Local XP runtime ready.")
             else:
                 self.status.setText("Required runtime resources are missing or invalid. Use Setup / Repair.")
         elif self.runtime_failure:
@@ -505,10 +503,14 @@ class EmpiricalWindow(QMainWindow):
             worker is not None for worker in (self.worker, self.export_worker, self.xp_worker))
 
     def sample_resources(self):
-        cpu, rss, available = self.resource_sampler.sample()
+        cpu, rss, peak, workers = self.resource_sampler.sample()
         self.last_cpu = cpu
-        mib = lambda value: "—" if value is None else f"{value / 1048576:.0f} MiB"
-        self.resources.setText(f"Process CPU {cpu:.0f}% · RAM {mib(rss)} · System free {mib(available)}")
+        mib = lambda value: "unavailable" if value is None else f"{value / 1048576:.0f} MiB"
+        percent = "unavailable" if cpu is None else f"{cpu:.0f}%"
+        scope = "App + workers" if workers is None else f"App + {workers} workers"
+        self.resources.setText(f"{scope} · CPU {percent} · RAM {mib(rss)} · Peak sampled {mib(peak)}")
+        if self.xp_worker is not None:
+            self.progress_heading.setText(f"Reconstruction · {monotonic() - self.xp_started:.0f} s")
 
     def viewport_metrics(self):
         profile = self.viewport_profile.copy()
@@ -698,27 +700,17 @@ class EmpiricalWindow(QMainWindow):
 
     def update_actions(self):
         ready = not self.busy()
-        issues = None if self.runtime_issues is None else self.runtime_issues.get(self.engine.currentData(), ["Engine unavailable"])
         writable = (self.service is None or writable_project(self.service.session.store.directory)) if ready else True
-        if issues is None:
-            self.readiness_label.setText("Checking runtime")
-        elif issues or not writable:
-            self.readiness_label.setText("Setup required" if issues else "Project not writable")
-            self.readiness_label.setToolTip("\n".join(issues[:20]) if issues else "Choose a writable project folder.")
-            if ready:
-                self.state = State.SETUP_REQUIRED
-        else:
-            self.readiness_label.setText("Runtime verified")
-            self.readiness_label.setToolTip("")
-            if self.state in (State.INITIALIZING, State.SETUP_REQUIRED):
-                self.state = State.READY
+        xp_issue = self.xp_backend.availability()
+        self.readiness_label.setText("Project not writable" if not writable else
+                                     "XP setup required for uncached models" if xp_issue else "XP runtime ready")
+        self.readiness_label.setToolTip(xp_issue or "")
         self.state_label.setText(self.state.value)
-        self.setup_button.setEnabled(ready and self.runtime_assets is not None and self.runtime_worker is None)
+        self.setup_button.hide()
         for text in ("New Project", "Open Project", "Import Photos"):
             self.actions[text].setEnabled(ready)
-        xp_issue = self.xp_backend.availability()
         self.xp_label.setText(f"XP · {self.xp_backend.label}" + (" · Setup required" if xp_issue else " · Ready"))
-        self.xp_label.setToolTip(xp_issue or "XP uses only the selected photograph.")
+        self.xp_label.setToolTip(xp_issue or "HighPoly uses the selected photograph. postXP can use supporting photos.")
         xp_asset = self.actions["Generate HighPoly"]
         xp_asset.setEnabled(ready and writable and self.highpoly_service is not None
                             and self.photos.currentItem() is not None
@@ -729,7 +721,7 @@ class EmpiricalWindow(QMainWindow):
         postxp = self.actions["Experimental postXP"]
         postxp.setEnabled(ready and writable and self.highpoly_service is not None
                           and self.photos.currentItem() is not None)
-        postxp.setToolTip("Integrate registered normals into independent anterior torso surfaces.")
+        postxp.setToolTip("Reconstruct and fuse regional surfaces in the selected target pose.")
         self.postxp_options.setEnabled(ready)
         self.highpoly_grid.setEnabled(ready)
         self.highpoly_options.setEnabled(ready)
@@ -788,8 +780,13 @@ class EmpiricalWindow(QMainWindow):
             return
         self.execution_label.clear()
         postxp = isinstance(service, PostXPService)
+        if postxp:
+            service = replace(service, supporting=tuple(photo for photo in photos.photos if photo.id != target.id))
+        self.xp_started = monotonic()
+        self.xp_steps.clear()
+        self.resource_sampler.reset()
         self.progress_heading.setText("Experimental postXP" if postxp else "XP reconstruction progress")
-        self.progress_detail.setText("Preparing selected target")
+        self.progress_detail.setText(f"Preparing {target.name}")
         self.overall_progress.setRange(0, 0)
         self.stage_progress.hide()
         self.stage_history.clear()
@@ -808,10 +805,19 @@ class EmpiricalWindow(QMainWindow):
 
     def xp_progress(self, stage):
         if not isinstance(stage, str):
-            self.refresh_results(stage.id)
-            self.stage_history.setText(f"{stage.metadata['stage']} available for inspection and export")
+            # Keep completed stages selectable without replacing the viewport
+            # every time another region finishes.
+            inspected = self.active_result.id if self.active_result is not None else stage.id
+            self.refresh_results(inspected, keep_view=self.active_result is not None)
+            entry = f"{stage.metadata['stage']} available"
         elif self.xp_worker is not None and not self.xp_worker.cancel.is_set():
+            entry = stage
             self.progress_detail.setText(stage)
+        else:
+            return
+        self.xp_steps.append(f"{monotonic() - self.xp_started:.1f} s  {entry}")
+        self.stage_history.setText("\n".join(self.xp_steps[-5:]))
+        self.stage_history.setToolTip("\n".join(self.xp_steps))
 
     def xp_success(self, result):
         started = monotonic()
@@ -827,7 +833,11 @@ class EmpiricalWindow(QMainWindow):
         else:
             self.status.setText(f"XP {self.state.value.lower()} · {result.metadata['duration_seconds']:.1f} s")
         self.xp_viewport_seconds = monotonic() - started
-        self.execution_label.setText(f"Viewport publication · {self.xp_viewport_seconds:.2f} s")
+        counts = details.get("vertices"), details.get("triangles")
+        self.execution_label.setText(
+            f"{counts[0]:,} vertices · {counts[1]:,} triangles" if None not in counts else
+            f"Viewport publication · {self.xp_viewport_seconds:.2f} s")
+        self.execution_label.setToolTip("\n".join(self.xp_steps))
 
     def xp_failure(self, failure):
         kind, message, traceback = failure
@@ -854,15 +864,11 @@ class EmpiricalWindow(QMainWindow):
             raise ValueError(f"Invalid postXP options: {error}") from error
 
     def configure_postxp(self):
-        value, accepted = QInputDialog.getMultiLineText(
-            self, "Experimental postXP options",
-            'JSON options. Example {"sources":["S1","S2","S3"],"weights":[0,25,250],"resolution":512}.',
-            self.settings.value("postxp/options", "{}"))
-        if accepted:
-            def save():
-                self.postxp_configuration(value)
-                self.settings.setValue("postxp/options", value)
-            self.guard(save)
+        def configure():
+            options = edit_postxp(self, self.postxp_configuration())
+            if options is not None:
+                self.settings.setValue("postxp/options", json.dumps(asdict(options)))
+        self.guard(configure)
 
     def generate_postxp(self):
         if self.actions["Experimental postXP"].isEnabled():
@@ -890,14 +896,13 @@ class EmpiricalWindow(QMainWindow):
             raise ValueError(f"Invalid HighPoly options: {error}") from error
 
     def configure_highpoly(self):
-        value, accepted = QInputDialog.getMultiLineText(
-            self, "HighPoly options", "JSON overrides for sampling, subject selection and processing. "
-            "See DOCS/M8_HIGHPOLY.md for the settings.", self.settings.value("highpoly/options", "{}"))
-        if accepted:
-            def save():
-                self.highpoly_configuration(value)
-                self.settings.setValue("highpoly/options", value)
-            self.guard(save)
+        def configure():
+            options = edit_highpoly(self, self.highpoly_configuration())
+            if options is not None:
+                values = asdict(options)
+                values.pop("grid")
+                self.settings.setValue("highpoly/options", json.dumps(values))
+        self.guard(configure)
 
     def start_reconstruction(self, engine):
         if self.service is None:
@@ -1113,7 +1118,7 @@ class EmpiricalWindow(QMainWindow):
         self.worker = None
         self.update_actions()
 
-    def refresh_results(self, selected=None):
+    def refresh_results(self, selected=None, *, keep_view=False):
         self.results.blockSignals(True)
         try:
             self.results.clear()
@@ -1145,7 +1150,10 @@ class EmpiricalWindow(QMainWindow):
             self.results.setCurrentIndex(index)
         finally:
             self.results.blockSignals(False)
-        self.show_result()
+        if not keep_view:
+            self.show_result()
+        else:
+            self.update_actions()
 
     def show_result(self, *_):
         selected = self.results.currentData()

@@ -30,10 +30,11 @@ FIXTURE = (
 CPU_REQUIREMENTS = ("torch==2.7.1", "torchvision==0.22.1")
 IMAGE_REQUIREMENTS = (
     "numpy==2.3.5", "scipy==1.17.0", "pillow==13.0.0", "scikit-image==0.26.0",
-    "opencv-python-headless==5.1.0.95", "geffnet==1.0.2", "onnxruntime==1.22.1",
+    "opencv-python-headless==5.1.0.95",
 )
 
 
+NORMAL_REQUIREMENTS = ("geffnet==1.0.2", "onnxruntime==1.22.1")
 NORMAL_ASSETS = {
     "g5-dsine.pt": ("https://huggingface.co/camenduru/DSINE/resolve/"
                    "eb7c7991e19351cef4ead99811fc1117595b6bff/dsine.pt", NORMAL_SHA, 291298581),
@@ -106,7 +107,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", type=Path, default=ROOT / "local-data/xp")
     parser.add_argument("--accept-noncommercial", action="store_true",
-                        help="Confirm use under the upstream PIFuHD and DSINE noncommercial terms.")
+                        help="Confirm PIFuHD terms and, if selected, the optional DSINE terms.")
+    parser.add_argument("--with-optional-normals", action="store_true",
+                        help="Also install DSINE under its upstream terms and Metric3D V2.")
     args = parser.parse_args()
     if not args.accept_noncommercial:
         parser.error("Read DOCS/M7_XP_SETUP.md and pass --accept-noncommercial after reviewing the upstream terms.")
@@ -121,12 +124,16 @@ def main():
     subprocess.run([*pip, "--index-url", "https://download.pytorch.org/whl/cpu", *CPU_REQUIREMENTS], check=True)
     subprocess.run([*pip, *IMAGE_REQUIREMENTS], check=True)
     install_source(root)
-    for name, asset in {**ASSETS, **NORMAL_ASSETS}.items():
+    for name, asset in ASSETS.items():
         download(root / name, asset)
-    for name, (size, digest) in DSINE_FILES.items():
-        path = root / "dsine" / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        download(path, (f"https://raw.githubusercontent.com/baegwangbin/DSINE/{NORMAL_REV}/{name}", digest, size))
+    if args.with_optional_normals:
+        subprocess.run([*pip, *NORMAL_REQUIREMENTS], check=True)
+        for name, asset in NORMAL_ASSETS.items():
+            download(root / name, asset)
+        for name, (size, digest) in DSINE_FILES.items():
+            path = root / "dsine" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            download(path, (f"https://raw.githubusercontent.com/baegwangbin/DSINE/{NORMAL_REV}/{name}", digest, size))
     fixture = smoke_fixture(root)
     with TemporaryDirectory() as temp:
         job = Path(temp)

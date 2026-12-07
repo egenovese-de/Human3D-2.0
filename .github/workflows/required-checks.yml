@@ -1,9 +1,9 @@
 name: Required checks
 on:
   push:
-    branches: [main, development/m1, development/m2, development/m3, development/m4, development/m5, development/stabilization, development/m6, development/m7, development/m7.1, development/m7-xp, development/m7-xp.1, development/m8-regional-xp]
+    branches: [main, test]
   pull_request:
-    branches: [main, development/m1, development/m2, development/m3, development/m4, development/m5, development/stabilization, development/m6, development/m7, development/m7.1, development/m7-xp, development/m7-xp.1, development/m8-regional-xp]
+    branches: [main, test]
   workflow_dispatch:
 permissions:
   contents: read

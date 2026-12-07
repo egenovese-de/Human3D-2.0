@@ -195,12 +195,13 @@ def run_cancellable(command, *, capture_output=True, text=True, timeout=120, can
 class PoseLandmarker:
     """Run native inference in a disposable process before publishing evidence."""
 
-    def __init__(self, model_path: Path, *, segmentation: bool = False, timeout=120):
+    def __init__(self, model_path: Path, *, segmentation: bool = False, timeout=120, retain_partial=False):
         if sha256(model_path.read_bytes()).hexdigest() != MODEL_SHA256:
             raise ValueError("pose_model_digest_mismatch")
         self._model_path = model_path.resolve()
         self._segmentation = segmentation
         self._timeout = timeout
+        self._retain_partial = retain_partial
         self.cancel_event = Event()
 
     def detect(self, original_path: Path, photo_digest: str) -> SubjectEvidence:
@@ -211,6 +212,8 @@ class PoseLandmarker:
                        str(original_path.resolve()), photo_digest, directory]
             if self._segmentation:
                 command.append("--segmentation")
+            if self._retain_partial:
+                command.append("--retain-partial")
             try:
                 result = run_cancellable(command, capture_output=True, text=True, timeout=self._timeout, cancel=self.cancel_event)
             except subprocess.TimeoutExpired as error:
@@ -235,13 +238,14 @@ class PoseLandmarker:
 class _NativePoseLandmarker:
     """Use the explicitly provisioned MediaPipe Lite v1 model on CPU."""
 
-    def __init__(self, model_path: Path, *, segmentation: bool = False):
+    def __init__(self, model_path: Path, *, segmentation: bool = False, retain_partial=False):
         model = model_path.read_bytes()
         if sha256(model).hexdigest() != MODEL_SHA256:
             raise ValueError("pose_model_digest_mismatch")
         from mediapipe import Image as MediaPipeImage, ImageFormat, tasks
         import numpy as np
 
+        self._retain_partial = retain_partial
         self._array = np.asarray
         self._image = MediaPipeImage
         self._format = ImageFormat.SRGB
@@ -281,7 +285,7 @@ class _NativePoseLandmarker:
                 )
         world = tuple(tuple((point.x, point.y, point.z) for point in pose)
                       for pose in result.pose_world_landmarks)
-        if self._segmentation:
+        if self._segmentation and not self._retain_partial:
             # An in-frame torso with no reliable distal evidence is typical of
             # torso forms. Retain cropped candidates and surviving alternatives.
             retained = tuple(index for index, pose in enumerate(candidates)

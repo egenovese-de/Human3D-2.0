@@ -1,25 +1,12 @@
 """Experimental, orthographic anterior surface reconstruction from registered normals."""
-from dataclasses import dataclass, replace
-from io import BytesIO
-import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from time import perf_counter
-from uuid import uuid4
+from dataclasses import dataclass, field, replace
 
 import numpy as np
-from PIL import Image, ImageDraw
 from scipy import ndimage, sparse
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import spsolve
 
-from ..originals import OriginalStore
-from ..reconstruction import write_json
-from .backend import check_cancel, sha
-from .highpoly import HighPolyService
-from .highpoly_photo import project, rasterize
-from .postxp_evidence import cached, normal_evidence, torso_polygon
-from .service import verified
+from .backend import check_cancel
 
 LABELS = {
     "S0": "Native HighPoly torso",
@@ -31,9 +18,11 @@ LABELS = {
 
 @dataclass(frozen=True)
 class PostXPSettings:
-    sources: tuple[str, ...] = ("S1", "S2", "S3")
+    sources: tuple[str, ...] = ("S1",)
     weights: tuple[float, ...] = (25.0,)
     resolution: int = 512
+    depth_filter: float = .045
+    regional: dict = field(default_factory=dict)
 
     def __post_init__(self):
         if not self.sources or any(source not in ("S1", "S2", "S3") for source in self.sources):
@@ -42,67 +31,21 @@ class PostXPSettings:
             raise ValueError("Use finite, non-negative depth-reference weights.")
         if type(self.resolution) is not int or self.resolution < 2:
             raise ValueError("Use an integer surface resolution of at least two.")
+        if not np.isfinite(self.depth_filter) or self.depth_filter < 0:
+            raise ValueError("Use a finite, non-negative depth-reference filter scale.")
+        for options in self.regional.values():
+            if not isinstance(options, dict) or set(options) - {"sources", "weights", "resolution", "depth_filter"}:
+                raise ValueError("Unknown postXP regional surface parameter.")
+            replace(self, regional={}, **options)
+
+    def for_region(self, name):
+        return replace(self, regional={}, **self.regional.get(name, {}))
+
 
 
 def compact(vertices, faces):
     used, remapped = np.unique(faces, return_inverse=True)
     return vertices[used], remapped.reshape(faces.shape).astype(np.int32)
-
-
-def torso_domain(mask, crop, polygon, threshold, resolution, source_wh):
-    left, top, right, bottom = crop
-    side = right - left
-    if mask is None:
-        image = Image.new("L", tuple(source_wh), 255)
-    else:
-        with Image.open(BytesIO(mask)) as stored:
-            image = stored.convert("L")
-    with image:
-        silhouette = np.asarray(image.crop(crop).resize(
-            (resolution, resolution), Image.Resampling.NEAREST)) >= threshold * 255
-    region = Image.new("1", (resolution, resolution))
-    ImageDraw.Draw(region).polygon(
-        [(resolution * (x - left) / side - .5, resolution * (y - top) / (bottom - top) - .5)
-         for x, y in polygon], fill=1)
-    return silhouette & np.asarray(region)
-
-
-def native_reference(vertices, faces, domain, cancel):
-    size = len(domain)
-    # Edge-on triangles have no projected area in either depth map.
-    with np.errstate(invalid="ignore"):
-        front = rasterize(vertices, faces, size, cancel)
-        reversed_vertices = vertices.copy()
-        reversed_vertices[:, 2] *= -1
-        back = -rasterize(reversed_vertices, faces, size, cancel)
-    active = domain & np.isfinite(front) & np.isfinite(back)
-    if not active.any():
-        raise ValueError("The torso selection does not overlap the native mesh and subject mask.")
-    # Blur only the positional reference. Normalize the convolution across the
-    # silhouette so the background contributes no spurious depth values.
-    sigma = size * .0225
-    support = active
-    denominator = ndimage.gaussian_filter(support.astype(np.float32), sigma)
-    low = np.full(front.shape, np.nan, np.float32)
-    numerator = ndimage.gaussian_filter(np.where(support, front, 0), sigma)
-    np.divide(numerator, denominator, out=low, where=denominator > 0)
-
-    chunks = []
-    for start in range(0, len(faces), 65536):
-        check_cancel(cancel)
-        block = faces[start:start + 65536]
-        points = vertices[block].mean(axis=1)
-        cols, rows = np.rint(project(points, size)).astype(np.int64).T
-        inside = (rows >= 0) & (rows < size) & (cols >= 0) & (cols < size)
-        rows, cols = rows[inside], cols[inside]
-        selected = active[rows, cols]
-        rows, cols = rows[selected], cols[selected]
-        midpoint = (front[rows, cols] + back[rows, cols]) * .5
-        chunks.append(block[inside][selected][points[inside][selected, 2] >= midpoint])
-    torso = compact(vertices, np.concatenate(chunks))
-    if not len(torso[1]):
-        raise ValueError("The selected torso has no native triangles.")
-    return torso, front, back, low, active
 
 
 def registered_normals(normals, active):
@@ -197,96 +140,3 @@ def triangulate(ids, depth):
     if not len(faces):
         raise ValueError("The selected torso domain contains no triangle cells.")
     return compact(vertices.astype(np.float32), faces)
-
-
-@dataclass(frozen=True)
-class PostXPService:
-    highpoly: HighPolyService
-    settings: PostXPSettings = PostXPSettings()
-
-    def generate(self, target, cancel, progress):
-        started = perf_counter()
-        progress("Finding compatible Raw HighPoly for the selected photograph")
-        raw = self.highpoly.generate(target, cancel, progress, raw_only=True)
-        source = OriginalStore(self.highpoly.directory).path(target.digest)
-        isolation = raw.metadata["diagnostics"]["backend"]["subject_isolation"]
-        crop = isolation["crop_xyxy"]
-        mask_file = verified(raw, "subject-mask.png") if "subject-mask.png" in raw.metadata["artifacts"] else None
-        mask = mask_file.read_bytes() if mask_file else None
-        size = self.settings.resolution
-        directory = self.highpoly.directory / "postxp-cache"
-        pose_model = self.highpoly.pose_model
-        pose_digest = sha(pose_model, cancel) if pose_model and pose_model.is_file() else None
-        identity = [target.digest, isolation, raw.metadata["artifacts"]["vertices.npy"]["sha256"],
-                    raw.metadata["artifacts"]["faces.npy"]["sha256"],
-                    raw.metadata["artifacts"].get("subject-mask.png"), pose_digest, size]
-
-        def build_reference():
-            progress("Registering the torso and rasterizing the native depth reference")
-            vertices, faces = self.highpoly.mesh(raw)
-            polygon, registration = torso_polygon(source, target.digest, isolation, vertices, pose_model, cancel)
-            domain = torso_domain(mask, crop, polygon, isolation["mask_threshold"], size, isolation["source_wh"])
-            (points, triangles), front, back, low, active = native_reference(vertices, faces, domain, cancel)
-            manifest = {**isolation, "photo_sha256": target.digest, "torso_polygon_xy": polygon,
-                        "torso_registration": registration}
-            return {"vertices": points, "faces": triangles, "front": front, "back": back,
-                    "low_frequency": low, "domain": active, "registration": json.dumps(manifest)}
-
-        keys = ("vertices", "faces", "front", "back", "low_frequency", "domain", "registration")
-        reference, data = cached(directory, "reference", identity, keys, build_reference, cancel)
-        front, back, low, active = (data[key] for key in ("front", "back", "low_frequency", "domain"))
-        provenance = {"experimental_method": "postXP", "reference_cache_asset": reference.name,
-                      "registration": json.loads(data["registration"].item()), "reference_result": raw.id,
-                      "reference_origin": "project Raw HighPoly",
-                      "surface_resolution": size, "native_mesh_vertices": raw.metadata["diagnostics"]["vertices"],
-                      "native_mesh_triangles": raw.metadata["diagnostics"]["triangles"],
-                      "reference_depth_grid_area": float(active.sum() * (2 / size) ** 2),
-                      "reference_torso_volume": float(np.sum(front[active] - back[active]) * (2 / size) ** 2),
-                      "depth_filter_sigma_normalized": .045}
-        attempt = uuid4().hex
-        publisher = self.highpoly
-        with TemporaryDirectory(prefix=".postxp-", dir=publisher.results_directory) as work:
-            folder = Path(work)
-            metadata = folder / "postxp-evidence.json"
-            write_json(metadata, provenance)
-            files = [reference, metadata] + ([mask_file] if mask_file else [])
-            torso = data["vertices"], data["faces"]
-            result = publisher.publish(target, attempt, "postXP S0 · " + LABELS["S0"], torso,
-                                       {**provenance, "configuration": "S0"}, files,
-                                       raw.id, None, started, cancel)
-            progress(result)
-            baseline = result.id
-            failures = []
-            for name in dict.fromkeys(self.settings.sources):
-                check_cancel(cancel)
-                try:
-                    normals, normal_provenance = normal_evidence(
-                        directory, source, target, isolation, mask, folder, name, publisher, cancel, progress)
-                    normals = registered_normals(normals, active)
-                    matrix, rhs, ids = normal_system(normals, active, low, cancel)
-                except (OSError, ValueError, RuntimeError) as error:
-                    check_cancel(cancel)
-                    failures.append(f"{name}: {error}")
-                    continue
-                for weight in dict.fromkeys(self.settings.weights):
-                    stage_start = perf_counter()
-                    progress(f"Integrating {LABELS[name]} · depth weight {weight:g}")
-                    try:
-                        depth = integrate(matrix, rhs, low[active], weight, size, cancel)
-                        mesh = triangulate(ids, depth)
-                    except (ArithmeticError, ValueError) as error:
-                        failures.append(f"{name} λ={weight:g}: {error}")
-                        continue
-                    delta = depth - front[active]
-                    details = {**provenance, "configuration": name, "depth_reference_weight": weight,
-                               "normal_prediction": normal_provenance,
-                               "integration_seconds": perf_counter() - stage_start,
-                               "native_depth_rms_difference": float(np.sqrt(np.mean(delta ** 2)))}
-                    result = publisher.publish(target, attempt,
-                                               f"postXP {name} · {LABELS[name]} · λ={weight:g}",
-                                               mesh, details, [], baseline, None, stage_start, cancel)
-                    progress(result)
-            if failures:
-                raise ValueError("Some postXP surfaces could not be calculated. Completed surfaces remain available. "
-                                 + "; ".join(failures))
-        return result

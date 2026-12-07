@@ -13,6 +13,7 @@ class HighPolySettings:
     coarse: int = 64
     tolerance: float = 0.05
     margin: float = 0.05
+    isovalue: float = 0.5
     batch: int = 0
     threads: int = 0
     confidence: float = 0.60
@@ -56,6 +57,8 @@ class HighPolySettings:
                       self.mask_threshold, self.repair_strength, self.anatomy_strength, self.photo_strength):
             if not math.isfinite(value) or not 0 <= value <= 1:
                 raise ValueError("HighPoly probability and strength settings must lie between 0 and 1.")
+        if not math.isfinite(self.isovalue) or not 0 < self.isovalue < 1:
+            raise ValueError("Isovalue must lie inside the occupancy probability range (0, 1).")
         if not math.isfinite(self.padding) or self.padding < 0:
             raise ValueError("HighPoly crop padding must be finite and nonnegative.")
         if self.deformation_sweeps < 0:

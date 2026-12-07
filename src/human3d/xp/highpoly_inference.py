@@ -126,13 +126,13 @@ def run(model, path, output, settings, timed, status):
             gc.collect()
             transform = np.diag([2 / grid, -2 / grid, 2 / grid, 1])
             transform[:3, 3] = [-1, 1, -1]
-            vertices, faces = timed(timings, "Extracting mesh", model.extract, field, transform)
+            vertices, faces = timed(timings, "Extracting mesh", model.extract, field, transform, settings.isovalue)
         finally:
             del field
     np.save(output / "native-vertices.npy", vertices)
     np.save(output / "native-faces.npy", faces)
     return {
-        "subject_isolation": isolation, "grid_resolution": grid, "iso_level": 0.5,
+        "subject_isolation": isolation, "grid_resolution": grid, "iso_level": settings.isovalue,
         "sampling": {key: asdict(settings)[key] for key in ("coarse", "tolerance", "margin")},
         "queries": count, "batch": batch, "available_ram_at_start_bytes": ram,
         "timings_seconds": timings, "native_axes": "+X image right, +Y image up, +Z toward camera",

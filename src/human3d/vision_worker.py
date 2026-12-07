@@ -13,9 +13,10 @@ def main():
     parser.add_argument("digest")
     parser.add_argument("output", type=Path)
     parser.add_argument("--segmentation", action="store_true")
+    parser.add_argument("--retain-partial", action="store_true")
     args = parser.parse_args()
 
-    detector = _NativePoseLandmarker(args.model, segmentation=args.segmentation)
+    detector = _NativePoseLandmarker(args.model, segmentation=args.segmentation, retain_partial=args.retain_partial)
     try:
         evidence = detector.detect(args.original, args.digest)
     except ValueError as error:

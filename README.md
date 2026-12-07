@@ -2,7 +2,15 @@
 
 Version 0.2.0 is the technical release baseline (M1–M5 and stabilization). See the [installation and verification guide](DOCS/STABILIZATION_INSTALL.md) and [changelog](CHANGELOG.md). The historical milestone instructions below are retained for reference.
 
-The M1 desktop build is on `development/m1`. It supports a single-target
+## Current desktop test branch
+
+Use `test` for the [Experimental postXP SuperMesh desktop](DOCS/M8_POSTXP.md). Run
+`Setup-Human3D.ps1` for a new Windows desktop environment, install the
+[XP CPU runtime](DOCS/M7_XP_SETUP.md) if needed, and run `Launch-Human3D.cmd`.
+
+## Historical milestones
+
+The M1 desktop build was on `development/m1`. It supports a single-target
 reconstruction flow with mask review, initial alignment, bounded body fitting,
 neutral and posed inspection, and rigged OpenUSD export.
 

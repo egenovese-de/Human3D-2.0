@@ -1,0 +1,157 @@
+"""Small CPU fixtures for the real one-click desktop and mesh export paths."""
+from collections import Counter
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image
+from PySide6.QtCore import QSettings
+from PySide6.QtWidgets import QApplication
+
+from human3d.empirical_desktop import EmpiricalWindow
+from human3d.xp.postxp_views import AXES, View
+
+
+def shell():
+    side = 9
+    axis = np.linspace(-.68, .68, side)
+    x, y = np.meshgrid(axis, axis)
+    xy = np.column_stack((x.ravel(), y.ravel()))
+    layer = len(xy)
+    xyz = np.concatenate((np.column_stack((xy, np.full(layer, .22))),
+                          np.column_stack((xy, np.full(layer, -.22))))).astype(np.float32)
+    faces = []
+    for row in range(side - 1):
+        for col in range(side - 1):
+            a = row * side + col
+            b, c, d = a + 1, a + side, a + side + 1
+            faces += [(a, b, d), (a, d, c), (a + layer, d + layer, b + layer), (a + layer, c + layer, d + layer)]
+    border = (list(range(side)) + list(range(2 * side - 1, side ** 2, side)) +
+              list(range(side ** 2 - 2, side ** 2 - side - 1, -1)) + list(range(side ** 2 - 2 * side, 0, -side)))
+    for a, b in zip(border, border[1:] + border[:1]):
+        faces.extend(((b, a, a + layer), (b, a + layer, b + layer)))
+    return xyz, np.asarray(faces, np.int32)
+
+
+class Provider:
+    label = "CPU fixture"
+
+    def __init__(self):
+        self.calls = 0
+
+    def availability(self):
+        return None
+
+    def reconstruct(self, job, cancel, progress):
+        self.calls += 1
+        vertices, faces = shell()
+        np.save(job / "native-vertices.npy", vertices)
+        np.save(job / "native-faces.npy", faces)
+        Image.new("L", (80, 80), 255).save(job / "subject-mask.png")
+        return {"subject_isolation": {"crop_xyxy": [0, 0, 80, 80], "source_wh": [80, 80],
+                                     "subject_xyxy": [0, 0, 80, 80], "mask_threshold": .5}}
+
+
+def views(directory, source, photo, settings, pose_model, cancel, *, isolation=None, mask=None):
+    world = np.full((33, 3), np.nan)
+    world[[11, 12, 23, 24]] = [[-.44, .54, 0], [.44, .54, 0], [-.40, -.50, 0], [.40, -.50, 0]]
+    if isolation is None:
+        # A partial rear photo can establish the trunk without distal anchors.
+        world *= [-1, 1, -1]
+        isolation = {"crop_xyxy": [0, 0, 80, 80], "source_wh": [80, 80], "mask_threshold": .5}
+        from io import BytesIO
+        image = BytesIO()
+        Image.new("L", (80, 80), 255).save(image, format="PNG")
+        mask = image.getvalue()
+    points = (world[:, :2] * AXES[:2] + 1) / 2
+    return View(photo, source, isolation, mask, points, world * AXES)
+
+
+def normals(directory, source, photo, isolation, mask, job, name, highpoly, cancel, progress):
+    if name != "S1":
+        raise RuntimeError("Optional predictor unavailable")
+    array = np.broadcast_to(np.array([.32, .12, 1], np.float32), (32, 32, 3)).copy()
+    path = directory / f"{photo.digest}-{name}.npz"
+    np.savez(path, normals=array)
+    return array, {"cache_asset": path.name}
+
+
+class SuperMeshDesktopTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def complete(self, window, worker):
+        deadline = monotonic() + 10
+        while getattr(window, worker) is not None and monotonic() < deadline:
+            self.app.processEvents()
+            sleep(.01)
+        self.assertIsNone(getattr(window, worker), window.status.text())
+
+    def exercise(self, multi):
+        with TemporaryDirectory() as work:
+            folder = Path(work)
+            settings = QSettings(str(folder / "fixture.ini"), QSettings.Format.IniFormat)
+            settings.setValue("highpoly/grid", 128)
+            settings.setValue("postxp/options", json.dumps({"sources": ["S2", "S1"], "resolution": 32}))
+            provider = Provider()
+            window = EmpiricalWindow({}, "fixture", settings=settings, reopen=False, xp_backend=provider)
+            self.addCleanup(window.close)
+            window.attach(folder / "project", create=True)
+            primary = folder / "target.png"
+            Image.new("RGB", (80, 80), "#828282").save(primary)
+            secondary = folder / "partial-rear.png"
+            Image.new("RGB", (80, 80), "#848484").save(secondary)
+            window.ingest([secondary, primary] if multi else [primary])
+            if multi:
+                window.photos.setCurrentRow(1)
+            with (patch("human3d.xp.postxp_supermesh.view_evidence", side_effect=views),
+                  patch("human3d.xp.postxp_supermesh.normal_evidence", side_effect=normals),
+                  patch("human3d.empirical_desktop.QFileDialog.getOpenFileName", side_effect=AssertionError)):
+                window.actions["Experimental postXP"].trigger()
+                self.complete(window, "xp_worker")
+            self.assertEqual(provider.calls, 1)
+            self.assertIn("SuperMesh", window.active_result.metadata["stage"], window.status.text())
+            result = window.active_result
+            details = result.metadata["diagnostics"]
+            self.assertEqual(result.metadata["request"]["photos"]["photos"][0]["name"], primary.name)
+            self.assertTrue(details["regional_results"])
+            self.assertTrue(any("Optional predictor" in warning for warning in details["warnings"].values()))
+            self.assertGreater(details["replacement_counts"]["target"], 0)
+            if multi:
+                self.assertGreater(details["replacement_counts"]["support"], 0)
+                with np.load(result.file("postxp-face-provenance.npz")) as provenance:
+                    source = provenance["replacement_source"]
+                    secondary_groups = [i for i, entry in enumerate(details["replacement_sources"])
+                                        if entry["source"] != details["target_frame"]]
+                    self.assertFalse(np.any(np.isin(source, secondary_groups)
+                                            & np.isin(provenance["native_observation"], (2, 4))))
+            counts = Counter()
+            faces = np.load(result.file("faces.npy"))
+            for a, b, c in faces:
+                counts.update(tuple(sorted(edge)) for edge in ((a, b), (b, c), (c, a)))
+            self.assertEqual(set(counts.values()), {2})
+            region = next(i for i in range(window.results.count())
+                          if (item := window.results.itemData(i)) is not None and item.id == details["regional_results"][0])
+            window.results.setCurrentIndex(region)
+            self.assertTrue(window.actions["Export 3D"].isEnabled())
+            for stem, selected in (("region", window.active_result), ("body", result)):
+                window.refresh_results(selected.id)
+                destination = folder / f"{stem}.obj"
+                with patch("human3d.empirical_desktop.QFileDialog.getSaveFileName",
+                           return_value=(str(destination), "Wavefront OBJ")):
+                    window.actions["Export 3D"].trigger()
+                    self.complete(window, "export_worker")
+                self.assertEqual(sum(row.startswith("f ") for row in destination.read_text().splitlines()),
+                                 selected.metadata["diagnostics"]["triangles"])
+            window.close()
+
+    def test_single_photo_and_missing_optional_model(self):
+        self.exercise(False)
+
+    def test_partial_support_registration_preserves_target_priority(self):
+        self.exercise(True)
