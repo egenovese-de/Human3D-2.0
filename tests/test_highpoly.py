@@ -120,3 +120,27 @@ class HighPolyTests(unittest.TestCase):
         actual = self_intersections(points, faces, Event())
         self.assertEqual(actual["crossing"], 1)
         self.assertEqual(actual["skipped_numerically_degenerate_faces"], 0)
+
+
+class HighPolyViewportTests(unittest.TestCase):
+    def test_async_snapshot_paints_without_widget_access(self):
+        import os
+        from time import monotonic, sleep
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from human3d.xp.highpoly_canvas import HighPolyCanvas
+
+        app = QApplication.instance() or QApplication([])
+        canvas = HighPolyCanvas(POINTS, TRIANGLES)
+        canvas.show()
+        try:
+            deadline = monotonic() + 5
+            while monotonic() < deadline and canvas.snapshot is None:
+                app.processEvents()
+                sleep(0.01)
+            self.assertIsNotNone(canvas.snapshot, canvas.toolTip())
+            self.assertFalse(canvas.snapshot.isNull())
+        finally:
+            canvas.stop_render()
+            canvas.close()

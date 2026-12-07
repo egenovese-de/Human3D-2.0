@@ -4,7 +4,7 @@ from math import ceil
 from time import perf_counter
 from types import SimpleNamespace
 
-from PySide6.QtCore import QPointF, QTimer
+from PySide6.QtCore import QPointF, QRect, QTimer
 from PySide6.QtGui import QColor, QImage, QPainter
 
 from ..body_preview import MeshCanvas
@@ -49,7 +49,8 @@ class HighPolyCanvas(MeshCanvas):
                self.mode, id(points), id(self.faces))
         if self.pending is None and key != self.shown_key and not self._stop.is_set():
             state = SimpleNamespace(
-                width=lambda: width, height=lambda: height, vertices=(points, points), faces=self.faces,
+                width=lambda: width, height=lambda: height, rect=lambda: QRect(0, 0, width, height),
+                vertices=(points, points), faces=self.faces,
                 bootstrap=points, show_bootstrap=False, angle=self.angle, elevation=self.elevation,
                 zoom=self.zoom, pan=QPointF(self.pan), posed=False, show_garment=False, garment=None,
                 skeleton=None, face_colors=None, mode=self.mode, stop=self._stop,
@@ -73,17 +74,17 @@ class HighPolyCanvas(MeshCanvas):
     def present(self):
         if not self.pending.done():
             return
+        finished, self.pending = self.pending, None
+        self.poll.stop()
         try:
-            self.snapshot, seconds = self.pending.result()
-        except (MemoryError, RuntimeError, ValueError):
+            self.snapshot, seconds = finished.result()
+        except Exception as error:
             self.snapshot = None
-            self.setToolTip("The requested viewport frame could not be drawn. Try the display proxy.")
+            self.setToolTip(f"The viewport frame could not be drawn: {error}")
         else:
             self.paint_stats["renders"] += 1
             self.paint_stats["render_seconds"] += seconds
         self.shown_key = self.request_key
-        self.pending = None
-        self.poll.stop()
         self.update()
 
     def stop_render(self):
