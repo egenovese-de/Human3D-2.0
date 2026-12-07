@@ -88,7 +88,7 @@ class LocalPIFuHD:
         check_cancel(cancel)
         verifying_seconds = monotonic() - started
         command = [str(self.python), "-u", str(Path(pifuhd.__file__).resolve()), str(self.root), str(job)]
-        deadline = monotonic() + 1800
+        deadline = None if (job / "highpoly.json").is_file() else monotonic() + 1800
         log = job / "worker.log"
         with log.open("wb") as spool, log.open("rb") as reader, subprocess.Popen(
             command, stdout=spool, stderr=subprocess.STDOUT,
@@ -99,7 +99,7 @@ class LocalPIFuHD:
                     self._progress(reader, progress)
                     if cancel.wait(0.10):
                         raise Cancelled("XP reconstruction cancelled.")
-                    if monotonic() > deadline:
+                    if deadline is not None and monotonic() > deadline:
                         raise TimeoutError("XP inference exceeded 30 minutes.")
                 self._progress(reader, progress)
                 check_cancel(cancel)

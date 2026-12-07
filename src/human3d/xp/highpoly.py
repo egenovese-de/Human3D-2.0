@@ -1,0 +1,161 @@
+"""Atomic, independently inspectable HighPoly stages for Generate Experimental XP."""
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+from time import perf_counter
+from uuid import uuid4
+
+import numpy as np
+from PIL import Image, ImageOps
+
+from ..originals import OriginalStore
+from ..project_store import sync_directory
+from ..reconstruction import Result, utc_now, write_json
+from .backend import Cancelled, check_cancel, sha
+from .highpoly_mesh import preview, usable
+from .highpoly_settings import HighPolySettings
+from .pifuhd import COMMIT, PIFU_HASH, SEGMENTER_HASH
+from .service import FORMATS, verified
+
+ENGINE_ID = "highpoly"
+RAW, REPAIRED, ANATOMICAL, REFINED = (
+    "Raw HighPoly", "Repaired HighPoly", "Anatomical HighPoly", "Refined HighPoly",
+)
+SCHEMA = 1
+CACHE_VERSION = 1
+
+
+def prepare(source, destination):
+    with Image.open(source) as image:
+        if image.format not in FORMATS or getattr(image, "n_frames", 1) != 1:
+            raise ValueError("HighPoly requires a supported single-frame photograph.")
+        details = {"original_wh": list(image.size), "source_format": image.format,
+                   "exif_orientation": int(image.getexif().get(274, 1))}
+        frame = ImageOps.exif_transpose(image).convert("RGBA")
+        rgb = Image.new("RGB", frame.size, (127,) * 3)
+        rgb.paste(frame, mask=frame.getchannel("A"))
+        rgb.save(destination)
+        details.update(oriented_wh=list(rgb.size), model_preprocessing="EXIF and alpha compositing")
+    return details
+
+
+@dataclass(frozen=True)
+class HighPolyService:
+    directory: Path
+    provider: object
+    revision: str
+    settings: HighPolySettings = HighPolySettings()
+    pose_model: Path | None = None
+
+    @property
+    def results_directory(self):
+        return self.directory / "highpoly-results"
+
+    def results(self):
+        results = []
+        for record in self.results_directory.glob("*/result.json"):
+            if record.parent.name.startswith("."):
+                continue
+            try:
+                info = json.loads(record.read_text(encoding="utf-8"))
+                request = info["request"]
+                if (info["schema_version"] == SCHEMA and info["status"] == "complete"
+                        and request["id"] == record.parent.name and request["engine"] == ENGINE_ID):
+                    results.append(Result(record.parent, info))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return sorted(results, key=lambda result: (result.metadata["finished_at"], result.id), reverse=True)
+
+    def raw_key(self, digest, mask_digest):
+        settings = asdict(self.settings)
+        for key in ("mask", "repair", "anatomy", "refine", "repair_strength", "anatomy_strength", "photo_strength"):
+            del settings[key]
+        implementation = {
+            name: sha(Path(__file__).with_name(name))
+            for name in ("highpoly.py", "highpoly_field.py", "highpoly_inference.py", "pifuhd.py")
+        }
+        identity = [CACHE_VERSION, digest, mask_digest, COMMIT, PIFU_HASH, SEGMENTER_HASH,
+                    type(self.provider).__module__, type(self.provider).__qualname__, implementation, settings]
+        return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+    def find_raw(self, key):
+        for result in self.results():
+            info = result.metadata
+            if info.get("raw_cache_key") == key and info.get("stage") == RAW:
+                return result
+        return None
+
+    def publish(self, target, attempt, stage, mesh, details, files, parent, key, started, cancel):
+        vertices, faces = mesh
+        identity = uuid4().hex
+        with TemporaryDirectory(prefix=".publish-", dir=self.results_directory) as work:
+            folder = Path(work) / "stage"
+            folder.mkdir()
+            np.save(folder / "vertices.npy", vertices)
+            np.save(folder / "faces.npy", faces)
+            points, triangles = preview(vertices, faces)
+            np.savez(folder / "preview.npz", vertices=points, faces=triangles)
+            for path in files:
+                shutil.copyfile(path, folder / path.name)
+            artifacts = {path.name: {"sha256": sha(path, cancel), "bytes": path.stat().st_size}
+                         for path in folder.iterdir()}
+            metadata = {
+                "schema_version": SCHEMA, "status": "complete", "error": None,
+                "request": {"id": identity, "engine": ENGINE_ID, "application_revision": self.revision,
+                            "photos": {"target": target.id, "photos": [asdict(target)]}},
+                "finished_at": utc_now(), "duration_seconds": perf_counter() - started,
+                "stage": stage, "attempt": attempt, "parent": parent,
+                "raw_cache_key": key, "artifacts": artifacts, "settings": asdict(self.settings),
+                "diagnostics": {**details, "vertices": len(vertices), "triangles": len(faces),
+                                "preview_vertices": len(points), "preview_triangles": len(triangles)},
+            }
+            write_json(folder / "result.json", metadata)
+            check_cancel(cancel)
+            destination = self.results_directory / identity
+            os.replace(folder, destination)
+            sync_directory(self.results_directory)
+        return Result(destination, metadata)
+
+    def generate(self, target, cancel, progress):
+        self.results_directory.mkdir(exist_ok=True)
+        attempt = uuid4().hex
+        source = OriginalStore(self.directory).path(target.digest)
+        if sha(source, cancel) != target.digest:
+            raise ValueError("The original target image failed its integrity check.")
+        with TemporaryDirectory(prefix=".attempt-", dir=self.results_directory) as temporary:
+            job = Path(temporary)
+            alternate = job / "alternate-mask.png"
+            if self.settings.mask:
+                shutil.copyfile(self.settings.mask, alternate)
+            key = self.raw_key(target.digest, sha(alternate, cancel) if alternate.exists() else None)
+            raw = self.find_raw(key)
+            if raw is not None:
+                try:
+                    for name in raw.metadata["artifacts"]:
+                        verified(raw, name)
+                except (OSError, ValueError):
+                    raw = None
+            if raw is None:
+                started = perf_counter()
+                progress("Preparing original photograph")
+                processing = prepare(source, job / "input.png")
+                write_json(job / "highpoly.json", asdict(self.settings))
+                backend = self.provider.reconstruct(job, cancel, progress)
+                originals = [job / name for name in ("native-vertices.npy", "native-faces.npy")]
+                vertices, faces = (np.load(path, mmap_mode="r", allow_pickle=False) for path in originals)
+                vertices, faces, excluded = usable(vertices, faces)
+                raw = self.publish(target, attempt, RAW, (vertices, faces),
+                                   {**excluded, "preprocessing": processing, "backend": backend},
+                                   originals + [path for path in (job / "subject-mask.png", job / "worker.log")
+                                                if path.exists()],
+                                   None, key, started, cancel)
+                del vertices, faces  # Release Windows mappings before removing the job.
+            progress(raw)
+            return self.process(target, source, raw, attempt, key, cancel, progress)
+
+    def process(self, target, source, raw, attempt, key, cancel, progress):
+        return raw

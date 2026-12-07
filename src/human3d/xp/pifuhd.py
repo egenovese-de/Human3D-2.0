@@ -32,7 +32,7 @@ def timed(metrics, stage, operation, *args):
 
 
 class Model:
-    def __init__(self, assets):
+    def __init__(self, assets, settings=None):
         import torch
         import torchvision
         from torchvision.models.detection import maskrcnn_resnet50_fpn
@@ -40,7 +40,7 @@ class Model:
         self.torch = torch
         self.torch_version = str(torch.__version__)
         self.torchvision_version = str(torchvision.__version__)
-        torch.set_num_threads(min(6, os.cpu_count() or 1))
+        torch.set_num_threads((settings.threads or torch.get_num_threads()) if settings else min(6, os.cpu_count() or 1))
         torch.manual_seed(SEED)
         self.segmenter = maskrcnn_resnet50_fpn(weights=None, weights_backbone=None,
                                                min_size=640, max_size=1024)
@@ -184,6 +184,28 @@ def main():
     parser.add_argument("jobs", nargs="+", type=Path, help="Directories containing input.png")
     args = parser.parse_args()
     timings = {}
+    highpoly = args.jobs[0] / "highpoly.json"
+    if highpoly.is_file():
+        from highpoly_inference import run
+        from human3d.xp.highpoly_settings import HighPolySettings
+
+        settings = HighPolySettings(**json.loads(highpoly.read_text(encoding="utf-8")))
+        output = args.jobs[0]
+        try:
+            model = timed(timings, "Initializing models", Model, args.assets.resolve(), settings)
+            provenance = run(model, output / "input.png", output, settings, timed, status)
+        except (ValueError, RuntimeError, OSError, MemoryError) as error:
+            (output / "backend-error.txt").write_text(str(error), encoding="utf-8")
+            return 1
+        provenance.update(backend="PIFuHD", model_revision=COMMIT, execution_mode="local CPU",
+                          weights={"pifuhd.pt": PIFU_HASH, SEGMENTER: SEGMENTER_HASH},
+                          process_peak_rss_bytes=peak_rss(), seed=SEED,
+                          environment={"platform": platform.platform(), "python": platform.python_version(),
+                                       "torch": model.torch_version, "torchvision": model.torchvision_version,
+                                       "threads": model.torch.get_num_threads()})
+        provenance["timings_seconds"].update(timings)
+        (output / "backend.json").write_text(json.dumps(provenance, indent=2), encoding="utf-8")
+        return 0
     model = timed(timings, "Initializing models", Model, args.assets.resolve())
     failed = False
     for index, output in enumerate(args.jobs):
