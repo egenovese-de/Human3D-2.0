@@ -13,6 +13,7 @@ from scipy.spatial import cKDTree
 from .backend import check_cancel
 from .highpoly_mesh import stable_step
 from .highpoly_repair import displacement_summary, unit
+from .highpoly_settings import logical_cpus
 
 
 def prediction(kind, job, provider, settings, cancel):
@@ -27,7 +28,7 @@ def prediction(kind, job, provider, settings, cancel):
     output = job / f"photo-{kind}.npy"
     log = job / f"photo-{kind}.log"
     command = [python, str(Path(__file__).with_name("highpoly_predict.py")), kind, str(root),
-               str(job / "photo-crop.png"), str(output), str(settings.threads), str(settings.normal_fov)]
+               str(job / "photo-crop.png"), str(output), str(settings.threads or logical_cpus()), str(settings.normal_fov)]
     with log.open("wb") as stream, subprocess.Popen(
             command, stdout=stream, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), cwd=job) as process:
@@ -49,7 +50,9 @@ def crop_evidence(source, mask_path, isolation, destination, maximum):
     with Image.open(source) as image:
         # Keep the source unmasked for depth/normal prediction. The selected
         # person mask is a separate observation and gates all 3D residuals.
-        frame = ImageOps.exif_transpose(image).convert("RGB")
+        source_rgba = ImageOps.exif_transpose(image).convert("RGBA")
+        frame = Image.new("RGB", source_rgba.size, (127,) * 3)
+        frame.paste(source_rgba, mask=source_rgba.getchannel("A"))
     x, y, right, bottom = isolation["crop_xyxy"]
     side = right - x
     size = min(maximum, side)
@@ -261,14 +264,37 @@ def landmarks_delta(xy, visible, joints, size):
     return offset / weight_sum[:, None], reports
 
 
+def negative_space(observed, known):
+    return (np.maximum.accumulate(observed, axis=1)
+            & np.maximum.accumulate(observed[:, ::-1], axis=1) & ~observed & known)
+
+
 def profile_metrics(predicted, observed, known):
     overlap = predicted & observed & known
     union = (predicted | observed) & known
-    gaps = (np.maximum.accumulate(observed, axis=1)
-            & np.maximum.accumulate(observed[:, ::-1], axis=1)[:, ::-1] & ~observed & known)
+    gaps = negative_space(observed, known)
     return {"silhouette_iou": float(overlap.sum() / max(1, union.sum())),
             "negative_space_false_foreground_pixels": int((gaps & predicted).sum()),
             "known_overlap_pixels": int(overlap.sum())}
+
+
+def projected_gap_diagnostics(vertices, faces, size, probability, observed, threshold, cancel):
+    if probability is None:
+        return {"reason": "No selected subject mask for projected contact diagnostics"}
+    gaps = negative_space((probability >= threshold) & observed, observed)
+    projected = np.isfinite(rasterize(vertices, faces, size, cancel))
+    labels, count = ndimage.label(gaps & projected)
+    populations = np.bincount(labels.ravel(), minlength=count + 1)
+    if count:
+        bounds = ndimage.find_objects(labels)
+        largest = np.argsort(populations[1:])[-12:][::-1]
+        regions = [{"crop_raster_xyxy": [bounds[i][1].start, bounds[i][0].start,
+                                         bounds[i][1].stop, bounds[i][0].stop],
+                    "pixels": int(populations[i + 1])} for i in largest]
+    else:
+        regions = []
+    return {"raster_size": size, "region_count": count, "largest_regions": regions,
+            "interpretation": "Possible bridges or silhouette mismatch; depth fusion cannot be inferred"}
 
 
 def refine(vertices, faces, source, mask_path, isolation, joints, provider, settings, job, cancel, progress):
@@ -307,7 +333,8 @@ def refine(vertices, faces, source, mask_path, isolation, joints, provider, sett
     reach = np.clip(1 - abs(sample(rim_distance, xy)) / 5, 0, 1)
     world_px = 2 / size
     depth_error = np.maximum(0, sample(visible_z, xy) - points[:, 2])
-    visible = np.exp(-0.5 * (depth_error / (2 * world_px)) ** 2)
+    visibility = np.clip(1 - depth_error / (5 * world_px), 0, 1)
+    visible = visibility ** 2 * (3 - 2 * visibility)
     visible *= sample(observed.astype(np.float32), xy)
     active = ndimage.binary_erosion(predicted & truth & observed)
     update_z, solver = photo_depth_update(z, active, channels["depth"], channels["normal"],

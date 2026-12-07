@@ -13,7 +13,7 @@ def landmarks(source, digest, isolation, model_path, cancel):
         return {}, {"reason": "MediaPipe pose checkpoint unavailable"}
     from ..vision import PoseLandmarker
 
-    examiner = PoseLandmarker(model_path)
+    examiner = PoseLandmarker(model_path, timeout=None)
     examiner.cancel_event = cancel
     evidence = examiner.detect(source, digest)
     width, height = evidence.image_size
@@ -148,8 +148,6 @@ def reconstruct(vertices, faces, joints, grid, strength, cancel, sweeps=8):
     for name, axis in axes.items():
         check_cancel(cancel)
         indices, residual, radial, weight, bins = sectional_residual(points, axis, spacing)
-        projection = np.sum(radial * graph.normals[indices], axis=1)
-        weight *= (~graph.protected[indices]) * (0.5 + 0.5 * abs(projection))
         total[indices] += (residual * weight)[:, None] * radial
         weights[indices] += weight
         regions[name] = {"supported_vertices": int(np.count_nonzero(weight)), "occupied_profile_bins": bins,
@@ -157,10 +155,11 @@ def reconstruct(vertices, faces, joints, grid, strength, cancel, sweeps=8):
                          "mean_abs_contour_residual": float(np.mean(abs(residual))) if len(residual) else None}
     total /= np.maximum(1, weights[:, None])
     # Blend section transitions and preserve boundary/junction positions.
-    delta = total
-    for _ in range(3):
-        delta = (0.6 * delta + 0.4 * graph.mean(delta)) * (~graph.protected[:, None])
-    step, numerical = stable_step(points, faces, points + strength * delta, cancel, sweeps)
+    if graph.protected.any():
+        distances, _ = cKDTree(points[graph.protected]).query(points)
+        taper = np.clip(distances / spacing, 0, 1)
+        total *= (taper ** 2 * (3 - 2 * taper))[:, None]
+    step, numerical = stable_step(points, faces, points + strength * total, cancel, sweeps)
     return step, {**numerical, "outcome": "complete" if np.any(weights) else "partial",
                   "landmark_references": references, "regions": regions, "section_spacing": spacing,
                   **displacement_summary(points, step)}

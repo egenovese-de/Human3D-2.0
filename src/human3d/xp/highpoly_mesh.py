@@ -86,17 +86,13 @@ def export(result, destination):
 
 
 def stable_step(vertices, faces, proposed, cancel, sweeps):
-    """Damp differential steps near triangles that would reverse orientation."""
+    """Backtrack the coherent deformation step when triangle orientations reverse."""
     from .backend import check_cancel
 
     points = np.asarray(vertices, dtype=np.float64)
     delta = np.asarray(proposed, dtype=np.float64) - points
-    amount = np.ones(len(points), np.float64)
-
-    def inversions():
-        changed = np.zeros(len(points), bool)
+    def count_inversions(updated):
         count = 0
-        updated = points + amount[:, None] * delta
         for start in range(0, len(faces), BLOCK):
             check_cancel(cancel)
             selected = faces[start:start + BLOCK]
@@ -104,20 +100,22 @@ def stable_step(vertices, faces, proposed, cancel, sweeps):
             normal_a = np.cross(a[:, 1] - a[:, 0], a[:, 2] - a[:, 0])
             normal_b = np.cross(b[:, 1] - b[:, 0], b[:, 2] - b[:, 0])
             flipped = (np.einsum("ij,ij->i", normal_a, normal_b) <= 0) & np.any(normal_a != 0, axis=1)
-            changed[selected[flipped]] = True
             count += int(np.count_nonzero(flipped))
-        return updated, changed, count
+        return count
 
-    original_count = None
+    best_step = 1.0
+    best = points + delta
+    initial = best_count = count_inversions(best)
     iterations = 0
-    for _ in range(sweeps + 1):
-        updated, affected, count = inversions()
-        if original_count is None:
-            original_count = count
-        if not count or iterations == sweeps:
+    for exponent in range(1, sweeps + 1):
+        if not best_count:
             break
-        amount[affected] *= 0.5
         iterations += 1
-    return updated, {"proposed_face_orientation_reversals": original_count,
-                     "remaining_face_orientation_reversals": count, "step_damping_iterations": iterations,
-                     "locally_damped_vertices": int(np.count_nonzero(amount < 1))}
+        factor = 2.0 ** -exponent
+        candidate = points + factor * delta
+        count = count_inversions(candidate)
+        if count < best_count:
+            best, best_count, best_step = candidate, count, factor
+    return best, {"proposed_face_orientation_reversals": initial,
+                  "remaining_face_orientation_reversals": best_count,
+                  "step_damping_iterations": iterations, "deformation_step_fraction": best_step}

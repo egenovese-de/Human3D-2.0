@@ -40,6 +40,14 @@ class HighPolySettings:
     refine: bool = True
 
     def __post_init__(self):
+        integers = (self.grid, self.coarse, self.batch, self.threads, self.detector_size,
+                    self.photo_raster, self.deformation_sweeps)
+        if any(type(number) is not int for number in integers):
+            raise ValueError("HighPoly grid, sampling counts and resource settings must be integers.")
+        if self.subject_index is not None and type(self.subject_index) is not int:
+            raise ValueError("HighPoly subject index must be an integer.")
+        if self.photo_solver_iterations is not None and type(self.photo_solver_iterations) is not int:
+            raise ValueError("HighPoly solver iterations must be an integer.")
         if self.grid not in GRIDS or not 1 <= self.coarse <= self.grid or self.coarse & (self.coarse - 1):
             raise ValueError("HighPoly requires a supported grid and a power-of-two coarse sampling count.")
         if self.batch < 0 or self.threads < 0 or self.detector_size < 32:
@@ -62,8 +70,17 @@ class HighPolySettings:
             raise ValueError("HighPoly subject index is zero-based.")
         if self.crop is not None:
             x0, y0, x1, y1 = self.crop
+            if any(type(number) is not int for number in self.crop):
+                raise ValueError("HighPoly crop coordinates must be integers.")
             if x1 <= x0 or y1 <= y0:
                 raise ValueError("HighPoly crop requires positive width and height.")
+
+
+def logical_cpus():
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
 
 
 def available_ram():

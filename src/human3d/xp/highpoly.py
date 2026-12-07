@@ -17,7 +17,7 @@ from ..project_store import sync_directory
 from ..reconstruction import Result, utc_now, write_json
 from .backend import check_cancel, sha
 from .highpoly_mesh import preview, usable
-from .highpoly_settings import HighPolySettings
+from .highpoly_settings import HighPolySettings, logical_cpus
 from .pifuhd import COMMIT, PIFU_HASH, SEGMENTER_HASH
 from .service import FORMATS, verified
 
@@ -77,12 +77,24 @@ class HighPolyService:
                     "repair_strength", "anatomy_strength", "photo_strength", "photo_raster",
                     "normal_fov", "photo_solver_tolerance", "photo_solver_iterations"):
             del settings[key]
+        settings["threads"] = settings["threads"] or logical_cpus()
         implementation = {
             name: sha(Path(__file__).with_name(name))
             for name in ("highpoly_field.py", "highpoly_inference.py", "pifuhd.py")
         }
         identity = [CACHE_VERSION, digest, mask_digest, COMMIT, PIFU_HASH, SEGMENTER_HASH,
                     type(self.provider).__module__, type(self.provider).__qualname__, implementation, settings]
+        runtime = getattr(self.provider, "root", None)
+        if runtime is not None:
+            venv = Path(runtime) / "python"
+            packages = [*venv.glob("lib/python*/site-packages"), venv / "Lib" / "site-packages"]
+            dependency_metadata = sorted({
+                metadata.name for folder in packages for metadata in folder.glob("*.dist-info")
+                if metadata.name.split("-", 1)[0].lower() in
+                {"torch", "torchvision", "numpy", "pillow", "scikit_image", "scipy"}
+            })
+            if dependency_metadata:
+                identity.append(dependency_metadata)
         return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
     def find_raw(self, key):
@@ -144,14 +156,18 @@ class HighPolyService:
             if raw is not None:
                 try:
                     for name in raw.metadata["artifacts"]:
-                        verified(raw, name)
+                        path = raw.file(name)
+                        if sha(path, cancel) != raw.metadata["artifacts"][name]["sha256"]:
+                            raise ValueError(f"Cached HighPoly artifact changed: {name}")
                 except (OSError, ValueError):
                     raw = None
             if raw is None:
                 started = perf_counter()
                 progress("Preparing original photograph")
                 processing = prepare(source, job / "input.png")
-                write_json(job / "highpoly.json", asdict(self.settings))
+                options = {**asdict(self.settings), "threads": self.settings.threads or logical_cpus()}
+                write_json(job / "highpoly.json", options)
+                processing["prepared_sha256"] = sha(job / "input.png", cancel)
                 backend = self.provider.reconstruct(job, cancel, progress)
                 originals = [job / name for name in ("native-vertices.npy", "native-faces.npy")]
                 vertices, faces = (np.load(path, mmap_mode="r", allow_pickle=False) for path in originals)
@@ -167,12 +183,13 @@ class HighPolyService:
 
     def process(self, target, source, raw, attempt, key, job, cancel, progress):
         from .highpoly_anatomy import landmarks, reconstruct
-        from .highpoly_photo import refine
+        from .highpoly_photo import crop_evidence, projected_gap_diagnostics, refine
         from .highpoly_repair import repair
 
         last = raw
         vertices, faces = self.mesh(raw)
         isolation = raw.metadata["diagnostics"]["backend"]["subject_isolation"]
+        mask = verified(raw, "subject-mask.png") if "subject-mask.png" in raw.metadata["artifacts"] else None
         failures = {}
         last_requested = None
 
@@ -202,6 +219,11 @@ class HighPolyService:
                                                 denoise=self.settings.repair_denoise,
                                                 intersections=self.settings.repair_self_intersections,
                                                 sweeps=self.settings.deformation_sweeps)
+            if mask is not None:
+                size, probability, observed = crop_evidence(source, mask, isolation, job / "photo-crop.png",
+                                                            self.settings.photo_raster)
+                details["projected_contact_candidates"] = projected_gap_diagnostics(
+                    points, triangles, size, probability, observed, self.settings.mask_threshold, cancel)
             return points, triangles, details, ()
 
         if self.settings.repair:
@@ -226,7 +248,6 @@ class HighPolyService:
             run_stage(ANATOMICAL, "Reconstructing regional section contours in native pose", anatomical)
 
         def refined():
-            mask = verified(raw, "subject-mask.png") if "subject-mask.png" in raw.metadata["artifacts"] else None
             points, details, artifacts = refine(vertices, faces, source, mask, isolation, joints,
                                                 self.provider, self.settings, job, cancel, progress)
             return points, faces, {**details, "pose_evidence": pose_evidence}, artifacts

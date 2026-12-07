@@ -778,7 +778,8 @@ class EmpiricalWindow(QMainWindow):
         self.engine.setEnabled(ready)
         self.calibration_button.setEnabled(ready and self.service is not None and self.engine.currentData() == "geometry")
         self.garment.setEnabled(ready)
-        self.results.setEnabled(ready or (self.xp_worker is not None and highpoly_selected))
+        self.results.setEnabled(ready or (self.xp_worker is not None
+                                          and isinstance(self.xp_worker.service, HighPolyService)))
 
     def generate_xp(self):
         if not self.actions["Generate XP"].isEnabled():
@@ -1122,7 +1123,11 @@ class EmpiricalWindow(QMainWindow):
                 time = info["finished_at"].replace("T", " ")[:19]
                 target = next(photo["name"] for photo in request["photos"]["photos"]
                               if photo["id"] == request["photos"]["target"])
-                self.results.addItem(f"{name} · {target} · {time} UTC · {info['status']}", result)
+                if request["engine"] == HIGHPOLY:
+                    label = f"{name} · {info['settings']['grid']} · {target} · {info['attempt'][:8]}"
+                else:
+                    label = f"{name} · {target} · {time} UTC · {info['status']}"
+                self.results.addItem(label, result)
             index = next((i for i, result in enumerate(results) if result.id == selected), None)
             if index is None:
                 index = next((i for i, result in enumerate(results) if exportable(result)), 0)
