@@ -28,6 +28,8 @@ class HighPolySettings:
     anatomy_strength: float = 0.65
     photo_strength: float = 0.65
     repair: bool = True
+    repair_connectivity: bool = True
+    repair_denoise: bool = True
     anatomy: bool = True
     refine: bool = True
 

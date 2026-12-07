@@ -72,11 +72,12 @@ class HighPolyService:
 
     def raw_key(self, digest, mask_digest):
         settings = asdict(self.settings)
-        for key in ("mask", "repair", "anatomy", "refine", "repair_strength", "anatomy_strength", "photo_strength"):
+        for key in ("mask", "repair", "repair_connectivity", "repair_denoise", "anatomy", "refine",
+                    "repair_strength", "anatomy_strength", "photo_strength"):
             del settings[key]
         implementation = {
             name: sha(Path(__file__).with_name(name))
-            for name in ("highpoly.py", "highpoly_field.py", "highpoly_inference.py", "pifuhd.py")
+            for name in ("highpoly_field.py", "highpoly_inference.py", "pifuhd.py")
         }
         identity = [CACHE_VERSION, digest, mask_digest, COMMIT, PIFU_HASH, SEGMENTER_HASH,
                     type(self.provider).__module__, type(self.provider).__qualname__, implementation, settings]
@@ -158,4 +159,22 @@ class HighPolyService:
             return self.process(target, source, raw, attempt, key, cancel, progress)
 
     def process(self, target, source, raw, attempt, key, cancel, progress):
-        return raw
+        from .highpoly_repair import repair
+
+        if not self.settings.repair:
+            return raw
+        started = perf_counter()
+        progress("Diagnosing and repairing the native triangle surface")
+        vertices, faces = self.mesh(raw)
+        points, triangles, details = repair(vertices, faces, self.settings.repair_strength, cancel,
+                                            connectivity=self.settings.repair_connectivity,
+                                            denoise=self.settings.repair_denoise)
+        repaired = self.publish(target, attempt, REPAIRED, (points, triangles), details,
+                                (), raw.id, key, started, cancel)
+        progress(repaired)
+        return repaired
+
+    @staticmethod
+    def mesh(result):
+        return tuple(np.load(verified(result, name), mmap_mode="r", allow_pickle=False)
+                     for name in ("vertices.npy", "faces.npy"))
