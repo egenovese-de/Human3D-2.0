@@ -11,6 +11,7 @@ from scipy.sparse.linalg import cg
 from scipy.spatial import cKDTree
 
 from .backend import check_cancel
+from .highpoly_mesh import stable_step
 from .highpoly_repair import displacement_summary, unit
 
 
@@ -88,8 +89,9 @@ def rasterize(vertices, faces, size, cancel):
             s = (dx * vy - dy * vx) / det
             t = (ux * dy - uy * dx) / det
         inside = (s >= -1e-8) & (t >= -1e-8) & (s + t <= 1 + 1e-8)
-        z = a[..., 2][inside] + s[inside] * (b[..., 2] - a[..., 2]) + t[inside] * (c[..., 2] - a[..., 2])
-        np.maximum.at(depth, ys[inside] * size + xs[inside], z)
+        with np.errstate(invalid="ignore"):
+            z = a[..., 2] + s * (b[..., 2] - a[..., 2]) + t * (c[..., 2] - a[..., 2])
+        np.maximum.at(depth, ys[inside] * size + xs[inside], z[inside])
 
     for offset in range(0, len(faces), 16384):
         check_cancel(cancel)
@@ -292,7 +294,7 @@ def refine(vertices, faces, source, mask_path, isolation, joints, provider, sett
             check_cancel(cancel)
             channels[kind], details[kind] = None, {"reason": str(error)}
     progress("Registering photographic contours and visible surface depth")
-    points = np.asarray(vertices, np.float32)
+    points = np.asarray(vertices, np.float64)
     z = rasterize(points, faces, size, cancel)
     predicted = np.isfinite(z)
     if not predicted.any():
@@ -324,7 +326,9 @@ def refine(vertices, faces, source, mask_path, isolation, joints, provider, sett
     # comparatively useful in interior patches.
     offset += 0.35 * (1 - reach[:, None]) * landmark_offset
     delta = np.column_stack((offset * [world_px, -world_px], sample(update_z, xy)))
-    updated = (points + settings.photo_strength * visible[:, None] * delta).astype(np.float32)
+    updated, numerical = stable_step(points, faces, points + settings.photo_strength * visible[:, None] * delta,
+                                     cancel, settings.deformation_sweeps)
+    details.update(numerical)
     after = np.isfinite(rasterize(updated, faces, size, cancel))
     details.update(outcome="complete", after=profile_metrics(after, truth, observed),
                    landmark_residuals=reports, visible_vertex_support=int(np.count_nonzero(visible > 0.05)),
@@ -333,4 +337,4 @@ def refine(vertices, faces, source, mask_path, isolation, joints, provider, sett
     np.savez_compressed(intermediates, observed=observed, subject_probability=probability,
                         before=predicted, after=after, contour_signed_px=field,
                         front_z=z, correction_z=update_z)
-    return updated, details, (intermediates, *job.glob("photo-*.npy"))
+    return updated, details, (intermediates, *job.glob("photo-*.npy"), *job.glob("photo-*.log"))

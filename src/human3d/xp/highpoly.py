@@ -15,7 +15,7 @@ from PIL import Image, ImageOps
 from ..originals import OriginalStore
 from ..project_store import sync_directory
 from ..reconstruction import Result, utc_now, write_json
-from .backend import Cancelled, check_cancel, sha
+from .backend import check_cancel, sha
 from .highpoly_mesh import preview, usable
 from .highpoly_settings import HighPolySettings
 from .pifuhd import COMMIT, PIFU_HASH, SEGMENTER_HASH
@@ -72,7 +72,8 @@ class HighPolyService:
 
     def raw_key(self, digest, mask_digest):
         settings = asdict(self.settings)
-        for key in ("mask", "repair", "repair_connectivity", "repair_denoise", "anatomy", "refine",
+        for key in ("mask", "repair", "repair_connectivity", "repair_denoise", "repair_self_intersections",
+                    "deformation_sweeps", "anatomy", "refine",
                     "repair_strength", "anatomy_strength", "photo_strength", "photo_raster",
                     "normal_fov", "photo_solver_tolerance", "photo_solver_iterations"):
             del settings[key]
@@ -102,7 +103,11 @@ class HighPolyService:
             points, triangles = preview(vertices, faces)
             np.savez(folder / "preview.npz", vertices=points, faces=triangles)
             for path in files:
+                check_cancel(cancel)
                 shutil.copyfile(path, folder / path.name)
+            for path in folder.iterdir():
+                with path.open("rb+") as stream:
+                    os.fsync(stream.fileno())
             artifacts = {path.name: {"sha256": sha(path, cancel), "bytes": path.stat().st_size}
                          for path in folder.iterdir()}
             metadata = {
@@ -116,6 +121,7 @@ class HighPolyService:
                                 "preview_vertices": len(points), "preview_triangles": len(triangles)},
             }
             write_json(folder / "result.json", metadata)
+            sync_directory(folder)
             check_cancel(cancel)
             destination = self.results_directory / identity
             os.replace(folder, destination)
@@ -167,41 +173,69 @@ class HighPolyService:
         last = raw
         vertices, faces = self.mesh(raw)
         isolation = raw.metadata["diagnostics"]["backend"]["subject_isolation"]
-        if self.settings.repair:
+        failures = {}
+        last_requested = None
+
+        def run_stage(stage, description, compute):
+            nonlocal last, vertices, faces, last_requested
+            last_requested = stage
+            check_cancel(cancel)
             started = perf_counter()
-            progress("Diagnosing and repairing the native triangle surface")
-            vertices, faces, details = repair(vertices, faces, self.settings.repair_strength, cancel,
-                                               connectivity=self.settings.repair_connectivity,
-                                               denoise=self.settings.repair_denoise)
-            last = self.publish(target, attempt, REPAIRED, (vertices, faces), details,
-                                (), last.id, key, started, cancel)
-            progress(last)
+            progress(description)
+            try:
+                new_points, triangles, details, artifacts = compute()
+                points, triangles, exclusions = usable(new_points, triangles)
+                details = {**exclusions, **details, "previous_stage_failures": dict(failures)}
+                published = self.publish(target, attempt, stage, (points, triangles), details,
+                                         artifacts, last.id, key, started, cancel)
+            except (OSError, ValueError, RuntimeError, MemoryError) as error:
+                check_cancel(cancel)
+                failures[stage] = f"{type(error).__name__}: {error}"
+                progress(f"{stage} failed. Retained {last.metadata['stage']}.")
+            else:
+                last, vertices, faces = published, points, triangles
+                progress(last)
+
+        def repaired():
+            points, triangles, details = repair(vertices, faces, self.settings.repair_strength, cancel,
+                                                connectivity=self.settings.repair_connectivity,
+                                                denoise=self.settings.repair_denoise,
+                                                intersections=self.settings.repair_self_intersections,
+                                                sweeps=self.settings.deformation_sweeps)
+            return points, triangles, details, ()
+
+        if self.settings.repair:
+            run_stage(REPAIRED, "Diagnosing and repairing the native triangle surface", repaired)
         joints, pose_evidence = {}, {}
         if self.settings.anatomy or self.settings.refine:
             progress("Matching independent photographic landmarks to the selected target")
+            pose_started = perf_counter()
             try:
                 joints, pose_evidence = landmarks(source, target.digest, isolation, self.pose_model, cancel)
             except (OSError, ValueError, RuntimeError) as error:
                 check_cancel(cancel)
                 pose_evidence = {"reason": str(error)}
+            pose_evidence["seconds"] = perf_counter() - pose_started
+
+        def anatomical():
+            points, details = reconstruct(vertices, faces, joints, self.settings.grid,
+                                          self.settings.anatomy_strength, cancel, self.settings.deformation_sweeps)
+            return points, faces, {**details, "pose_evidence": pose_evidence}, ()
+
         if self.settings.anatomy:
-            started = perf_counter()
-            progress("Reconstructing regional section contours in native pose")
-            vertices, details = reconstruct(vertices, faces, joints, self.settings.grid,
-                                             self.settings.anatomy_strength, cancel)
-            last = self.publish(target, attempt, ANATOMICAL, (vertices, faces),
-                                {**details, "pose_evidence": pose_evidence}, (),
-                                last.id, key, started, cancel)
-            progress(last)
-        if self.settings.refine:
-            started = perf_counter()
+            run_stage(ANATOMICAL, "Reconstructing regional section contours in native pose", anatomical)
+
+        def refined():
             mask = verified(raw, "subject-mask.png") if "subject-mask.png" in raw.metadata["artifacts"] else None
-            vertices, details, artifacts = refine(vertices, faces, source, mask, isolation, joints,
-                                                   self.provider, self.settings, job, cancel, progress)
-            last = self.publish(target, attempt, REFINED, (vertices, faces),
-                                {**details, "pose_evidence": pose_evidence}, artifacts,
-                                last.id, key, started, cancel)
-            progress(last)
+            points, details, artifacts = refine(vertices, faces, source, mask, isolation, joints,
+                                                self.provider, self.settings, job, cancel, progress)
+            return points, faces, {**details, "pose_evidence": pose_evidence}, artifacts
+
+        if self.settings.refine:
+            run_stage(REFINED, "Preparing photographic evidence", refined)
+        if last_requested in failures:
+            raise RuntimeError(f"{last_requested} failed. {last.metadata['stage']} is still available. "
+                               f"{failures[last_requested]}")
         return last
 
     @staticmethod

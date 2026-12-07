@@ -36,6 +36,7 @@ from .regional_xp.xp_asset_engine import ENGINE_ID as EXPERIMENTAL_XP, LEGACY_ST
 from .thumbnails import thumbnail
 from .xp.backend import LocalPIFuHD
 from .xp.highpoly import ENGINE_ID as HIGHPOLY, HighPolyService
+from .xp.highpoly_canvas import HighPolyCanvas
 from .xp.highpoly_mesh import export as export_highpoly
 from .xp.highpoly_settings import GRIDS, HighPolySettings
 from .xp.service import ENGINE_ID as XP, XPService, export_obj, verified as verified_xp
@@ -505,6 +506,8 @@ class EmpiricalWindow(QMainWindow):
         if self.canvas is not None:
             for key, value in self.canvas.paint_stats.items():
                 self.viewport_profile[key] += value
+            if isinstance(self.canvas, HighPolyCanvas):
+                self.canvas.stop_render()
             self.preview_layout.removeWidget(self.canvas)
             self.canvas.setParent(None)
             self.canvas.deleteLater()
@@ -815,9 +818,17 @@ class EmpiricalWindow(QMainWindow):
 
     def xp_success(self, result):
         started = monotonic()
-        self.refresh_results(result.id)
-        self.state = State.COMPLETED if self.active_result is not None else State.FAILED
-        self.status.setText(f"XP {self.state.value.lower()} · {result.metadata['duration_seconds']:.1f} s")
+        if self.active_result is None or self.active_result.id != result.id:
+            self.refresh_results(result.id)
+        details = result.metadata["diagnostics"]
+        partial = details.get("outcome") == "partial" or bool(details.get("previous_stage_failures"))
+        self.state = (State.FAILED if self.active_result is None else
+                      State.WARNINGS if partial else State.COMPLETED)
+        if result.metadata["request"]["engine"] == HIGHPOLY:
+            message = "partial result" if partial else "available"
+            self.status.setText(f"{result.metadata['stage']} · {message} · {result.metadata['duration_seconds']:.1f} s")
+        else:
+            self.status.setText(f"XP {self.state.value.lower()} · {result.metadata['duration_seconds']:.1f} s")
         self.xp_viewport_seconds = monotonic() - started
         self.execution_label.setText(f"Viewport publication · {self.xp_viewport_seconds:.2f} s")
 
@@ -1203,8 +1214,7 @@ class EmpiricalWindow(QMainWindow):
                                    f"Grid {info['settings']['grid']} · native pose · unknown absolute scale")
         with np.load(verified_xp(result, "preview.npz"), allow_pickle=False) as data:
             vertices, faces = data["vertices"], data["faces"]
-        self.canvas = MeshCanvas({"vertices": vertices}, vertices, vertices, minimum=(220, 190),
-                                 face_indices=faces, cache_frames=True)
+        self.canvas = HighPolyCanvas(vertices, faces)
         self.pose.blockSignals(True)
         self.pose.addItem("Display proxy" if len(faces) != metrics["triangles"] else "Native detail", False)
         if len(faces) != metrics["triangles"]:
@@ -1468,6 +1478,8 @@ class EmpiricalWindow(QMainWindow):
             self.cancel()
             event.ignore()
         else:
+            if isinstance(self.canvas, HighPolyCanvas):
+                self.canvas.stop_render()
             super().closeEvent(event)
 
 

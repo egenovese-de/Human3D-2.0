@@ -75,7 +75,7 @@ def _triangles(values, epsilon):
     return triangles, normals / area_twice[:, None]
 
 
-def triangle_contact_pairs(first, second, *, epsilon=1e-7, self_query=False, vertex_ids=None):
+def triangle_contact_pairs(first, second, *, epsilon=1e-7, self_query=False, vertex_ids=None, checkpoint=None):
     """Yield indexed contacts, counting each pair once in a self-contact query."""
     if not np.isfinite(epsilon) or epsilon <= 0:
         raise ValueError("invalid_collision_epsilon")
@@ -94,6 +94,8 @@ def triangle_contact_pairs(first, second, *, epsilon=1e-7, self_query=False, ver
     batch = 256 if vertex_ids is not None else len(first)
     max_radius = radius_b.max() + np.sqrt(3) * epsilon
     for start in range(0, len(first), batch):
+        if checkpoint is not None:
+            checkpoint()
         stop = min(start + batch, len(first))
         neighborhoods = tree.query_ball_point(center_a[start:stop], radius_a[start:stop] + max_radius)
         for i, nearby in enumerate(neighborhoods, start):

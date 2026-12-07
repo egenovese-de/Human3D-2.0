@@ -6,7 +6,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
 from .backend import check_cancel
-from .highpoly_mesh import BLOCK
+from .highpoly_mesh import BLOCK, stable_step
 
 
 def unit(vectors):
@@ -102,8 +102,9 @@ def displacement_summary(before, after):
             "rms_displacement": float(np.sqrt(np.mean(movement ** 2))) if len(movement) else 0.0}
 
 
-def repair(vertices, faces, strength, cancel, *, connectivity=True, denoise=True):
-    original = np.asarray(vertices, np.float32)
+def repair(vertices, faces, strength, cancel, *, connectivity=True, denoise=True,
+           intersections=False, sweeps=8):
+    original = np.asarray(vertices, np.float64)
     if connectivity:
         faces, zero_area, duplicate = duplicates_and_degenerate(original, faces, cancel)
     else:
@@ -118,9 +119,28 @@ def repair(vertices, faces, strength, cancel, *, connectivity=True, denoise=True
     continuity = np.sqrt(info.feature)
     weight = (0.25 + 0.75 * continuity) * noise * (~info.protected)
     step = residual * weight * strength if denoise else np.zeros(len(original), np.float32)
-    refined = original + step[:, None] * info.normals
-    return refined, faces, {**info.diagnostics, **displacement_summary(original, refined),
+    refined, numerical = stable_step(original, faces, original + step[:, None] * info.normals, cancel, sweeps)
+    if intersections:
+        info.diagnostics["self_intersections"] = self_intersections(refined, faces, cancel)
+    return refined, faces, {**info.diagnostics, **numerical, **displacement_summary(original, refined),
                             "zero_area_faces_removed": zero_area, "duplicate_faces_removed": duplicate,
                             "local_high_curvature_vertices": int(np.count_nonzero(roughness > 0.25)),
                             "holes": "boundary edges retained",
                             "operation": "single local normal-direction correction with crease and boundary weights"}
+
+
+def self_intersections(vertices, faces, cancel):
+    from ..triangle_collision import triangle_contact_pairs
+
+    triangles = vertices[faces]
+    edges = triangles - np.roll(triangles, -1, axis=1)
+    epsilon = float(max(1, np.ptp(vertices, axis=0).max(initial=0))) * 16 * np.finfo(float).eps
+    twice_area = np.linalg.norm(np.cross(edges[:, 0], edges[:, 1]), axis=1)
+    usable = twice_area > epsilon * np.linalg.norm(edges, axis=2).max(axis=1)
+    counts = dict(crossing=0, coplanar_overlap=0, touching=0)
+    tested = triangles[usable]
+    for _, _, kind in triangle_contact_pairs(tested, tested, epsilon=epsilon,
+                                              self_query=True, vertex_ids=faces[usable],
+                                              checkpoint=lambda: check_cancel(cancel)):
+        counts[kind] += 1
+    return {**counts, "skipped_numerically_degenerate_faces": int((~usable).sum())}

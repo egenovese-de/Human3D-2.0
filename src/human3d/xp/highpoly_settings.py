@@ -34,6 +34,8 @@ class HighPolySettings:
     repair: bool = True
     repair_connectivity: bool = True
     repair_denoise: bool = True
+    repair_self_intersections: bool = False
+    deformation_sweeps: int = 8
     anatomy: bool = True
     refine: bool = True
 
@@ -48,6 +50,8 @@ class HighPolySettings:
                 raise ValueError("HighPoly probability and strength settings must lie between 0 and 1.")
         if not math.isfinite(self.padding) or self.padding < 0:
             raise ValueError("HighPoly crop padding must be finite and nonnegative.")
+        if self.deformation_sweeps < 0:
+            raise ValueError("HighPoly deformation_sweeps must be nonnegative.")
         if self.photo_raster < 8 or not 1 <= self.normal_fov < 180:
             raise ValueError("HighPoly photograph raster or normal-model field of view is invalid.")
         if not 0 < self.photo_solver_tolerance < 1:

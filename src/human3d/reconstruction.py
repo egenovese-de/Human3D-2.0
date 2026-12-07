@@ -387,9 +387,11 @@ class ReconstructionService:
             with ZipFile(temporary, "w", ZIP_DEFLATED) as archive:
                 archive.writestr("diagnostics.json", json.dumps(metadata, indent=2))
                 summary = [f"# Reconstruction {result.id}", "", f"Status — {metadata['status']}",
-                           f"Engine — {diagnostics['executed_engine']}", "",
-                           *[f"- {step['stage']} — {step['outcome']}" for step in diagnostics["stages"]],
-                           "", *[f"- {warning}" for warning in diagnostics["warnings"]]]
+                           f"Engine — {diagnostics.get('executed_engine', metadata['request']['engine'])}", "",
+                           *[f"- {step['stage']} — {step['outcome']}" for step in diagnostics.get("stages", ())],
+                           "", *[f"- {warning}" for warning in diagnostics.get("warnings", ())]]
+                if "stage" in metadata:
+                    summary.extend((metadata["stage"], f"Stage outcome — {diagnostics.get('outcome', 'complete')}"))
                 if metadata["error"]:
                     summary.extend(("", metadata["error"]))
                 archive.writestr("summary.md", "\n".join(summary) + "\n")
@@ -397,7 +399,7 @@ class ReconstructionService:
                 trace = metadata.get("traceback") or (partial.get("traceback") if isinstance(partial, dict) else None)
                 if trace:
                     archive.writestr("traceback.txt", trace)
-                if metadata["request"]["engine"] in ("regional-xp", "experimental-xp"):
+                if metadata["request"]["engine"] in ("regional-xp", "experimental-xp", "highpoly"):
                     for name, record in metadata["artifacts"].items():
                         path = result.file(name)
                         if sha_file(path) != record["sha256"]:

@@ -83,3 +83,41 @@ def export(result, destination):
         with path.open("rb+") as stream:
             os.fsync(stream.fileno())
         os.replace(path, destination)
+
+
+def stable_step(vertices, faces, proposed, cancel, sweeps):
+    """Damp differential steps near triangles that would reverse orientation."""
+    from .backend import check_cancel
+
+    points = np.asarray(vertices, dtype=np.float64)
+    delta = np.asarray(proposed, dtype=np.float64) - points
+    amount = np.ones(len(points), np.float64)
+
+    def inversions():
+        changed = np.zeros(len(points), bool)
+        count = 0
+        updated = points + amount[:, None] * delta
+        for start in range(0, len(faces), BLOCK):
+            check_cancel(cancel)
+            selected = faces[start:start + BLOCK]
+            a, b = points[selected], updated[selected]
+            normal_a = np.cross(a[:, 1] - a[:, 0], a[:, 2] - a[:, 0])
+            normal_b = np.cross(b[:, 1] - b[:, 0], b[:, 2] - b[:, 0])
+            flipped = (np.einsum("ij,ij->i", normal_a, normal_b) <= 0) & np.any(normal_a != 0, axis=1)
+            changed[selected[flipped]] = True
+            count += int(np.count_nonzero(flipped))
+        return updated, changed, count
+
+    original_count = None
+    iterations = 0
+    for _ in range(sweeps + 1):
+        updated, affected, count = inversions()
+        if original_count is None:
+            original_count = count
+        if not count or iterations == sweeps:
+            break
+        amount[affected] *= 0.5
+        iterations += 1
+    return updated, {"proposed_face_orientation_reversals": original_count,
+                     "remaining_face_orientation_reversals": count, "step_damping_iterations": iterations,
+                     "locally_damped_vertices": int(np.count_nonzero(amount < 1))}

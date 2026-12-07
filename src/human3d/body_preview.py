@@ -132,7 +132,9 @@ class MeshCanvas(QWidget):
         last_color = None
         shell_color = QColor("#546f9d")
         body_count = len(layers[0][0])
-        for ordinal in order:
+        for progress, ordinal in enumerate(order):
+            if progress % 2048 == 0 and getattr(self, "stop", None) is not None and self.stop.is_set():
+                return
             ordinal = int(ordinal)
             layer, index = (0, ordinal) if ordinal < body_count else (1, ordinal - body_count)
             if not wireframe:

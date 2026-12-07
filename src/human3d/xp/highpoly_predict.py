@@ -14,6 +14,13 @@ DEPTH_SHA = "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c"
 NORMAL_SHA = "629472c66ea9ec83bab6ba7c957ad7d983bb9c91063a54ad74ff5b8229cbf22f"
 DEPTH_REV = "4472b7362082"
 NORMAL_REV = "ef0c2afa32b4dd19cb8ca4567c652802cd92591c"
+NORMAL_SOURCE_HASHES = {
+    "models/dsine/v02.py": "14e99e2769c63b209ddf9a25096f2481a08a81c0196f2a8a8bac80454e125ffb",
+    "models/dsine/submodules.py": "44eafd61b1488125730d2e228188f5022038b3d5c55cdff7d5bb226c1c57240d",
+    "models/conv_encoder_decoder/__init__.py": "89f87247d1f4aedaf595b09087ae887eac3f53bca09a846d6b25d27195e84a87",
+    "models/conv_encoder_decoder/submodules.py": "1d174f519d805026a28f2e36331fd674bab63d6b1a18e639f1e3249693ba6c7d",
+    "utils/rotation.py": "c2b012204fd1f1efa04d2a9b04a55634fa53a35a8e811df2dc680df7799d3c94",
+}
 MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 STD = np.array([0.229, 0.224, 0.225], np.float32)
 
@@ -46,6 +53,10 @@ def normal(frame, weight, source, threads, fov):
     if threads:
         torch.set_num_threads(threads)
     torch.set_num_interop_threads(1)
+    for filename, digest in NORMAL_SOURCE_HASHES.items():
+        with (source / filename).open("rb") as stream:
+            if file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError(f"Unexpected DSINE source digest: {filename}")
     sys.path.insert(0, str(source.resolve()))
     from models.dsine import v02
 

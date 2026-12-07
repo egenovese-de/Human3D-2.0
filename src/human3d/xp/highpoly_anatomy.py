@@ -4,6 +4,7 @@ from scipy.ndimage import gaussian_filter, map_coordinates
 from scipy.spatial import cKDTree
 
 from .backend import check_cancel
+from .highpoly_mesh import stable_step
 from .highpoly_repair import displacement_summary, surface, unit
 
 
@@ -131,13 +132,13 @@ def sectional_residual(vertices, axis, spacing):
     return candidates, residual, radial, influence * confidence, int(np.count_nonzero(weight))
 
 
-def reconstruct(vertices, faces, joints, grid, strength, cancel):
+def reconstruct(vertices, faces, joints, grid, strength, cancel, sweeps=8):
     axes, references = segment_axes(vertices, joints)
     if not axes:
         return vertices, {"outcome": "partial", "reason": "Insufficient matched photographic axes",
                           "landmark_references": references}
     graph = surface(vertices, faces, cancel)
-    points = np.asarray(vertices, np.float32)
+    points = np.asarray(vertices, np.float64)
     total = np.zeros_like(points)
     weights = np.zeros(len(points), np.float32)
     regions = {}
@@ -148,17 +149,18 @@ def reconstruct(vertices, faces, joints, grid, strength, cancel):
         check_cancel(cancel)
         indices, residual, radial, weight, bins = sectional_residual(points, axis, spacing)
         projection = np.sum(radial * graph.normals[indices], axis=1)
-        weight *= graph.feature[indices] * (~graph.protected[indices]) * abs(projection)
-        step = residual * projection * weight
-        total[indices] += step[:, None] * graph.normals[indices]
+        weight *= (~graph.protected[indices]) * (0.5 + 0.5 * abs(projection))
+        total[indices] += (residual * weight)[:, None] * radial
         weights[indices] += weight
         regions[name] = {"supported_vertices": int(np.count_nonzero(weight)), "occupied_profile_bins": bins,
                          "axis_xyz": [axis[0].tolist(), axis[1].tolist()], "axis_confidence": axis[3],
                          "mean_abs_contour_residual": float(np.mean(abs(residual))) if len(residual) else None}
     total /= np.maximum(1, weights[:, None])
     # Blend section transitions and preserve boundary/junction positions.
-    delta = (0.75 * total + 0.25 * graph.mean(total)) * (~graph.protected[:, None])
-    step = points + strength * delta
-    return step, {"outcome": "complete" if np.any(weights) else "partial",
+    delta = total
+    for _ in range(3):
+        delta = (0.6 * delta + 0.4 * graph.mean(delta)) * (~graph.protected[:, None])
+    step, numerical = stable_step(points, faces, points + strength * delta, cancel, sweeps)
+    return step, {**numerical, "outcome": "complete" if np.any(weights) else "partial",
                   "landmark_references": references, "regions": regions, "section_spacing": spacing,
                   **displacement_summary(points, step)}
