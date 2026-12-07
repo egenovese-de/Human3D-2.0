@@ -35,7 +35,7 @@ from .regional_xp.desktop_engine import ENGINE_ID as REGIONAL_XP, RegionalXPEngi
 from .regional_xp.xp_asset_engine import ENGINE_ID as EXPERIMENTAL_XP, LEGACY_STAGE_NAMES as XP_ASSET_LEGACY_STAGES
 from .thumbnails import thumbnail
 from .xp.backend import LocalPIFuHD
-from .xp.highpoly import ENGINE_ID as HIGHPOLY, HighPolyService
+from .xp.highpoly import ENGINE_ID as HIGHPOLY, RAW as RAW_HIGHPOLY, HighPolyService
 from .xp.highpoly_canvas import HighPolyCanvas
 from .xp.highpoly_mesh import export as export_highpoly
 from .xp.highpoly_settings import GRIDS, HighPolySettings
@@ -722,7 +722,8 @@ class EmpiricalWindow(QMainWindow):
         xp_asset = self.actions["Generate HighPoly"]
         xp_asset.setEnabled(ready and writable and self.highpoly_service is not None
                             and self.photos.currentItem() is not None
-                            and (xp_issue is None or bool(self.highpoly_service.results())))
+                            and (xp_issue is None or any(result.metadata["stage"] == RAW_HIGHPOLY
+                                                         for result in self.highpoly_service.results())))
         xp_asset.setToolTip("Generate staged HighPoly geometry from the selected photograph."
                             if xp_asset.isEnabled() else "Requires a selected photograph and the local XP runtime.")
         postxp = self.actions["Experimental postXP"]
