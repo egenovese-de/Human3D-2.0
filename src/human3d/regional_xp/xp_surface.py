@@ -21,15 +21,3 @@ def clean_surface(vertices, faces):
         for factor in (.45, -.47):
             current += factor * (average @ current - current)
     return current, faces
-
-
-def quadrangulate(vertices, faces):
-    """Split each triangle into three quads without moving the cleaned surface."""
-    corners = faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
-    edges, inverse = np.unique(np.sort(corners, axis=1), axis=0, return_inverse=True)
-    midpoints = inverse.reshape(-1, 3) + len(vertices)
-    centers = np.arange(len(faces)) + len(vertices) + len(edges)
-    quads = np.stack((faces, midpoints, np.broadcast_to(centers[:, None], faces.shape),
-                      np.roll(midpoints, 1, axis=1)), axis=-1).reshape(-1, 4)
-    points = np.vstack((vertices, vertices[edges].mean(axis=1), vertices[faces].mean(axis=1)))
-    return points, quads

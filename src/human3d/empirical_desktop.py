@@ -31,13 +31,13 @@ from .session import Session
 from .runtime_feedback import State, inspect_runtime, result_matches, writable_project, ResourceSampler, explain_failure, processing_activity
 from .hybrid.engine import ENGINE_ID as HYBRID, HybridEngine, compatible as compatible_xp
 from .regional_xp.desktop_engine import ENGINE_ID as REGIONAL_XP, RegionalXPEngine
-from .regional_xp.xp_asset_engine import ENGINE_ID as EXPERIMENTAL_XP, STAGE_NAMES as XP_ASSET_STAGES, ExperimentalXPEngine
+from .regional_xp.xp_asset_engine import ENGINE_ID as EXPERIMENTAL_XP, LEGACY_STAGE_NAMES as XP_ASSET_LEGACY_STAGES, ExperimentalXPEngine
 from .thumbnails import thumbnail
 from .xp.backend import LocalPIFuHD
 from .xp.service import ENGINE_ID as XP, XPService, export_obj, verified as verified_xp
 
 
-ENGINE_NAMES = {EXPERIMENTAL_XP: "Experimental XP · Direct quad mesh and rig", REGIONAL_XP: "Experimental · M8-R sparse XP transfer", HYBRID: "Hybrid · XP volumetric transfer", BASELINE: "Engine A · M6 Baseline", "geometry": "Engine B · Geometry-driven experimental"}
+ENGINE_NAMES = {EXPERIMENTAL_XP: "Experimental XP · Procedural surface and rig", REGIONAL_XP: "Experimental · M8-R sparse XP transfer", HYBRID: "Hybrid · XP volumetric transfer", BASELINE: "Engine A · M6 Baseline", "geometry": "Engine B · Geometry-driven experimental"}
 
 
 class Worker(QThread):
@@ -707,7 +707,7 @@ class EmpiricalWindow(QMainWindow):
         xp_asset = self.actions["Generate Experimental XP"]
         xp_asset.setEnabled(ready and writable and EXPERIMENTAL_XP in self.engines
                             and self.photos.currentItem() is not None and (xp_issue is None or hybrid_cached))
-        xp_asset.setToolTip("Clean, quadrangulate and rig the selected photo’s XP mesh."
+        xp_asset.setToolTip("Build and rig a procedural surface from the selected photo’s XP geometry."
                             if xp_asset.isEnabled() else "Requires a selected photo and a local XP runtime or compatible cached result.")
         busy_worker = self.worker or self.runtime_worker or self.xp_worker
         self.actions["Cancel"].setEnabled(busy_worker is not None and not busy_worker.cancel.is_set())
@@ -1162,7 +1162,8 @@ class EmpiricalWindow(QMainWindow):
             raise ValueError("The stored XP stages failed their integrity check.")
         with np.load(path, allow_pickle=False) as preview:
             stages = [(name, preview[f"vertices_{i}"], preview[f"faces_{i}"])
-                      for i, name in enumerate(XP_ASSET_STAGES) if f"vertices_{i}" in preview]
+                      for i, name in enumerate(preview.get("stage_names", XP_ASSET_LEGACY_STAGES))
+                      if f"vertices_{i}" in preview]
             self.xp_rig_segments = preview.get("rig_segments")
         final, vertices, faces = stages[-1]
         self.hybrid_stages = {name: (points, indices) for name, points, indices in stages}
@@ -1228,7 +1229,7 @@ class EmpiricalWindow(QMainWindow):
                 else:
                     self.canvas.vertices, self.canvas.faces = self.hybrid_normal
                 self.update_actions()
-            self.canvas.skeleton = self.xp_rig_segments if view is False else None
+            self.canvas.skeleton = self.xp_rig_segments if view is False or view == "Anatomical Sections" else None
             self.canvas.set_posed(view is True)
 
     def set_orbit(self, index):

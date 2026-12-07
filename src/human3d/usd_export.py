@@ -118,9 +118,9 @@ def _bind_mesh(stage, path, vertices, faces, texcoords, skin, joint_indices, ske
     return mesh
 
 
-def export_xp_surface(destination, vertices, quads, *, bones=None, segments=None, skin=None):
+def export_xp_surface(destination, vertices, polygons, *, bones=None, segments=None, skin=None):
     """Export direct XP geometry in native pose, with an optional new skin binding."""
-    faces = [[(int(index), None) for index in quad] for quad in quads]
+    faces = [[(int(index), None) for index in dict.fromkeys(polygon)] for polygon in polygons]
     stage = Usd.Stage.CreateNew(str(destination))
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
     # XP uses normalized crop-relative coordinates and has no physical scale.

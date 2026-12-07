@@ -94,6 +94,18 @@ class MeshCanvas(QWidget):
         ratio = 0.88 * self.zoom * min(self.width() / max(high[0] - low[0], .001),
                                       self.height() / max(high[1] - low[1], .001))
         center = (low + high) / 2
+        if self.faces.shape[1] == 2:
+            offset = np.array([self.width() / 2 + self.pan.x(), self.height() / 2 + self.pan.y()])
+            contours = (projected[self.faces, :2] - center) * [ratio, -ratio] + offset
+            painter.setPen(QPen(QColor("#9fe4f1"), 1))
+            for start, end in contours:
+                painter.drawLine(QPointF(*start), QPointF(*end))
+            if self.skeleton is not None:
+                skel = project(self.skeleton.reshape(-1, 3))[:, :2].reshape(-1, 2, 2)
+                painter.setPen(QPen(QColor("#f9bb70"), 2))
+                for start, end in (skel - center) * [ratio, -ratio] + offset:
+                    painter.drawLine(QPointF(*start), QPointF(*end))
+            return
         polygons = projected[self.faces]
         depths = polygons[:, :, 2].mean(axis=1)
         normals = np.cross(polygons[:, 1] - polygons[:, 0], polygons[:, 2] - polygons[:, 0])

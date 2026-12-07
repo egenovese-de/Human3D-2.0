@@ -101,7 +101,7 @@ def body_segments(points, surface):
     return segments
 
 
-def bind_weights(vertices, quads, segments):
+def bind_weights(vertices, polygons, segments):
     """Compute body weights on the new quad connectivity and diffuse locally."""
     names = tuple(segments)
     distances = []
@@ -112,8 +112,8 @@ def bind_weights(vertices, quads, segments):
         offsets = delta - np.asarray(fraction)[..., None] * axis
         distances.append(np.einsum("ij,ij->i", offsets, offsets))
     distance = np.stack(distances, axis=1)
-    edges = np.sort(quads[:, [0, 1, 1, 2, 2, 3, 3, 0]].reshape(-1, 2), axis=1)
-    a, b = np.unique(edges, axis=0).T
+    edges = np.sort(np.stack((polygons, np.roll(polygons, -1, axis=1)), axis=-1).reshape(-1, 2), axis=1)
+    a, b = np.unique(edges[edges[:, 0] != edges[:, 1]], axis=0).T
     lengths = np.linalg.norm(vertices[a] - vertices[b], axis=1)
     scale = np.median(lengths)
     # Closest segments initialize the body regions. Mesh diffusion smooths the
