@@ -23,6 +23,7 @@ from human3d.xp.highpoly import HighPolyService, PRE_ISOVALUE_SAMPLER, PRE_RUNTI
 from human3d.xp.highpoly_field import evaluate
 from human3d.xp.pifuhd import timed
 from human3d.xp.postxp_replace import boundary_edges, stitch_boundaries
+from human3d.xp.postxp_trim import clip_and_replace
 from human3d.xp.postxp_views import AXES, View
 
 
@@ -199,6 +200,42 @@ class SuperMeshDesktopTests(unittest.TestCase):
             self.assertIn(tuple(reversed(edge)), edges)
             self.assertNotIn(tuple(edge), edges)
         self.assertFalse(np.isin(seam, [5, 6]).any())
+
+    def test_clip_preserves_outside_triangles_and_the_posterior_sheet(self):
+        def positions(xy, z):
+            uv = (np.array(xy) + .5) / 4 - 1
+            return np.column_stack((uv[:, 0], -uv[:, 1], np.broadcast_to(z, len(uv))))
+
+        front = positions([[1, 1.2], [5, 1.2], [1, 5.2], [5, 5.2]], .4)
+        back = front.copy()
+        back[:, 2] = -.4
+        points = np.concatenate((front, back))
+        faces = np.array([[0, 2, 3], [0, 3, 1], [4, 7, 6], [4, 5, 7]])
+        chart = positions([[2, 2], [3, 2], [2, 3], [3, 3]], [.2, .6, .2, .6])
+        chart_faces = np.array([[0, 2, 3], [0, 3, 1]])
+        result = clip_and_replace(points, faces, points, chart, chart, chart_faces,
+                                  np.ones(len(faces), bool), np.full((8, 8), .4),
+                                  np.full((8, 8), -.4), Event())
+
+        self.assertIsNotNone(result)
+        np.testing.assert_array_equal(result.affected, [True, True, False, False])
+        self.assertFalse(result.removed.any())
+        self.assertEqual(result.unmatched, 0)
+        self.assertGreater(result.transitions, 0)
+        retained = result.faces[:len(result.owners)]
+        np.testing.assert_array_equal(retained[result.owners >= 2], faces[2:])
+        exterior = result.vertices[retained[result.owners < 2], :2]
+        area = sum(abs(np.linalg.det(t[1:] - t[0])) / 2 for t in exterior)
+        self.assertAlmostEqual(area, 15 / 16)
+        np.testing.assert_array_equal(result.vertices[len(points):len(points) + len(chart)], chart)
+        edges = boundary_edges(result.faces)
+        exterior = result.vertices[edges, :2]
+        bounds = [front[:, :2].min(axis=0), front[:, :2].max(axis=0)]
+        self.assertTrue(np.logical_or.reduce([np.isclose(exterior, bound).all(axis=1)
+                                              for bound in bounds]).any(axis=1).all())
+        all_edges = np.concatenate((result.faces[:, [0, 1]], result.faces[:, [1, 2]], result.faces[:, [2, 0]]))
+        _, incidence = np.unique(np.sort(all_edges, axis=1), axis=0, return_counts=True)
+        self.assertEqual(incidence.max(), 2)
 
     def test_native_sampling_timing_forwards_configured_isovalue(self):
         def query(points):

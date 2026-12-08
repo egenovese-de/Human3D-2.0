@@ -16,7 +16,8 @@ from .highpoly_photo import project, rasterize
 from .postxp import LABELS, PostXPSettings, compact
 from .postxp_evidence import cached, normal_evidence
 from .postxp_fusion import observe, pixel_depth_range
-from .postxp_replace import footprint, layers, replace_surface, solve_chart
+from .postxp_replace import layers, solve_chart
+from .postxp_trim import clip_and_replace
 from .postxp_views import REGIONS, UNASSIGNED, label_points, register, segments, view_evidence, view_identity
 from .service import verified
 
@@ -186,30 +187,36 @@ class _Attempt:
         use = placed[triangles].all(axis=1)
         if not use.any():
             return
-        patch_field = np.full(field.shape, np.nan, np.float32)
-        used = yx[np.unique(triangles[use])]
-        patch_field[used[:,1],used[:,0]] = field[used[:,1],used[:,0]]
-        chosen = footprint(camera_vertices, self.faces, front, behind, patch_field, candidate, self.cancel)
-        if not chosen.any():
+        self.progress(f"Clipping and joining native shell · {details['region']} · {details['source_photo']}")
+        result = clip_and_replace(self.vertices, self.faces, camera_vertices, aligned, points,
+                                  triangles[use], candidate, front, behind, self.cancel)
+        if result is None:
             self.warnings[artifact] = "Independent chart retained separately. No corresponding visible shell cut."
             return
-        self.progress(f"Trimming native shell and stitching {details['region']} · {details['source_photo']}")
-        native_ids = self.native_ids[chosen]
-        points, faces, tags, unmatched = replace_surface(self.vertices, self.faces, aligned,
-                                                        triangles[use], chosen, self.cancel,
-                                                        camera_vertices=camera_vertices, chart_vertices=points,
-                                                        supported=np.isfinite(front) | np.isfinite(patch_field))
         group = len(self.group_info)
+        native_ids = self.native_ids[result.affected]
         self.groups[native_ids] = group
-        self.vertices,self.faces = points,faces
-        self.native_ids = np.concatenate((self.native_ids[~chosen], np.full(np.count_nonzero(tags), -1)))
-        self.face_sources = np.concatenate((self.face_sources[~chosen], np.where(tags[tags != 0] == 1, group, -2)))
-        self.reference_use[side] += int(chosen.sum())
+        self.vertices, self.faces = result.vertices, result.faces
+        parents = result.owners
+        inherited = self.face_kind[parents].copy()
+        inherited[result.clipped & (self.native_ids[parents] >= 0)] = 1
+        self.native_ids = np.concatenate((self.native_ids[parents],
+                                          np.full(result.chart_faces + result.transitions, -1)))
+        self.face_sources = np.concatenate((self.face_sources[parents], np.full(result.chart_faces, group),
+                                            np.full(result.transitions, -2)))
+        edits = self.face_edit_source[parents].copy()
+        edits[result.clipped] = group
+        self.face_edit_source = np.concatenate((edits, np.full(result.chart_faces + result.transitions, group)))
+        self.face_kind = np.concatenate((inherited, np.repeat([2, 3], [result.chart_faces, result.transitions])))
+        self.reference_use[side] += int(result.affected.sum())
         self.group_info.append({**details, "source": details["source_photo_sha256"], "surface_artifact": artifact,
-                                "native_faces_removed": int(chosen.sum()), "independent_faces": int((tags == 1).sum()),
-                                "transition_faces": int((tags == 2).sum()), "unmatched_boundary_edges": unmatched})
-        if unmatched:
-            self.warnings[artifact] = f"{unmatched} cut/chart boundary edges remain open without local correspondence."
+                                "native_faces_removed": int(result.removed.sum()),
+                                "native_faces_partially_clipped": int((result.affected & ~result.removed).sum()),
+                                "retained_native_fragments": int((result.clipped & (self.native_ids[:len(parents)] >= 0)).sum()),
+                                "independent_faces": result.chart_faces, "transition_faces": result.transitions,
+                                "unmatched_boundary_edges": result.unmatched})
+        if result.unmatched:
+            self.warnings[artifact] = f"{result.unmatched} cut/chart boundary edges remain open without geometric correspondence."
 
     def layer_maps(self, vertices, faces, size, identity):
         key = [size, identity, self.layer_revision]
@@ -225,6 +232,8 @@ class _Attempt:
         self.vertices,self.faces = raw_points,raw_faces
         self.native_ids = np.arange(len(raw_faces))
         self.face_sources = np.full(len(raw_faces),-1)
+        self.face_kind = np.zeros(len(raw_faces), np.uint8)
+        self.face_edit_source = np.full(len(raw_faces), -1)
         self.groups = np.full(len(raw_faces),-1)
         self.group_info = []
         identity = [raw.metadata["artifacts"][name]["sha256"] for name in ("vertices.npy","faces.npy")]
@@ -324,7 +333,9 @@ class _Attempt:
             provenance = folder / "postxp-face-provenance.npz"
             np.savez_compressed(provenance,native_region=labels,native_observation=observation,
                                 replacement_source=self.groups,final_face_source=self.face_sources,
-                                final_native_face=self.native_ids)
+                                final_native_face=self.native_ids, final_face_kind=self.face_kind.astype(np.uint8),
+                                final_face_edit_source=self.face_edit_source,
+                                final_face_kind_labels=np.array(["native", "clipped_native", "independent", "transition"]))
             used, reindex = np.unique(self.faces,return_inverse=True)
             mesh = self.vertices[used], reindex.reshape(self.faces.shape)
             return self.publish(stage,mesh,dict(experimental_method="postXP",architecture="C",
