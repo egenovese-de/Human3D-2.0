@@ -37,13 +37,14 @@ from .regional_xp.desktop_engine import ENGINE_ID as REGIONAL_XP
 from .regional_xp.xp_asset_engine import ENGINE_ID as EXPERIMENTAL_XP, LEGACY_STAGE_NAMES as XP_ASSET_LEGACY_STAGES
 from .thumbnails import thumbnail
 from .xp.backend import LocalPIFuHD
-from .xp.highpoly import ENGINE_ID as HIGHPOLY, RAW as RAW_HIGHPOLY, HighPolyService
+from .xp.highpoly import ENGINE_ID as HIGHPOLY, HighPolyService
 from .xp.highpoly_canvas import HighPolyCanvas
 from .xp.highpoly_mesh import export as export_highpoly
 from .xp.highpoly_settings import GRIDS, HighPolySettings
 from .xp.postxp import PostXPSettings
 from .xp.postxp_controls import edit_highpoly, edit_postxp
 from .xp.postxp_supermesh import PostXPService
+from .xp.postxp_mu import ACTION as POSTXP_MU, PostXPMUService
 from .xp.service import ENGINE_ID as XP, XPService, export_obj, verified as verified_xp
 
 
@@ -209,7 +210,7 @@ class EmpiricalWindow(QMainWindow):
         actions = [
             ("New Project", self.new_project), ("Open Project", self.open_project),
             ("Import Photos", self.import_dialog),
-            ("Generate HighPoly", self.generate_highpoly), ("Experimental postXP", self.generate_postxp),
+            (POSTXP_MU, self.generate_postxp_mu),
             ("Cancel", self.cancel), ("Export 3D", self.export_dialog),
         ]
         self.actions = {}
@@ -217,8 +218,7 @@ class EmpiricalWindow(QMainWindow):
             "New Project": QStyle.StandardPixmap.SP_FileIcon,
             "Open Project": QStyle.StandardPixmap.SP_DialogOpenButton,
             "Import Photos": QStyle.StandardPixmap.SP_FileDialogDetailedView,
-            "Generate HighPoly": QStyle.StandardPixmap.SP_MediaPlay,
-            "Experimental postXP": QStyle.StandardPixmap.SP_MediaPlay,
+            POSTXP_MU: QStyle.StandardPixmap.SP_MediaPlay,
             "Cancel": QStyle.StandardPixmap.SP_MediaStop,
             "Export 3D": QStyle.StandardPixmap.SP_DialogSaveButton,
         }
@@ -227,7 +227,7 @@ class EmpiricalWindow(QMainWindow):
             action = toolbar.addAction(self.style().standardIcon(icons[text]), text)
             action.triggered.connect(handler)
             self.actions[text] = action
-        primary = toolbar.widgetForAction(self.actions["Experimental postXP"])
+        primary = toolbar.widgetForAction(self.actions[POSTXP_MU])
         primary.setObjectName("generatePostXP")
         primary.setStyleSheet(
             "QToolButton#generatePostXP:enabled {background:#1769ad;color:white;padding:6px 9px;border-radius:3px;}"
@@ -668,7 +668,7 @@ class EmpiricalWindow(QMainWindow):
         photo_id = current.data(Qt.ItemDataRole.UserRole)
         self.guard(lambda: self.service.session.select_target(photo_id))
         self.refresh_photos()
-        self.status.setText("Target selected. Choose HighPoly or Experimental postXP.")
+        self.status.setText("Target selected. Choose Experimental postXP_MU.")
 
     def remove_photo(self):
         item = self.photos.currentItem()
@@ -712,17 +712,10 @@ class EmpiricalWindow(QMainWindow):
             self.actions[text].setEnabled(ready)
         self.xp_label.setText(f"XP · {self.xp_backend.label}" + (" · Setup required" if xp_issue else " · Ready"))
         self.xp_label.setToolTip(xp_issue or "HighPoly uses the selected photograph. postXP can use supporting photos.")
-        xp_asset = self.actions["Generate HighPoly"]
-        xp_asset.setEnabled(ready and writable and self.highpoly_service is not None
-                            and self.photos.currentItem() is not None
-                            and (xp_issue is None or any(result.metadata["stage"] == RAW_HIGHPOLY
-                                                         for result in self.highpoly_service.results())))
-        xp_asset.setToolTip("Generate staged HighPoly geometry from the selected photograph."
-                            if xp_asset.isEnabled() else "Requires a selected photograph and the local XP runtime.")
-        postxp = self.actions["Experimental postXP"]
+        postxp = self.actions[POSTXP_MU]
         postxp.setEnabled(ready and writable and self.highpoly_service is not None
                           and self.photos.currentItem() is not None)
-        postxp.setToolTip("Reconstruct and fuse regional surfaces in the selected target pose.")
+        postxp.setToolTip("Transfer photographic surfaces to a continuous anatomical mesh in the target pose.")
         self.postxp_options.setEnabled(ready)
         self.highpoly_grid.setEnabled(ready)
         self.highpoly_options.setEnabled(ready)
@@ -781,12 +774,13 @@ class EmpiricalWindow(QMainWindow):
             return
         self.execution_label.clear()
         postxp = isinstance(service, PostXPService)
+        name = POSTXP_MU if isinstance(service, PostXPMUService) else "Experimental postXP"
         if postxp:
             service = replace(service, supporting=tuple(photo for photo in photos.photos if photo.id != target.id))
         self.xp_started = monotonic()
         self.xp_steps.clear()
         self.resource_sampler.reset()
-        self.progress_heading.setText("Experimental postXP" if postxp else "XP reconstruction progress")
+        self.progress_heading.setText(name if postxp else "XP reconstruction progress")
         self.progress_detail.setText(f"Preparing {target.name}")
         self.overall_progress.setRange(0, 0)
         self.stage_progress.hide()
@@ -799,7 +793,7 @@ class EmpiricalWindow(QMainWindow):
         self.xp_worker.successful.connect(self.xp_success)
         self.xp_worker.unsuccessful.connect(self.xp_failure)
         self.xp_worker.finished.connect(self.xp_finished)
-        self.status.setText("Running Experimental postXP…" if postxp else f"Running XP · {self.xp_backend.label}…")
+        self.status.setText(f"Running {name}…" if postxp else f"Running XP · {self.xp_backend.label}…")
         self.state_label.setText(self.state.value)
         self.update_actions()
         self.xp_worker.start()
@@ -844,7 +838,9 @@ class EmpiricalWindow(QMainWindow):
         kind, message, traceback = failure
         cancelled = kind == "Cancelled"
         self.state = State.CANCELLED if cancelled else State.FAILED
-        name = "Experimental postXP" if isinstance(self.xp_worker.service, PostXPService) else "XP"
+        service = self.xp_worker.service
+        name = POSTXP_MU if isinstance(service, PostXPMUService) else (
+            "Experimental postXP" if isinstance(service, PostXPService) else "XP")
         summary = (message.splitlines() or [kind])[0]
         self.status.setText(f"{name} cancelled." if cancelled else f"{name} failed. {summary[:240]}")
         self.diagnostics.appendPlainText(traceback)
@@ -883,19 +879,13 @@ class EmpiricalWindow(QMainWindow):
                 self.settings.setValue("postxp/options", json.dumps(asdict(options)))
         self.guard(configure)
 
-    def generate_postxp(self):
-        if self.actions["Experimental postXP"].isEnabled():
+    def generate_postxp_mu(self):
+        if self.actions[POSTXP_MU].isEnabled():
             def start():
                 options = self.postxp_configuration()
                 highpoly = replace(self.highpoly_service, settings=self.highpoly_configuration())
-                self.start_xp_worker(PostXPService(highpoly, options))
-            self.guard(start)
-
-    def generate_highpoly(self):
-        if self.actions["Generate HighPoly"].isEnabled():
-            def start():
-                options = self.highpoly_configuration()
-                self.start_xp_worker(replace(self.highpoly_service, settings=options))
+                assets = self.runtime_assets or (Path(self.runtime_root or Path.cwd()) / "local-data" / "m7-runtime")
+                self.start_xp_worker(PostXPMUService(highpoly, options, makehuman=assets / "makehuman"))
             self.guard(start)
 
     def highpoly_configuration(self, text=None):
@@ -1177,7 +1167,7 @@ class EmpiricalWindow(QMainWindow):
         self.retire_canvas()
         self.placeholder.setText("No reconstruction selected.")
         self.result_label.setText("No valid reconstruction selected")
-        self.summary_label.setText("Import a photo and select HighPoly or Experimental postXP.")
+        self.summary_label.setText("Import a photo and select Experimental postXP_MU.")
         self.placeholder.show()
         self.pose.clear()
         self.layers.hide()

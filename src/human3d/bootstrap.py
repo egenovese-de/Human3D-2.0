@@ -114,13 +114,19 @@ def _morph_targets(assets: dict[str, bytes], vertex_count: int) -> dict:
     return targets
 
 
-def freeze_neutral(directory: Path, artifact_directory: Path, *, with_morphs: bool = False) -> str:
+def load_neutral(directory: Path) -> dict:
+    """Load the pinned surface and internal pose weights without changing a project."""
     assets = _verified_assets(directory, ASSETS)
     mesh = _mesh(assets["base.obj"].decode("utf-8"))
     rig = _rig(json.loads(assets["default.mhskel"]),
                json.loads(assets["default_weights.mhw"]), mesh["vertices"])
-    payload = {"schema_version": 1, "kind": "frozen_body", "source_asset_digests": ASSETS,
-               "algorithm_version": "makehuman-neutral-v1", "mesh": mesh, "rig": rig}
+    return {"schema_version": 1, "kind": "frozen_body", "source_asset_digests": ASSETS,
+            "algorithm_version": "makehuman-neutral-v1", "mesh": mesh, "rig": rig}
+
+
+def freeze_neutral(directory: Path, artifact_directory: Path, *, with_morphs: bool = False) -> str:
+    payload = load_neutral(directory)
+    mesh = payload["mesh"]
     if with_morphs:
         expected = MORPH_ASSETS
         if any((directory / name).exists() for name in TORSO_ASSETS):

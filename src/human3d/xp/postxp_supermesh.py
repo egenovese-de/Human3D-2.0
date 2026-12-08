@@ -224,6 +224,9 @@ class _Attempt:
                          lambda: dict(zip(("front","behind"), layers(vertices,faces,size,self.cancel))), self.cancel)
         return data["front"],data["behind"]
 
+    def support_registration(self, region, target, support):
+        return register(region, target, support)
+
     def run(self):
         self.highpoly.results_directory.mkdir(exist_ok=True)
         self.progress(f"Resolving Raw HighPoly · {self.target.name}")
@@ -298,7 +301,7 @@ class _Attempt:
                     candidate[retained] = (observation[self.native_ids[retained]] < 2) & (labels[self.native_ids[retained]] == index)
                     if not candidate.any():
                         continue
-                    transform = register(name,joints,support_joints)
+                    transform = self.support_registration(name, joints, support_joints)
                     if transform is None or view.mask is None:
                         continue
                     registered = True
@@ -324,25 +327,28 @@ class _Attempt:
                                          transform.apply(self.vertices),"support")
                 if not registered:
                     self.warnings[support.name] = view.issue or "No observable complementary region with solvable registration."
-            if not self.group_info:
-                stage = "Experimental postXP · SuperMesh (reference only)"
-            elif self.warnings:
-                stage = "Experimental postXP · SuperMesh C (partial)"
-            else:
-                stage = "Experimental postXP · SuperMesh C"
-            provenance = folder / "postxp-face-provenance.npz"
-            np.savez_compressed(provenance,native_region=labels,native_observation=observation,
-                                replacement_source=self.groups,final_face_source=self.face_sources,
-                                final_native_face=self.native_ids, final_face_kind=self.face_kind.astype(np.uint8),
-                                final_face_edit_source=self.face_edit_source,
-                                final_face_kind_labels=np.array(["native", "clipped_native", "independent", "transition"]))
-            used, reindex = np.unique(self.faces,return_inverse=True)
-            mesh = self.vertices[used], reindex.reshape(self.faces.shape)
-            return self.publish(stage,mesh,dict(experimental_method="postXP",architecture="C",
-                                surface_resolution=size,reference_result=raw.id, target_frame=self.target.digest,
-                                regional_results=self.regional,replacement_counts=self.reference_use,
-                                replacement_sources=self.group_info,warnings=self.warnings,
-                                requested_normal_sources=list(self.settings.sources),
-                                supporting_photos=[photo.digest for photo in self.service.supporting],
-                                outcome="partial" if self.warnings or not self.group_info else "complete"),
-                                raw.id,[provenance])
+            return self.finish(raw, raw_points, raw_faces, primary, joints, labels, observation, folder)
+
+    def finish(self, raw, raw_points, raw_faces, primary, joints, labels, observation, folder):
+        if not self.group_info:
+            stage = "Experimental postXP · SuperMesh (reference only)"
+        elif self.warnings:
+            stage = "Experimental postXP · SuperMesh C (partial)"
+        else:
+            stage = "Experimental postXP · SuperMesh C"
+        provenance = folder / "postxp-face-provenance.npz"
+        np.savez_compressed(provenance,native_region=labels,native_observation=observation,
+                            replacement_source=self.groups,final_face_source=self.face_sources,
+                            final_native_face=self.native_ids, final_face_kind=self.face_kind.astype(np.uint8),
+                            final_face_edit_source=self.face_edit_source,
+                            final_face_kind_labels=np.array(["native", "clipped_native", "independent", "transition"]))
+        used, reindex = np.unique(self.faces,return_inverse=True)
+        mesh = self.vertices[used], reindex.reshape(self.faces.shape)
+        return self.publish(stage,mesh,dict(experimental_method="postXP",architecture="C",
+                            surface_resolution=self.settings.resolution,reference_result=raw.id, target_frame=self.target.digest,
+                            regional_results=self.regional,replacement_counts=self.reference_use,
+                            replacement_sources=self.group_info,warnings=self.warnings,
+                            requested_normal_sources=list(self.settings.sources),
+                            supporting_photos=[photo.digest for photo in self.service.supporting],
+                            outcome="partial" if self.warnings or not self.group_info else "complete"),
+                            raw.id,[provenance])

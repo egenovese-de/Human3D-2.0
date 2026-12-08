@@ -4,7 +4,7 @@ Version 0.2.0 is the technical release baseline (M1–M5 and stabilization). See
 
 ## Current desktop test branch
 
-Use `test` for the [Experimental postXP SuperMesh desktop](DOCS/M8_POSTXP.md). Run
+Use `test` for the [Experimental postXP_MU desktop](DOCS/M8_POSTXP.md). Run
 `Setup-Human3D.ps1` for a new Windows desktop environment, install the
 [XP CPU runtime](DOCS/M7_XP_SETUP.md) if needed, and run `Launch-Human3D.cmd`.
 

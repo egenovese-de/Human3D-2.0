@@ -19,8 +19,8 @@ PYTHONPATH=src python tools/setup_xp.py --accept-noncommercial
 PYTHONPATH=src python -m human3d.empirical_desktop
 ```
 
-Use **Import Photos**, select the target and choose **Generate HighPoly** or **Experimental postXP**. Prefer a single, fully framed person. If several people are confidently detected, the attempt reports ambiguity. The XP label identifies local CPU execution. All inference stays on the machine. Stage names describe current work rather than elapsed-time estimates. Cancel stops the worker and leaves earlier results available.
+Use **Import Photos**, select the target and choose **Experimental postXP_MU**. The engine retrieves or generates its HighPoly reference automatically. Prefer a single, fully framed person. If several people are confidently detected, the attempt reports ambiguity. The XP label identifies local CPU execution. All inference stays on the machine. Stage names describe current work rather than elapsed-time estimates. Cancel stops the worker and leaves earlier results available.
 
-Select an XP result in the result list. Use Clay, Wireframe, orbit/zoom/pan and Compare Photo. Export 3D writes the selected XP result as OBJ. In Blender, use **File → Import → Wavefront (.obj)** with Forward **-Z**, Up **Y** to obtain world +Z up and -Y front. The export preserves native scale and uses smooth mesh normals. XP provides no rig, UV/texture, USD or USDZ export. A/B export behavior is unchanged.
+Select a result in the result list. Use Clay, Wireframe, orbit/zoom/pan and Compare Photo. Export 3D writes the complete selected HighPoly or postXP_MU mesh as OBJ or USD. In Blender, use **File → Import → Wavefront (.obj)** with Forward **-Z**, Up **Y** to obtain world +Z up and -Y front. The geometry uses a normalized scale and contains no production rig, UVs or textures.
 
 The runtime downloads public materials during setup. Inference requires neither a network connection nor credentials. Use the error detail under Diagnostics & Settings to distinguish missing/corrupt setup assets from image admission failures.
