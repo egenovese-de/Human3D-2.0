@@ -196,7 +196,9 @@ class _Attempt:
         self.progress(f"Trimming native shell and stitching {details['region']} · {details['source_photo']}")
         native_ids = self.native_ids[chosen]
         points, faces, tags, unmatched = replace_surface(self.vertices, self.faces, aligned,
-                                                        triangles[use], chosen, self.cancel)
+                                                        triangles[use], chosen, self.cancel,
+                                                        camera_vertices=camera_vertices, chart_vertices=points,
+                                                        supported=np.isfinite(front) | np.isfinite(patch_field))
         group = len(self.group_info)
         self.groups[native_ids] = group
         self.vertices,self.faces = points,faces
@@ -207,7 +209,7 @@ class _Attempt:
                                 "native_faces_removed": int(chosen.sum()), "independent_faces": int((tags == 1).sum()),
                                 "transition_faces": int((tags == 2).sum()), "unmatched_boundary_edges": unmatched})
         if unmatched:
-            self.warnings[artifact] = f"{unmatched} cut/chart boundary edges were not paired."
+            self.warnings[artifact] = f"{unmatched} cut/chart boundary edges remain open without local correspondence."
 
     def layer_maps(self, vertices, faces, size, identity):
         key = [size, identity, self.layer_revision]

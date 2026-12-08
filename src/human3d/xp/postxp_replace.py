@@ -1,8 +1,8 @@
-"""Surface chart integration and native cut-and-zipper geometry replacement."""
+"""Surface chart integration and local boundary replacement."""
 import numpy as np
 from scipy import ndimage, sparse
 from scipy.sparse.csgraph import connected_components
-from scipy.spatial import cKDTree
+from scipy.spatial import Delaunay, QhullError, cKDTree
 
 from .backend import check_cancel
 from .highpoly_photo import project, rasterize
@@ -91,63 +91,133 @@ def boundary_edges(faces):
     return edges[ids[counts == 1]]
 
 
-def rings(edges, cancel):
-    """Decompose oriented boundary arcs, including loops that touch at vertices."""
-    following = {}
-    for a,b in edges:
-        following.setdefault(int(a), []).append(int(b))
-    result = []
-    for start in sorted(following):
-        while following[start]:
-            check_cancel(cancel)
-            walk, position = [], {}
-            point = start
-            while True:
-                if point in position:
-                    cut = position[point]
-                    loop = walk[cut:]
-                    if len(loop) >= 3:
-                        result.append(np.asarray(loop))
-                    for key in loop:
-                        del position[key]
-                    del walk[cut:]
-                neighbors = following.get(point)
-                if not neighbors:
-                    break
-                position[point] = len(walk)
-                walk.append(point)
-                point = neighbors.pop()
-    return result
+def cross2(a, b):
+    return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
 
 
-def zip_rings(vertices, left, right, cancel):
-    # The strip must oppose each existing oriented boundary. Traverse the
-    # second loop in reverse and choose a shared phase by closest samples.
-    a = left[::-1]
-    b = right
-    distances, index = cKDTree(vertices[b]).query(vertices[a])
-    start = int(distances.argmin())
-    a, b = np.roll(a, -start), np.roll(b, -index[start])
-    def fractions(loop):
-        lengths = np.linalg.norm(vertices[np.roll(loop, -1)] - vertices[loop], axis=1)
-        return np.cumsum(lengths) / lengths.sum() if lengths.sum() else np.arange(1, len(loop)+1)/len(loop)
-    pa,pb = fractions(a),fractions(b)
-    i = j = 0
-    result = []
-    while i < len(a) or j < len(b):
+def crosses_boundary(triangles, segments, cancel):
+    """Reject Delaunay cells cut by a source boundary absent from the triangulation."""
+    centers = triangles.mean(axis=1)
+    radius = np.linalg.norm(triangles - centers[:, None], axis=2).max(axis=1)
+    halves = np.linalg.norm(segments[:, 0] - segments[:, 1], axis=1) / 2
+    tree = cKDTree(segments.mean(axis=1))
+    crosses = np.zeros(len(triangles), bool)
+    for start in range(0, len(triangles), 2048):
         check_cancel(cancel)
-        ia, jb = a[i % len(a)], b[j % len(b)]
-        if i < len(a) and (j == len(b) or pa[i] <= pb[j]):
-            result.append((ia, a[(i+1) % len(a)], jb))
-            i += 1
-        else:
-            result.append((ia, b[(j+1) % len(b)], jb))
-            j += 1
-    return np.asarray(result)
+        end = start + 2048
+        neighbors = tree.query_ball_point(centers[start:end], radius[start:end] + halves.max())
+        rows = np.repeat(np.arange(start, min(end, len(triangles))), [len(ids) for ids in neighbors])
+        if not len(rows):
+            continue
+        a, b = np.concatenate(neighbors).astype(np.intp), rows
+        edge = segments[a]
+        t = triangles[b]
+        u = cross2(edge[:, 1, None] - edge[:, 0, None], t - edge[:, 0, None])
+        v = np.roll(t, -1, axis=1) - t
+        p = cross2(v, edge[:, 0, None] - t)
+        q = cross2(v, edge[:, 1, None] - t)
+        crosses[b[np.any((u * np.roll(u, -1, axis=1) < 0) & (p * q < 0), axis=1)]] = True
+    return crosses
 
 
-def replace_surface(vertices, faces, patch_vertices, patch_faces, selected, cancel):
-    """Remove superseded faces and weld actual independent faces with a seam strip."""
+def covers_background(triangles, supported):
+    """Check all raster sample centers in these local projected triangles."""
+    floor = np.ceil(triangles.min(axis=1)).astype(int)
+    # Every mixed triangle fits in a two-pixel box because both of its
+    # cross-surface links are within one chart grid step in each axis.
+    offsets = np.indices((3, 3)).reshape(2, -1).T
+    xy = floor[:, None] + offsets
+    delta = np.roll(triangles, -1, axis=1) - triangles
+    side = cross2(delta[:, None], xy[:, :, None] - triangles[:, None])
+    inside = (side > 0).all(axis=2) | (side < 0).all(axis=2)
+    cols, rows = xy.transpose(2, 0, 1)
+    valid = (cols >= 0) & (cols < len(supported)) & (rows >= 0) & (rows < len(supported))
+    clipped = xy.clip(0, len(supported) - 1)
+    evidence = supported[clipped[:, :, 1], clipped[:, :, 0]]
+    return (inside & ~(valid & evidence)).any(axis=1)
+
+
+def covers_chart(centers, chart, size):
+    """Test the projected interior against the actual independent triangles."""
+    # The independent triangulation uses three corners of a single chart
+    # cell. Encode each present triangle by the corner it omits.
+    ij = np.rint(chart).astype(np.intp)
+    cells = ij.min(axis=1)
+    missing = 6 - ((ij - cells[:, None]) @ np.array([1, 2])).sum(axis=1)
+    occupied = np.zeros((size - 1, size - 1), np.uint8)
+    np.bitwise_or.at(occupied, (cells[:, 1], cells[:, 0]), (1 << missing).astype(np.uint8))
+    cell = np.floor(centers).astype(np.intp)
+    x, y = (centers - cell).T
+    options = ((x + y > 1).astype(np.uint8) | ((x < y).astype(np.uint8) << 1)
+               | ((x > y).astype(np.uint8) << 2) | ((x + y < 1).astype(np.uint8) << 3))
+    valid = ((cell >= 0) & (cell < size - 1)).all(axis=1)
+    cell = cell[valid]
+    overlap = np.zeros(len(centers), bool)
+    overlap[valid] = (occupied[cell[:, 1], cell[:, 0]] & options[valid]) != 0
+    return overlap
+
+
+def stitch_boundaries(xy, native, patch, chart, supported, cancel):
+    """Triangulate actual local boundary neighbors in the chart camera."""
+    empty = np.empty((0, 3), np.intp)
+    if not len(native) or not len(patch):
+        return empty
+    # Open arcs, touching loops, and unequal boundary sampling need no loop
+    # pairing or shared traversal phase. The measured edges supply winding.
+    ids = np.unique(np.concatenate((native, patch)))
+    # Coincident projected vertices may belong to separate depth layers.
+    # Their ordering alone cannot establish a correspondence.
+    _, inverse, counts = np.unique(xy[ids], axis=0, return_inverse=True, return_counts=True)
+    ids = ids[counts[inverse] == 1]
+    if len(ids) < 3:
+        return empty
+    native_limit = int(patch.min())
+    boundary = {(int(b), int(a)) for a, b in np.concatenate((native, patch))}
+    check_cancel(cancel)
+    try:
+        cells = ids[Delaunay(xy[ids]).simplices]
+    except QhullError:
+        # A coincident or collinear projection cannot resolve a planar seam.
+        return empty
+    other = cells >= native_limit
+    cells = cells[other.any(axis=1) & ~other.all(axis=1)]
+    points = xy[cells]
+    cross_links = (cells >= native_limit) != (np.roll(cells, -1, axis=1) >= native_limit)
+    span = np.max(np.abs(points - np.roll(points, -1, axis=1)), axis=2)
+    # Correspondence belongs to the same chart sampling neighborhood.
+    # A chart cell is one pixel wide. Only floating point roundoff is added.
+    local = np.all(~cross_links | (span <= 1 + np.spacing(float(len(supported)))), axis=1)
+    cells, points = cells[local], points[local]
+    # Keep only cells that use a genuine oriented edge of an existing
+    # surface. Mixed cells have exactly one same-surface edge.
+    oriented = []
+    for face in cells:
+        a, b, c = map(int, face)
+        if (a, b) in boundary or (b, c) in boundary or (c, a) in boundary:
+            oriented.append((a, b, c))
+        elif (b, a) in boundary or (c, b) in boundary or (a, c) in boundary:
+            oriented.append((a, c, b))
+    if not oriented:
+        return empty
+    cells = np.asarray(oriented, dtype=np.intp)
+    points = xy[cells]
+    good = ~(covers_background(points, supported)
+             | covers_chart(points.mean(axis=1), xy[chart], len(supported)))
+    cells, points = cells[good], points[good]
+    if not len(cells):
+        return empty
+    good = ~crosses_boundary(points, xy[np.concatenate((native, patch))], cancel)
+    # Adjacent selected cells must oppose each other's directed edge.
+    # Drop both sides of any incompatible connection, leaving it explicit.
+    cells = cells[good]
+    edges = np.stack((cells, np.roll(cells, -1, axis=1)), axis=-1).reshape(-1, 2)
+    _, index, multiplicity = np.unique(edges, axis=0, return_inverse=True, return_counts=True)
+    return cells[(multiplicity[index].reshape(-1, 3) == 1).all(axis=1)]
+
+
+def replace_surface(vertices, faces, patch_vertices, patch_faces, selected, cancel,
+                    *, camera_vertices, chart_vertices, supported):
+    """Remove superseded faces and attach intact chart faces along local cut edges."""
     if not selected.any():
         return vertices, faces, np.full(len(faces), 0, np.uint8), 0
     removed = boundary_edges(faces[selected])
@@ -155,23 +225,14 @@ def replace_surface(vertices, faces, patch_vertices, patch_faces, selected, canc
     native = boundary_edges(retained)
     # Only new cut edges are eligible, never pre-existing open native edges.
     cut = set(map(tuple, np.sort(removed, axis=1)))
-    native = np.asarray([e for e in native if tuple(sorted(e)) in cut], dtype=np.int64).reshape(-1,2)
+    native = np.asarray([e for e in native if tuple(sorted(e)) in cut], dtype=np.int64).reshape(-1, 2)
     patch = patch_faces.astype(np.int64) + len(vertices)
+    patch_boundary = boundary_edges(patch)
     points = np.concatenate((vertices, patch_vertices))
-    a, b = rings(native, cancel), rings(boundary_edges(patch), cancel)
-    seams = []
-    if a and b:
-        # Match loops mutually by symmetric point-to-curve distance so small
-        # holes do not all attach to the same dominant anatomical boundary.
-        bt = [cKDTree(points[ring]) for ring in b]
-        at = [cKDTree(points[ring]) for ring in a]
-        costs = np.asarray([[np.mean(tree.query(points[ring])[0]) +
-                             np.mean(other.query(points[opp])[0])
-                             for opp, tree in zip(b,bt)] for ring,other in zip(a,at)])
-        for i,j in enumerate(costs.argmin(axis=1)):
-            if costs[:,j].argmin() == i:
-                seams.append(zip_rings(points,a[i],b[j],cancel))
-    seam = np.concatenate(seams) if seams else np.empty((0,3), np.int64)
+    size = len(supported)
+    # The chart lives on integer raster samples before registration.
+    xy = np.concatenate((project(camera_vertices, size), np.rint(project(chart_vertices, size))))
+    seam = stitch_boundaries(xy, native, patch_boundary, patch, supported, cancel)
     combined = np.concatenate((retained, patch, seam))
-    tags = np.repeat(np.arange(3,dtype=np.uint8), [len(retained),len(patch),len(seam)])
-    return points, combined, tags, len(native) + len(boundary_edges(patch)) - len(seam)
+    tags = np.repeat(np.arange(3, dtype=np.uint8), [len(retained), len(patch), len(seam)])
+    return points, combined, tags, len(native) + len(patch_boundary) - len(seam)

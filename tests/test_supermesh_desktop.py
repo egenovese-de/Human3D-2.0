@@ -22,6 +22,7 @@ from human3d.xp.backend import LocalPIFuHD
 from human3d.xp.highpoly import HighPolyService, PRE_ISOVALUE_SAMPLER, PRE_RUNTIME_FIX_HASHES
 from human3d.xp.highpoly_field import evaluate
 from human3d.xp.pifuhd import timed
+from human3d.xp.postxp_replace import boundary_edges, stitch_boundaries
 from human3d.xp.postxp_views import AXES, View
 
 
@@ -178,6 +179,26 @@ class SuperMeshDesktopTests(unittest.TestCase):
 
     def test_previous_windows_raw_cache_reaches_architecture_c(self):
         self.exercise(False, cached=True)
+
+    def test_seam_stitches_local_arcs_without_bridging_negative_space(self):
+        xy = np.array([[1.5, 2], [1.5, 2.4], [1.5, 3], [9.5, 2], [9.5, 3],
+                       [5, 2], [5, 3], [2, 2], [3, 2], [2, 3], [3, 3],
+                       [8, 2], [9, 2], [8, 3], [9, 3]])
+        native = np.array([[2, 1], [1, 0], [3, 4], [5, 6]])
+        chart = np.array([[7, 9, 10], [7, 10, 8], [11, 13, 14], [11, 14, 12]])
+        patch = boundary_edges(chart)
+        support = np.zeros((12, 12), dtype=bool)
+        support[:, :4] = support[:, 8:] = True
+
+        seam = stitch_boundaries(xy, native, patch, chart, support, Event())
+
+        self.assertEqual(len(seam), 5)
+        self.assertTrue(((xy[seam, 0] < 4).all(axis=1) | (xy[seam, 0] >= 8).all(axis=1)).all())
+        edges = {tuple(edge) for face in seam for edge in zip(face, np.roll(face, -1))}
+        for edge in ([2, 1], [1, 0], [3, 4], [7, 9], [14, 12]):
+            self.assertIn(tuple(reversed(edge)), edges)
+            self.assertNotIn(tuple(edge), edges)
+        self.assertFalse(np.isin(seam, [5, 6]).any())
 
     def test_native_sampling_timing_forwards_configured_isovalue(self):
         def query(points):
