@@ -209,6 +209,23 @@ def edge_rows(faces, splits, point_count):
     return np.flatnonzero(touched[faces].sum(axis=1) >= 2)
 
 
+def split_triangle(face, vertices):
+    """Subdivide the parent along its edges without changing its surface."""
+    parts = [tuple(face)]
+    for a, b in zip(face, (*face[1:], face[0])):
+        edge = tuple(sorted((a, b)))
+        for point in vertices.between(edge, float(a > b), float(a < b)):
+            for j, part in enumerate(parts):
+                if a in part and b in part:
+                    k = part.index(a)
+                    opposite = part[k - 1]
+                    parts[j] = (a, point, opposite)
+                    parts.append((point, b, opposite))
+                    break
+            a = point
+    return parts
+
+
 def subdivide(faces, vertices, parents, cancel):
     affected = edge_rows(faces, vertices.splits, len(vertices.xyz))
     changed = np.zeros(len(faces), bool)
@@ -217,10 +234,9 @@ def subdivide(faces, vertices, parents, cancel):
         if n % 2048 == 0:
             check_cancel(cancel)
         ring = list(map(int, faces[index]))
-        expanded = vertices.expand(ring)
-        if len(expanded) != 3:
+        fragment = split_triangle(ring, vertices)
+        if len(fragment) > 1:
             changed[index] = True
-            fragment = triangles(expanded, vertices)
             extra.extend(fragment)
             origin.extend([parents[index]] * len(fragment))
     return (np.concatenate((faces[~changed], np.asarray(extra, dtype=np.intp).reshape(-1, 3))),

@@ -23,7 +23,7 @@ from human3d.xp.highpoly import HighPolyService, PRE_ISOVALUE_SAMPLER, PRE_RUNTI
 from human3d.xp.highpoly_field import evaluate
 from human3d.xp.pifuhd import timed
 from human3d.xp.postxp_replace import boundary_edges, stitch_boundaries
-from human3d.xp.postxp_trim import clip_and_replace
+from human3d.xp.postxp_trim import Vertices, clip_and_replace, split_triangle
 from human3d.xp.postxp_views import AXES, View
 
 
@@ -236,6 +236,18 @@ class SuperMeshDesktopTests(unittest.TestCase):
         all_edges = np.concatenate((result.faces[:, [0, 1]], result.faces[:, [1, 2]], result.faces[:, [2, 0]]))
         _, incidence = np.unique(np.sort(all_edges, axis=1), axis=0, return_counts=True)
         self.assertEqual(incidence.max(), 2)
+
+    def test_chart_boundary_subdivision_preserves_parent_area_and_winding(self):
+        points = np.array([[0., 0., 0.], [1., 0., .1], [0., 1., .3]])
+        vertices = Vertices(points, points[:, :2])
+        for a, b, t in [(0, 1, .2), (0, 1, .7), (1, 2, .37), (2, 0, .5)]:
+            vertices.along(a, b, t)
+        faces = split_triangle([0, 1, 2], vertices)
+        corners = np.asarray(vertices.xyz)[faces]
+        areas = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+        self.assertEqual(len(faces), 5)
+        self.assertTrue((areas[:, 2] > 0).all())
+        np.testing.assert_allclose(areas.sum(axis=0), np.cross(points[1], points[2]))
 
     def test_native_sampling_timing_forwards_configured_isovalue(self):
         def query(points):
