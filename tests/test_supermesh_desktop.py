@@ -20,6 +20,8 @@ from PySide6.QtWidgets import QApplication
 from human3d.empirical_desktop import EmpiricalWindow
 from human3d.xp.backend import LocalPIFuHD
 from human3d.xp.highpoly import HighPolyService, PRE_ISOVALUE_SAMPLER, PRE_RUNTIME_FIX_HASHES
+from human3d.xp.highpoly_field import evaluate
+from human3d.xp.pifuhd import timed
 from human3d.xp.postxp_views import AXES, View
 
 
@@ -176,6 +178,19 @@ class SuperMeshDesktopTests(unittest.TestCase):
 
     def test_previous_windows_raw_cache_reaches_architecture_c(self):
         self.exercise(False, cached=True)
+
+    def test_native_sampling_timing_forwards_configured_isovalue(self):
+        def query(points):
+            return np.where(points[0] < -0.5, 0.18, 0.22).astype(np.float32)
+
+        field = np.zeros((8, 8, 8), dtype=np.float32)
+        metrics = {}
+        timed(metrics, "Reconstructing volume", evaluate, 8, field, query,
+              256, 2, 0.05, 0.01, lambda stage: None, isovalue=0.2)
+        direct = np.zeros_like(field)
+        evaluate(8, direct, query, 256, 2, 0.05, 0.01, lambda stage: None, isovalue=0.2)
+        np.testing.assert_array_equal(field, direct)
+        self.assertIn("Reconstructing volume", metrics)
 
     def test_failed_raw_publication_closes_owned_mappings(self):
         opened = []

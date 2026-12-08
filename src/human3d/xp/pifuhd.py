@@ -24,10 +24,10 @@ def status(message):
     print("XP " + message, flush=True)
 
 
-def timed(metrics, stage, operation, *args):
+def timed(metrics, stage, operation, *args, **kwargs):
     status(stage)
     start = perf_counter()
-    result = operation(*args)
+    result = operation(*args, **kwargs)
     metrics[stage] = perf_counter() - start
     return result
 
