@@ -2,6 +2,7 @@
 import argparse
 from dataclasses import replace
 from dataclasses import asdict
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -844,8 +845,20 @@ class EmpiricalWindow(QMainWindow):
         cancelled = kind == "Cancelled"
         self.state = State.CANCELLED if cancelled else State.FAILED
         name = "Experimental postXP" if isinstance(self.xp_worker.service, PostXPService) else "XP"
-        self.status.setText(f"{name} cancelled." if cancelled else f"{name} failed. {message.splitlines()[0][:240]}")
-        self.diagnostics.appendPlainText(f"{kind}: {message}\n{traceback}")
+        summary = (message.splitlines() or [kind])[0]
+        self.status.setText(f"{name} cancelled." if cancelled else f"{name} failed. {summary[:240]}")
+        self.diagnostics.appendPlainText(traceback)
+        if not cancelled:
+            target = self.xp_worker.request.name
+            entry = f"[{datetime.now(timezone.utc).isoformat()}] {name} failed for {target}\n{traceback}"
+            location = Path(self.runtime_root or Path.cwd()) / "local-data" / "experimental-debug.log"
+            try:
+                location.parent.mkdir(parents=True, exist_ok=True)
+                with location.open("a", encoding="utf-8") as log:
+                    log.write(entry + "\n")
+            except OSError as error:
+                print(f"Could not write {location}: {error}", file=sys.stderr, flush=True)
+            print(entry, file=sys.stderr, flush=True)
 
     def xp_finished(self):
         self.xp_worker.deleteLater()

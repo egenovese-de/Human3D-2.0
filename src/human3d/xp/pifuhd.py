@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import platform
 import sys
+from traceback import format_exc
 from time import perf_counter
 
 import numpy as np
@@ -186,16 +187,17 @@ def main():
     timings = {}
     highpoly = args.jobs[0] / "highpoly.json"
     if highpoly.is_file():
-        from highpoly_inference import run
-        from human3d.xp.highpoly_settings import HighPolySettings
-
-        settings = HighPolySettings(**json.loads(highpoly.read_text(encoding="utf-8")))
         output = args.jobs[0]
         try:
+            from highpoly_inference import run
+            from human3d.xp.highpoly_settings import HighPolySettings
+
+            settings = HighPolySettings(**json.loads(highpoly.read_text(encoding="utf-8")))
             model = timed(timings, "Initializing models", Model, args.assets.resolve(), settings)
             provenance = run(model, output / "input.png", output, settings, timed, status)
-        except (ValueError, RuntimeError, OSError, MemoryError) as error:
-            (output / "backend-error.txt").write_text(str(error), encoding="utf-8")
+        except Exception as error:
+            (output / "backend-error.txt").write_text(
+                f"{type(error).__name__}: {error}\n{format_exc()}", encoding="utf-8")
             return 1
         provenance.update(backend="PIFuHD", model_revision=COMMIT, execution_mode="local CPU",
                           weights={"pifuhd.pt": PIFU_HASH, SEGMENTER: SEGMENTER_HASH},

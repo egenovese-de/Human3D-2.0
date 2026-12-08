@@ -129,7 +129,9 @@ def run(model, path, output, settings, timed, status):
             transform[:3, 3] = [-1, 1, -1]
             vertices, faces = timed(timings, "Extracting mesh", model.extract, field, transform, settings.isovalue)
         finally:
-            del field
+            # A failed solver frame can retain a view in its traceback. Windows
+            # requires the owned mapping closed before unlinking the field.
+            field._mmap.close()
     np.save(output / "native-vertices.npy", vertices)
     np.save(output / "native-faces.npy", faces)
     return {

@@ -115,9 +115,7 @@ class LocalPIFuHD:
             error_file = job / "backend-error.txt"
             error = error_file.read_text(encoding="utf-8") if error_file.exists() else ""
             if not error:
-                with log.open("rb") as stream:
-                    stream.seek(max(0, log.stat().st_size - 4000))
-                    error = stream.read().decode("utf-8", errors="replace")
+                error = log.read_text(encoding="utf-8", errors="replace")
             raise RuntimeError(f"PIFuHD exited with status {process.returncode}. {error.strip()}")
         result = json.loads((job / "backend.json").read_text(encoding="utf-8"))
         result["timings_seconds"] = {"Verifying model weights": verifying_seconds, **result["timings_seconds"]}

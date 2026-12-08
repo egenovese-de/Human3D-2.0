@@ -218,21 +218,7 @@ class _Attempt:
     def run(self):
         self.highpoly.results_directory.mkdir(exist_ok=True)
         self.progress(f"Resolving Raw HighPoly · {self.target.name}")
-        try:
-            raw = self.highpoly.generate(self.target,self.cancel,self.progress,raw_only=True)
-        except (MemoryError,OSError,RuntimeError,ValueError) as error:
-            check_cancel(self.cancel)
-            self.warnings["Raw HighPoly"] = str(error)
-            with TemporaryDirectory(prefix=".postxp-",dir=self.highpoly.results_directory) as job:
-                view = self.view(self.target)
-                size = self.settings.resolution
-                empty = np.full((size,size), -np.inf, np.float32)
-                if view.mask:
-                    result = self.chart(view, UNASSIGNED, self.raster(view,size)[0], empty, empty,
-                                        self.settings,Path(job),None)
-                    if result:
-                        return next(row for row in self.highpoly.results() if row.id == result[-1])
-                raise RuntimeError("Raw HighPoly and independently reconstructable foreground unavailable.") from error
+        raw = self.highpoly.generate(self.target, self.cancel, self.progress, raw_only=True)
         raw_points, raw_faces = self.highpoly.mesh(raw)
         self.vertices,self.faces = raw_points,raw_faces
         self.native_ids = np.arange(len(raw_faces))

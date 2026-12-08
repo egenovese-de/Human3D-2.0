@@ -1,8 +1,13 @@
 """Small CPU fixtures for the real one-click desktop and mesh export paths."""
 from collections import Counter
+from contextlib import redirect_stderr
+from dataclasses import replace
+from io import StringIO
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
@@ -13,6 +18,8 @@ from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 
 from human3d.empirical_desktop import EmpiricalWindow
+from human3d.xp.backend import LocalPIFuHD
+from human3d.xp.highpoly import HighPolyService, PRE_ISOVALUE_SAMPLER, PRE_RUNTIME_FIX_HASHES
 from human3d.xp.postxp_views import AXES, View
 
 
@@ -93,7 +100,7 @@ class SuperMeshDesktopTests(unittest.TestCase):
             sleep(.01)
         self.assertIsNone(getattr(window, worker), window.status.text())
 
-    def exercise(self, multi):
+    def exercise(self, multi, *, cached=False):
         with TemporaryDirectory() as work:
             folder = Path(work)
             settings = QSettings(str(folder / "fixture.ini"), QSettings.Format.IniFormat)
@@ -110,6 +117,15 @@ class SuperMeshDesktopTests(unittest.TestCase):
             window.ingest([secondary, primary] if multi else [primary])
             if multi:
                 window.photos.setCurrentRow(1)
+            if cached:
+                photos = window.service.session.store.load().photos
+                service = replace(window.highpoly_service, settings=window.highpoly_configuration())
+                raw = service.generate(photos.photos[0], Event(), lambda event: None, raw_only=True)
+                crlf = dict(PRE_RUNTIME_FIX_HASHES, **PRE_ISOVALUE_SAMPLER)
+                raw.metadata["raw_cache_key"] = service.raw_key(
+                    raw.metadata["request"]["photos"]["photos"][0]["digest"],
+                    None, {name: pair[1] for name, pair in crlf.items()})
+                (raw.directory / "result.json").write_text(json.dumps(raw.metadata), encoding="utf-8")
             with (patch("human3d.xp.postxp_supermesh.view_evidence", side_effect=views),
                   patch("human3d.xp.postxp_supermesh.normal_evidence", side_effect=normals),
                   patch("human3d.empirical_desktop.QFileDialog.getOpenFileName", side_effect=AssertionError)):
@@ -158,6 +174,70 @@ class SuperMeshDesktopTests(unittest.TestCase):
     def test_partial_support_registration_preserves_target_priority(self):
         self.exercise(True)
 
+    def test_previous_windows_raw_cache_reaches_architecture_c(self):
+        self.exercise(False, cached=True)
+
+    def test_failed_raw_publication_closes_owned_mappings(self):
+        opened = []
+
+        def fail_publication(target, attempt, stage, mesh, *args):
+            opened.extend(array._mmap for array in mesh)
+            raise OSError("fixture: cannot publish Raw HighPoly")
+
+        with TemporaryDirectory() as work:
+            folder = Path(work)
+            settings = QSettings(str(folder / "fixture.ini"), QSettings.Format.IniFormat)
+            window = EmpiricalWindow({}, "fixture", settings=settings, reopen=False, xp_backend=Provider())
+            self.addCleanup(window.close)
+            window.attach(folder / "project", create=True)
+            primary = folder / "target.png"
+            Image.new("RGB", (80, 80)).save(primary)
+            window.ingest([primary])
+            target = window.service.session.store.load().photos.photos[0]
+            with patch.object(HighPolyService, "publish", side_effect=fail_publication):
+                with self.assertRaisesRegex(OSError, "fixture: cannot publish"):
+                    window.highpoly_service.generate(target, Event(), lambda event: None, raw_only=True)
+            self.assertEqual(len(opened), 2)
+            self.assertTrue(all(mapping.closed for mapping in opened))
+            self.assertEqual(list(window.highpoly_service.results_directory.glob(".attempt-*")), [])
+            window.close()
+
+    def test_raw_subprocess_traceback_is_written_to_desktop_debug_log(self):
+        class FailingWorker(LocalPIFuHD):
+            @property
+            def python(self):
+                return Path(sys.executable)
+
+            def availability(self):
+                return None
+
+            def reconstruct(self, job, cancel, progress):
+                (job / "highpoly.json").write_text("{broken", encoding="utf-8")
+                return super().reconstruct(job, cancel, progress)
+
+        with TemporaryDirectory() as work:
+            folder = Path(work)
+            settings = QSettings(str(folder / "fixture.ini"), QSettings.Format.IniFormat)
+            window = EmpiricalWindow({}, "fixture", settings=settings, reopen=False,
+                                     xp_backend=FailingWorker(folder), runtime_root=folder)
+            self.addCleanup(window.close)
+            window.attach(folder / "project", create=True)
+            primary = folder / "target.png"
+            Image.new("RGB", (80, 80)).save(primary)
+            window.ingest([primary])
+            with (patch("human3d.xp.backend.ASSETS", {}),
+                  patch("human3d.xp.postxp_supermesh.view_evidence") as view_evidence,
+                  redirect_stderr(StringIO()) as stderr):
+                window.actions["Experimental postXP"].trigger()
+                self.complete(window, "xp_worker")
+            view_evidence.assert_not_called()
+            self.assertIn("JSONDecodeError", window.status.text())
+            log = (folder / "local-data" / "experimental-debug.log").read_text(encoding="utf-8")
+            for marker in ("target.png", "pifuhd.py", "JSONDecodeError", "postxp_supermesh.py", "backend.py"):
+                self.assertIn(marker, log)
+                self.assertIn(marker, stderr.getvalue())
+            self.assertGreaterEqual(log.count("Traceback (most recent call last):"), 2)
+            window.close()
 
     def test_unavailable_selected_predictor_never_invokes_native_normals(self):
         with TemporaryDirectory() as work:

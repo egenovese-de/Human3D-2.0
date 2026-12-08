@@ -1,4 +1,5 @@
 """Atomic, independently inspectable HighPoly stages for Generate Experimental XP."""
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
@@ -27,17 +28,41 @@ RAW, REPAIRED, ANATOMICAL, REFINED = (
 )
 SCHEMA = 1
 CACHE_VERSION = 1
-# Pre-configurable-isovalue revisions produce identical geometry at 0.5.
-# Preserve their exact cache identities for LF and Windows CRLF checkouts.
-PRE_ISOVALUE_SAMPLER = ({'highpoly_field.py': '79293bcf9101366ad02954883c8cfe08caca9c08c6184a093cf17e3233b8b11b', 'highpoly_inference.py': 'b097818106eb57d4155606ff41dd1476358bbf05e68fe3ad3c68b3c2c4d82eeb'}, {'highpoly_field.py': '0e6663225221a97eff80c1d78d037cf33d22459759efd3a3daa99a92eff05bb5', 'highpoly_inference.py': 'c543121b3b3e7fdeee7501a77ce943c973542c95da6d5ae1c7e60bbad48424b1'})
-LEGACY_EXTRACTOR_HASHES = {
-    'highpoly_inference.py': (
-        'f56234affb7f06e11e548790700412d0970abc6556ffcc0abbdc6546db29e6c7',
-        'f49794f55cb9e54c6e14b4985eee2f8c1bd1cbb2f7446feb11f7ecc82e362ac8'),
-    'pifuhd.py': (
-        'c1fa6886c1c0d4152092666b8a7b83b5b137273104c5cd20eb23e218a39becf6',
-        'e2d2a587cdd5187c470d1f9af7f838823fbeae355ff8463663830e4018087260'),
+# Released worker fingerprints, recorded for both LF and CRLF checkouts.
+# Changes after 9441007 only affect diagnostics and temporary-file cleanup.
+PRE_RUNTIME_FIX_HASHES = {
+    "highpoly_inference.py": (
+        "9b8d80669b8bfa4d2bc3dca89a0b0661fc8c0e720cd1d4a6f2dd4114dc974ced",
+        "268c9cad90abda462d0e66a9cc8a4d7caf887457a6e85546de5d9347f77d7eb8"),
+    "pifuhd.py": (
+        "0ec96583ee1479bb078582f69bcfaa03e4f16f65b255e9cb844c0c3506203f96",
+        "efe436f897bf0624bd72b14b1730596ba765fb34725a995fce922b4ccaba426d"),
 }
+# Earlier samplers are geometrically equivalent only at isovalue 0.5.
+PRE_ISOVALUE_SAMPLER = {
+    "highpoly_field.py": (
+        "79293bcf9101366ad02954883c8cfe08caca9c08c6184a093cf17e3233b8b11b",
+        "0e6663225221a97eff80c1d78d037cf33d22459759efd3a3daa99a92eff05bb5"),
+    "highpoly_inference.py": (
+        "b097818106eb57d4155606ff41dd1476358bbf05e68fe3ad3c68b3c2c4d82eeb",
+        "c543121b3b3e7fdeee7501a77ce943c973542c95da6d5ae1c7e60bbad48424b1"),
+}
+LEGACY_EXTRACTOR_HASHES = {
+    "highpoly_inference.py": (
+        "f56234affb7f06e11e548790700412d0970abc6556ffcc0abbdc6546db29e6c7",
+        "f49794f55cb9e54c6e14b4985eee2f8c1bd1cbb2f7446feb11f7ecc82e362ac8"),
+    "pifuhd.py": (
+        "c1fa6886c1c0d4152092666b8a7b83b5b137273104c5cd20eb23e218a39becf6",
+        "e2d2a587cdd5187c470d1f9af7f838823fbeae355ff8463663830e4018087260"),
+}
+
+
+def implementation_hashes():
+    hashes = {}
+    for name in ("highpoly_field.py", "highpoly_inference.py", "pifuhd.py"):
+        source = Path(__file__).with_name(name).read_bytes().replace(b"\r\n", b"\n")
+        hashes[name] = sha256(source).hexdigest(), sha256(source.replace(b"\n", b"\r\n")).hexdigest()
+    return hashes
 
 
 def prepare(source, destination):
@@ -81,7 +106,7 @@ class HighPolyService:
                 continue
         return sorted(results, key=lambda result: (result.metadata["finished_at"], result.id), reverse=True)
 
-    def raw_key(self, digest, mask_digest, *, legacy_line_endings=None, compatible_sampler=None):
+    def raw_key(self, digest, mask_digest, implementation, *, legacy_extractor=False):
         settings = asdict(self.settings)
         for key in ("mask", "repair", "repair_connectivity", "repair_denoise", "repair_self_intersections",
                     "deformation_sweeps", "anatomy", "refine",
@@ -89,16 +114,8 @@ class HighPolyService:
                     "normal_fov", "photo_solver_tolerance", "photo_solver_iterations"):
             del settings[key]
         settings["threads"] = settings["threads"] or logical_cpus()
-        implementation = {
-            name: sha(Path(__file__).with_name(name))
-            for name in ("highpoly_field.py", "highpoly_inference.py", "pifuhd.py")
-        }
-        if compatible_sampler is not None:
-            implementation.update(PRE_ISOVALUE_SAMPLER[compatible_sampler])
-        if legacy_line_endings is not None:
+        if legacy_extractor:
             del settings["isovalue"]
-            implementation.update({name: choices[legacy_line_endings]
-                                   for name, choices in LEGACY_EXTRACTOR_HASHES.items()})
         identity = [CACHE_VERSION, digest, mask_digest, COMMIT, PIFU_HASH, SEGMENTER_HASH,
                     type(self.provider).__module__, type(self.provider).__qualname__, implementation, settings]
         runtime = getattr(self.provider, "root", None)
@@ -113,6 +130,18 @@ class HighPolyService:
             if dependency_metadata:
                 identity.append(dependency_metadata)
         return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+    def raw_keys(self, digest, mask_digest):
+        current = implementation_hashes()
+        yield self.raw_key(digest, mask_digest, {name: pair[0] for name, pair in current.items()})
+        for line_ending in (0, 1):
+            released = {name: pair[line_ending] for name, pair in (current | PRE_RUNTIME_FIX_HASHES).items()}
+            yield self.raw_key(digest, mask_digest, released)
+            if self.settings.isovalue == 0.5:
+                previous = released | {name: pair[line_ending] for name, pair in PRE_ISOVALUE_SAMPLER.items()}
+                yield self.raw_key(digest, mask_digest, previous)
+                legacy = previous | {name: pair[line_ending] for name, pair in LEGACY_EXTRACTOR_HASHES.items()}
+                yield self.raw_key(digest, mask_digest, legacy, legacy_extractor=True)
 
     def find_raw(self, *keys):
         for result in self.results():
@@ -169,12 +198,8 @@ class HighPolyService:
             if self.settings.mask:
                 shutil.copyfile(self.settings.mask, alternate)
             mask_digest = sha(alternate, cancel) if alternate.exists() else None
-            key = self.raw_key(target.digest, mask_digest)
-            legacy = []
-            if self.settings.isovalue == 0.5:
-                legacy = [self.raw_key(target.digest, mask_digest, legacy_line_endings=index, compatible_sampler=index) for index in (0, 1)]
-                legacy += [self.raw_key(target.digest, mask_digest, compatible_sampler=index) for index in (0, 1)]
-            raw = self.find_raw(key, *legacy)
+            key, *compatible = self.raw_keys(target.digest, mask_digest)
+            raw = self.find_raw(key, *compatible)
             if raw is not None:
                 try:
                     for name in raw.metadata["artifacts"]:
@@ -192,14 +217,18 @@ class HighPolyService:
                 processing["prepared_sha256"] = sha(job / "input.png", cancel)
                 backend = self.provider.reconstruct(job, cancel, progress)
                 originals = [job / name for name in ("native-vertices.npy", "native-faces.npy")]
-                vertices, faces = (np.load(path, mmap_mode="r", allow_pickle=False) for path in originals)
-                vertices, faces, excluded = usable(vertices, faces)
-                raw = self.publish(target, attempt, RAW, (vertices, faces),
-                                   {**excluded, "preprocessing": processing, "backend": backend},
-                                   originals + [path for path in (job / "subject-mask.png", job / "worker.log")
-                                                if path.exists()],
-                                   None, key, started, cancel)
-                del vertices, faces  # Release Windows mappings before removing the job.
+                with ExitStack() as mappings:
+                    native = []
+                    for path in originals:
+                        array = np.load(path, mmap_mode="r", allow_pickle=False)
+                        mappings.callback(array._mmap.close)
+                        native.append(array)
+                    vertices, faces, excluded = usable(*native)
+                    raw = self.publish(target, attempt, RAW, (vertices, faces),
+                                       {**excluded, "preprocessing": processing, "backend": backend},
+                                       originals + [path for path in (job / "subject-mask.png", job / "worker.log")
+                                                    if path.exists()],
+                                       None, key, started, cancel)
             progress(raw)
             return raw if raw_only else self.process(target, source, raw, attempt, key, job, cancel, progress)
 
