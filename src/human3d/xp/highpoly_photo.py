@@ -79,10 +79,12 @@ def project(vertices, size):
     return (vertices[:, :2] * [0.5, -0.5] + 0.5) * size - 0.5
 
 
-def rasterize(vertices, faces, size, cancel):
+def rasterize(vertices, faces, size, cancel, *, below=None):
     """Orthographic triangle depth at pixel centers, +Z wins the visibility test."""
     positions = np.column_stack((project(vertices, size), vertices[:, 2]))
     depth = np.full(size * size, -np.inf, np.float32)
+
+    ceiling = below.ravel() if below is not None else None
 
     def splat(tri, xs, ys):
         a, b, c = np.moveaxis(tri, -2, 0)
@@ -96,7 +98,12 @@ def rasterize(vertices, faces, size, cancel):
         inside = (s >= -1e-8) & (t >= -1e-8) & (s + t <= 1 + 1e-8)
         with np.errstate(invalid="ignore"):
             z = a[..., 2] + s * (b[..., 2] - a[..., 2]) + t * (c[..., 2] - a[..., 2])
-        np.maximum.at(depth, ys[inside] * size + xs[inside], z[inside])
+        ids = ys[inside] * size + xs[inside]
+        values = z[inside].astype(np.float32)
+        if ceiling is not None:
+            valid = values < np.nextafter(ceiling[ids], np.float32(-np.inf))
+            ids, values = ids[valid], values[valid]
+        np.maximum.at(depth, ids, values)
 
     for offset in range(0, len(faces), 16384):
         check_cancel(cancel)

@@ -97,6 +97,16 @@ class HighPolyTests(unittest.TestCase):
         self.assertAlmostEqual(float(values[8, 8, 8]), 0.25)
         self.assertFalse(values[-1].any())
 
+    def test_adaptive_field_uses_configured_isovalue(self):
+        def query(points):
+            return .25 + .02 * points[0]
+
+        dense = np.zeros((16,) * 3, np.float32)
+        sampled = np.zeros_like(dense)
+        evaluate(16, dense, query, 32, 4, 0, 0, lambda _: None, isovalue=.25)
+        evaluate(16, sampled, query, 32, 4, .05, 0, lambda _: None, isovalue=.25)
+        np.testing.assert_array_equal(sampled[7:10, 4, 4], dense[7:10, 4, 4])
+
     def test_raster_depth_uses_nearer_surface_and_handles_large_triangles(self):
         vertices = np.vstack([POINTS[:3], POINTS[:3] + [0, 0, 0.1]])
         depth = rasterize(vertices, np.array([[0, 1, 2], [3, 4, 5]]), 64, Event())

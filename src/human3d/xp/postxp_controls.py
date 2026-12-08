@@ -94,8 +94,8 @@ def edit_postxp(parent, settings):
 
     def capture():
         values = {
-            "sources": tuple(name for name, widget in widgets["sources"].items() if widget.isChecked()),
-            "weights": tuple(float(value) for value in widgets["weights"].text().split(",")),
+            "sources": (widgets["sources"].currentData(),),
+            "weights": (float(widgets["weights"].text()),),
             "resolution": int(widgets["resolution"].text()),
             "depth_filter": float(widgets["depth_filter"].text()),
         }
@@ -116,12 +116,11 @@ def edit_postxp(parent, settings):
         override = widgets["override"]
         override.setVisible(active != names[0])
         override.setChecked(use_override)
-        for name, check in widgets["sources"].items():
-            check.setChecked(name in values["sources"])
-            check.setEnabled(active == names[0] or use_override)
+        widgets["sources"].setCurrentIndex(widgets["sources"].findData(values["sources"][0]))
+        widgets["sources"].setEnabled(active == names[0] or use_override)
         for name in SURFACE_PARAMETERS[1:]:
             value = values[name]
-            widgets[name].setText(", ".join(map(str, value)) if name == "weights" else str(value))
+            widgets[name].setText(str(value[0] if name == "weights" else value))
             widgets[name].setEnabled(active == names[0] or use_override)
 
     def change(index):
@@ -146,21 +145,18 @@ def edit_postxp(parent, settings):
         override = QCheckBox("Override global defaults for this region")
         form.addRow(override)
         widgets["override"] = override
-        holder = QWidget()
-        row = QHBoxLayout(holder)
-        row.setContentsMargins(0, 0, 0, 0)
-        widgets["sources"] = {}
+        source = QComboBox()
         for name in ("S1", "S2", "S3"):
-            check = widgets["sources"][name] = QCheckBox(LABELS[name])
-            row.addWidget(check)
-        form.addRow("Normal sources", holder)
-        for name, label in (("resolution", "Surface raster resolution"), ("weights", "Depth weight (comma-separated variants)"),
+            source.addItem(LABELS[name], name)
+        widgets["sources"] = source
+        form.addRow("Normal source", source)
+        for name, label in (("resolution", "Surface raster resolution"), ("weights", "Depth weight"),
                             ("depth_filter", "Depth filter scale (XP units)")):
             widgets[name] = QLineEdit()
             form.addRow(label, widgets[name])
 
         def enable_override(enabled):
-            for widget in (*widgets["sources"].values(), *(widgets[key] for key in SURFACE_PARAMETERS[1:])):
+            for widget in (widgets[key] for key in SURFACE_PARAMETERS):
                 widget.setEnabled(enabled or active == names[0])
 
         override.toggled.connect(enable_override)

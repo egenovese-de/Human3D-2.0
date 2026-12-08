@@ -98,7 +98,7 @@ class SuperMeshDesktopTests(unittest.TestCase):
             folder = Path(work)
             settings = QSettings(str(folder / "fixture.ini"), QSettings.Format.IniFormat)
             settings.setValue("highpoly/grid", 128)
-            settings.setValue("postxp/options", json.dumps({"sources": ["S2", "S1"], "resolution": 32}))
+            settings.setValue("postxp/options", json.dumps({"sources": ["S1"], "resolution": 32}))
             provider = Provider()
             window = EmpiricalWindow({}, "fixture", settings=settings, reopen=False, xp_backend=provider)
             self.addCleanup(window.close)
@@ -121,7 +121,7 @@ class SuperMeshDesktopTests(unittest.TestCase):
             details = result.metadata["diagnostics"]
             self.assertEqual(result.metadata["request"]["photos"]["photos"][0]["name"], primary.name)
             self.assertTrue(details["regional_results"])
-            self.assertTrue(any("Optional predictor" in warning for warning in details["warnings"].values()))
+            self.assertEqual(details["architecture"], "C")
             self.assertGreater(details["replacement_counts"]["target"], 0)
             if multi:
                 self.assertGreater(details["replacement_counts"]["support"], 0)
@@ -135,7 +135,8 @@ class SuperMeshDesktopTests(unittest.TestCase):
             faces = np.load(result.file("faces.npy"))
             for a, b, c in faces:
                 counts.update(tuple(sorted(edge)) for edge in ((a, b), (b, c), (c, a)))
-            self.assertEqual(set(counts.values()), {2})
+            self.assertLessEqual(max(counts.values()), 2)
+            self.assertTrue(any(g["independent_faces"] > 0 for g in details["replacement_sources"]))
             region = next(i for i in range(window.results.count())
                           if (item := window.results.itemData(i)) is not None and item.id == details["regional_results"][0])
             window.results.setCurrentIndex(region)
@@ -151,7 +152,7 @@ class SuperMeshDesktopTests(unittest.TestCase):
                                  selected.metadata["diagnostics"]["triangles"])
             window.close()
 
-    def test_single_photo_and_missing_optional_model(self):
+    def test_single_photo_replaces_native_geometry(self):
         self.exercise(False)
 
     def test_partial_support_registration_preserves_target_priority(self):

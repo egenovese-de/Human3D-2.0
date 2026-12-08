@@ -76,7 +76,11 @@ def normal_evidence(directory, source, target, isolation, mask, job, name, highp
     if name == "S2":
         identity.append(highpoly.settings.normal_fov)
 
+    cache_status = "hit"
+
     def build():
+        nonlocal cache_status
+        cache_status = "miss"
         progress(f"Predicting {name} surface normals")
         if not (job / "photo-crop.png").is_file():
             prepare_frames(source, crop, mask, job)
@@ -86,4 +90,5 @@ def normal_evidence(directory, source, target, isolation, mask, job, name, highp
         return {"normals": vectors, "metadata": json.dumps(metadata)}
 
     cache, data = cached(directory, name, identity, ("normals", "metadata"), build, cancel)
-    return data["normals"], {"cache_asset": cache.name, **json.loads(data["metadata"].item())}
+    return data["normals"], {"cache_asset": cache.name, "cache_status": cache_status,
+                             **json.loads(data["metadata"].item())}

@@ -121,7 +121,8 @@ def run(model, path, output, settings, timed, status):
                         status(f"Reduced query batch to {batch} after an allocation failure")
 
                 count = timed(timings, "Reconstructing volume", evaluate, grid, field, query, batch,
-                              settings.coarse, settings.tolerance, settings.margin, status)
+                              settings.coarse, settings.tolerance, settings.margin, status,
+                              isovalue=settings.isovalue)
             del model.net
             gc.collect()
             transform = np.diag([2 / grid, -2 / grid, 2 / grid, 1])

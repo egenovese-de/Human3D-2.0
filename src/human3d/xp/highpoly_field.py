@@ -4,7 +4,7 @@ from time import perf_counter
 import numpy as np
 
 
-def evaluate(n, field, query, batch, coarse, tolerance, margin, notify):
+def evaluate(n, field, query, batch, coarse, tolerance, margin, notify, *, isovalue=0.5):
     dirty = np.ones((n, n, n), dtype=bool)
     # Match the pinned octree's open boundary convention.
     dirty[-1, :, :] = dirty[:, -1, :] = dirty[:, :, -1] = False
@@ -42,7 +42,7 @@ def evaluate(n, field, query, batch, coarse, tolerance, margin, notify):
                 for corner in corners[1:]:
                     np.minimum(low, corner, out=low)
                     np.maximum(high, corner, out=high)
-                skip = center[x0:x1] & (high-low < tolerance) & ((high < 0.5 - margin) | (low > 0.5 + margin))
+                skip = center[x0:x1] & (high-low < tolerance) & ((high < isovalue - margin) | (low > isovalue + margin))
                 np.copyto(fill[x0:x1], (low+high)*.5, where=skip)
             del values, center, corners, low, high, skip
             # Iterate in the pinned implementation's lexicographic write order.

@@ -17,10 +17,10 @@ def depths(vertices, faces, size, cancel):
     return front, back
 
 
-def low_frequency(front, mask, scale):
+def low_frequency(front, mask, scale, *, raster_size=None):
     if not scale:
         return np.where(mask, front, np.nan)
-    sigma = len(front) * scale / 2
+    sigma = (raster_size or len(front)) * scale / 2
     numerator = ndimage.gaussian_filter(np.where(mask, front, 0), sigma)
     denominator = ndimage.gaussian_filter(mask.astype(np.float32), sigma)
     low = np.full(front.shape, np.nan, np.float32)

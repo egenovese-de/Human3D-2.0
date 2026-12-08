@@ -14,7 +14,7 @@ from .postxp_evidence import cached
 AXES = np.array([1., -1., -1.])
 REGIONS = ("head/face", "neck", "chest", "abdomen/waist", "pelvis/gluteal") + tuple(
     f"{side} {part}" for side in ("left", "right")
-    for part in ("upper arm", "forearm", "hand", "thigh", "knee", "lower leg", "foot")
+    for part in ("shoulder", "upper arm", "elbow", "forearm", "wrist", "hand", "thigh", "knee", "lower leg", "ankle", "foot")
 )
 UNASSIGNED = "unassigned visible surface"
 # Anchor sets align rotations as well as origins. Sets have regional alternatives
@@ -28,6 +28,10 @@ ANCHORS = {
 }
 for index, side in enumerate(("left", "right")):
     ANCHORS.update({
+        f"{side} shoulder": (11, 12, 13 + index, 23 + index),
+        f"{side} elbow": tuple(i + index for i in (11, 13, 15, 17)),
+        f"{side} wrist": tuple(i + index for i in (13, 15, 19, 21)),
+        f"{side} ankle": tuple(i + index for i in (25, 27, 29, 31)),
         f"{side} upper arm": tuple(i + index for i in (11, 13, 15)) + (12 - index,),
         f"{side} forearm": tuple(i + index for i in (13, 15, 17, 19, 21)),
         f"{side} hand": tuple(i + index for i in (15, 17, 19, 21)),
@@ -188,12 +192,16 @@ def segments(joints):
         shoulder, elbow, wrist, hip, knee, ankle, heel, tip = joints[
             [index + i for index in (11, 13, 15, 23, 25, 27, 29, 31)]]
         result.update({
-            f"{side} upper arm": (shoulder * .8 + elbow * .2, elbow),
-            f"{side} forearm": (elbow, wrist),
+            f"{side} shoulder": (shoulder, shoulder * .84 + elbow * .16),
+            f"{side} upper arm": (shoulder * .8 + elbow * .2, elbow * .88 + shoulder * .12),
+            f"{side} elbow": (shoulder * .12 + elbow * .88, elbow * .88 + wrist * .12),
+            f"{side} wrist": (wrist * .9 + elbow * .1, wrist),
+            f"{side} ankle": (knee * .1 + ankle * .9, ankle),
+            f"{side} forearm": (elbow * .87 + wrist * .13, wrist * .89 + elbow * .11),
             f"{side} hand": (wrist, midpoint((17 + i, 19 + i, 21 + i))),
             f"{side} thigh": (hip, hip * .22 + knee * .78),
             f"{side} knee": (hip * .18 + knee * .82, knee * .82 + ankle * .18),
-            f"{side} lower leg": (knee * .78 + ankle * .22, ankle),
+            f"{side} lower leg": (knee * .78 + ankle * .22, knee * .11 + ankle * .89),
             f"{side} foot": (midpoint((27 + i, 29 + i)), tip),
         })
     return {name: pair for name, pair in result.items() if np.isfinite(pair).all()}

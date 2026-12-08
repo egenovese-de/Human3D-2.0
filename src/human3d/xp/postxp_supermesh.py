@@ -1,24 +1,22 @@
 """Automatic target-frame postXP workflow and publication."""
 from dataclasses import asdict, dataclass
 from hashlib import sha256
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from uuid import uuid4
 
 import numpy as np
-from scipy import ndimage
 
 from ..originals import OriginalStore
-from ..reconstruction import write_json
 from .backend import check_cancel, sha
 from .highpoly import HighPolyService
 from .highpoly_mesh import BLOCK
-from .highpoly_photo import project
-from .postxp import LABELS, PostXPSettings, triangulate
+from .highpoly_photo import project, rasterize
+from .postxp import LABELS, PostXPSettings, compact
 from .postxp_evidence import cached, normal_evidence
-from .postxp_fusion import depths, fuse_front, observe, patch_displacements, pixel_depth_range, seam_residual, solve_patch, stitch
+from .postxp_fusion import observe, pixel_depth_range
+from .postxp_replace import footprint, layers, replace_surface, solve_chart
 from .postxp_views import REGIONS, UNASSIGNED, label_points, register, segments, view_evidence, view_identity
 from .service import verified
 
@@ -41,8 +39,8 @@ def region_map(front, parts):
     return indices
 
 
-def initial_attribution(vertices, faces, front, back, view, cancel, *, image_labels=False):
-    foreground, skin, covered, framed = view.raster(len(front))
+def initial_attribution(vertices, faces, front, back, view, cancel, *, image_labels=False, evidence=None):
+    foreground, skin, covered, framed = evidence if evidence is not None else view.raster(len(front))
     rows, cols, points = pixel_points(front)
     mid = (points[:, 2] + back[rows, cols]) * .5
     finite = mid[np.isfinite(mid)]
@@ -87,30 +85,30 @@ class _Attempt:
         self.attempt = uuid4().hex
         self.started = perf_counter()
         self.solver_revision = [sha(Path(__file__).with_name(module))
-                                for module in ("postxp.py", "postxp_fusion.py")]
+                                for module in ("postxp.py", "postxp_fusion.py", "postxp_replace.py")]
+        self.layer_revision = sha(Path(__file__).with_name("highpoly_photo.py"))
         self.warnings = {}
         self.regional = []
         self.normals = {}
         self.working_normal = None
-        self.working_support = None
+        self.projected_evidence = {}
         self.reference_use = {"target": 0, "support": 0}
 
     def view(self, photo, *, isolation=None, mask=None):
         return view_evidence(self.directory, self.originals.path(photo.digest), photo, self.highpoly.settings,
                              self.highpoly.pose_model, self.cancel, isolation=isolation, mask=mask)
 
+    def raster(self, view, size):
+        key = view.photo.digest, size
+        if key not in self.projected_evidence:
+            self.projected_evidence[key] = view.raster(size)
+        return self.projected_evidence[key]
+
     def publish(self, stage, mesh, details, parent=None, files=()):
         result = self.highpoly.publish(self.target, self.attempt, stage, mesh, details, files,
                                        parent, None, self.started, self.cancel)
         self.progress(result)
         return result
-
-    def depth_maps(self, vertices, faces, size, extra=None):
-        identity = [self.mesh_identity, size, extra]
-        _, data = cached(self.directory, "depth", identity, ("front", "back"),
-                         lambda: dict(zip(("front", "back"), depths(vertices, faces, size, self.cancel))),
-                         self.cancel)
-        return data["front"], data["back"]
 
     def normal(self, view, name, job):
         key = view.photo.digest, name
@@ -137,352 +135,215 @@ class _Attempt:
         self.working_normal = key, normal
         return normal
 
-    def patches(self, view, region, front, domain, options, job, parent, *, transform=None, rear=None, attachment=None):
-        if not (domain & np.isfinite(front)).any():
-            return
-        selected = False
-        for name in dict.fromkeys(options.sources):
-            normal = self.normal(view, name, job)
-            if normal is None:
-                continue
-            vectors, provenance = normal
-            for weight in dict.fromkeys(options.weights):
-                def build():
-                    self.progress(f"Integrating {region} · {view.photo.name} · {LABELS[name]}")
-                    solved = solve_patch(front, domain, vectors, options, weight, self.cancel,
-                                         rear=rear, attachment=attachment)
-                    if solved is None:
-                        raise ValueError("No visible projected geometry for this region.")
-                    surface, (points, faces) = solved
-                    return {"field": surface, "vertices": points, "faces": faces}
+    def chart(self, view, name, domain, front, behind, options, job, parent, transform=None):
+        source = options.sources[0]
+        if len(options.sources) > 1 or len(options.weights) > 1:
+            self.warnings["Legacy variants"] = "Only the first explicitly saved source and weight are used."
+        prediction = self.normal(view, source, job)
+        if prediction is None:
+            return None
+        vectors, provenance = prediction
+        status = "hit"
+        def build():
+            nonlocal status
+            status = "miss"
+            self.progress(f"Integrating {name} · {view.photo.name} · {LABELS[source]}")
+            points, triangles, field, absolute = solve_chart(front, behind, domain, vectors, options, self.cancel)
+            return dict(vertices=points, faces=triangles, field=field, absolute=absolute)
 
-                try:
-                    identity = [self.mesh_identity, self.solver_revision, view_identity(view), region, provenance["cache_asset"],
-                                options.resolution, options.depth_filter, weight,
-                                sha256(domain.tobytes() + front.tobytes()).hexdigest(),
-                                sha256(rear.tobytes()).hexdigest() if rear is not None else None,
-                                sha256(attachment.tobytes()).hexdigest() if attachment is not None else None]
-                    cache, data = cached(self.directory, "surface", identity, ("field", "vertices", "faces"),
-                                         build, self.cancel)
-                    points = data["vertices"] if transform is None else transform.inverse(data["vertices"])
-                    if not np.isfinite(points).all():
-                        raise ValueError("The region could not be represented in target coordinates.")
-                except (ArithmeticError, OSError, RuntimeError, ValueError) as error:
-                    check_cancel(self.cancel)
-                    self.warnings[f"{view.photo.name} · {region} · {name}"] = str(error)
-                    continue
-                label = f"postXP · {region} · {name} · λ={weight:g}"
-                if transform is not None:
-                    label += f" · {view.photo.name}"
-                details = {"experimental_method": "postXP", "region": region,
-                           "surface_resolution": options.resolution, "configuration": name,
-                           "depth_reference_weight": weight, "depth_filter": options.depth_filter,
-                           "source_photo": view.photo.name, "source_photo_sha256": view.photo.digest,
-                           "normal_prediction": provenance, "surface_cache_asset": cache.name,
-                           "surface_role": "photo-visible outer surface", "target_frame": self.target.digest}
-                if transform is not None:
-                    details["registration"] = {"rms_in_support_crop": transform.rms, "correspondences": transform.count}
-                result = self.publish(label, (points, data["faces"]), details, parent)
-                self.regional.append(result.id)
-                # Additional variants remain independently inspectable. The
-                # first successful configured variant supplies this view.
-                if not selected:
-                    selected = True
-                    yield result, data["field"]
-
-    def assign(self, indices, geometry, occlusion, domain, field, group, transform=None):
-        front, back = occlusion
-        variation = pixel_depth_range(front)
-        domain, residual = seam_residual(front, field, domain)
-        count = 0
-        for start in range(0, len(indices), BLOCK):
+        try:
+            identity = [self.solver_revision, view_identity(view), provenance["cache_asset"], asdict(options),
+                        sha256(domain.tobytes() + front.tobytes() + behind.tobytes()).hexdigest()]
+            asset, data = cached(self.directory, "replacement-chart", identity,
+                                 ("vertices", "faces", "field", "absolute"), build, self.cancel)
+        except (ValueError, ArithmeticError, RuntimeError, OSError) as error:
             check_cancel(self.cancel)
-            rows = indices[start:start + BLOCK]
-            triangles = geometry[self.faces[rows]]
-            selected, delta = patch_displacements(triangles, front, back, variation, domain, residual,
-                                                   transform.inverse if transform is not None else None)
-            changed = np.isfinite(delta).all(1) & np.any(delta != 0, axis=1)
-            chosen = rows[selected[changed]]
-            self.groups[chosen] = group
-            self.delta[chosen] = delta[changed]
-            count += len(chosen)
-        return count
+            self.warnings[f"{view.photo.name} · {name}"] = str(error)
+            return None
+        self.progress(f"Chart {status} · {name} · {view.photo.name}")
+        points, triangles = data["vertices"], data["faces"]
+        aligned = points if transform is None else transform.inverse(points)
+        details = dict(experimental_method="postXP", architecture="C", region=name,
+                       source_photo=view.photo.name, source_photo_sha256=view.photo.digest,
+                       configuration=source, depth_reference_weight=options.weights[0],
+                       depth_filter=options.depth_filter, surface_resolution=options.resolution,
+                       normal_prediction={**provenance, "output_dimensions": list(vectors.shape)},
+                       evidence_cache=asset.name, chart_cache=status, absolute_samples=int(data["absolute"].sum()),
+                       relative_only_samples=int(np.isfinite(data["field"]).sum()-data["absolute"].sum()),
+                       outcome="partial" if not data["absolute"].any() else "complete",
+                       registration="target identity" if transform is None else {
+                           "rotation": transform.rotation.tolist(), "scale": transform.scale,
+                           "translation": transform.offset.tolist(), "landmark_rms": transform.rms,
+                           "correspondences": transform.count, "camera": "crop-relative orthographic"})
+        result = self.publish(f"postXP C · {name} · {LABELS[source]}", (aligned, triangles), details, parent)
+        self.regional.append(result.id)
+        return points, aligned, triangles, data["field"], data["absolute"], details, result.id
+
+    def apply_chart(self, chart, candidate, front, behind, camera_vertices, side):
+        points, aligned, triangles, field, absolute, details, artifact = chart
+        yx = np.rint(project(points, len(field))).astype(int)
+        placed = absolute[yx[:,1], yx[:,0]]
+        use = placed[triangles].all(axis=1)
+        if not use.any():
+            return
+        patch_field = np.full(field.shape, np.nan, np.float32)
+        used = yx[np.unique(triangles[use])]
+        patch_field[used[:,1],used[:,0]] = field[used[:,1],used[:,0]]
+        chosen = footprint(camera_vertices, self.faces, front, behind, patch_field, candidate, self.cancel)
+        if not chosen.any():
+            self.warnings[artifact] = "Independent chart retained separately. No corresponding visible shell cut."
+            return
+        self.progress(f"Trimming native shell and stitching {details['region']} · {details['source_photo']}")
+        native_ids = self.native_ids[chosen]
+        points, faces, tags, unmatched = replace_surface(self.vertices, self.faces, aligned,
+                                                        triangles[use], chosen, self.cancel)
+        group = len(self.group_info)
+        self.groups[native_ids] = group
+        self.vertices,self.faces = points,faces
+        self.native_ids = np.concatenate((self.native_ids[~chosen], np.full(np.count_nonzero(tags), -1)))
+        self.face_sources = np.concatenate((self.face_sources[~chosen], np.where(tags[tags != 0] == 1, group, -2)))
+        self.reference_use[side] += int(chosen.sum())
+        self.group_info.append({**details, "source": details["source_photo_sha256"], "surface_artifact": artifact,
+                                "native_faces_removed": int(chosen.sum()), "independent_faces": int((tags == 1).sum()),
+                                "transition_faces": int((tags == 2).sum()), "unmatched_boundary_edges": unmatched})
+        if unmatched:
+            self.warnings[artifact] = f"{unmatched} cut/chart boundary edges were not paired."
+
+    def layer_maps(self, vertices, faces, size, identity):
+        key = [size, identity, self.layer_revision]
+        _, data = cached(self.directory, "surface-layers", key, ("front", "behind"),
+                         lambda: dict(zip(("front","behind"), layers(vertices,faces,size,self.cancel))), self.cancel)
+        return data["front"],data["behind"]
 
     def run(self):
         self.highpoly.results_directory.mkdir(exist_ok=True)
+        self.progress(f"Resolving Raw HighPoly · {self.target.name}")
         try:
-            self.progress(f"Target · {self.target.name} · resolving Raw HighPoly")
-            raw = self.highpoly.generate(self.target, self.cancel, self.progress, raw_only=True)
-        except (MemoryError, OSError, RuntimeError, ValueError) as error:
+            raw = self.highpoly.generate(self.target,self.cancel,self.progress,raw_only=True)
+        except (MemoryError,OSError,RuntimeError,ValueError) as error:
             check_cancel(self.cancel)
             self.warnings["Raw HighPoly"] = str(error)
-            with TemporaryDirectory(prefix=".postxp-", dir=self.highpoly.results_directory) as work:
-                return self.partial(Path(work))
-
-        self.vertices, self.faces = self.highpoly.mesh(raw)
-        self.mesh_identity = [raw.metadata["artifacts"][name]["sha256"] for name in ("vertices.npy", "faces.npy")]
+            with TemporaryDirectory(prefix=".postxp-",dir=self.highpoly.results_directory) as job:
+                view = self.view(self.target)
+                size = self.settings.resolution
+                empty = np.full((size,size), -np.inf, np.float32)
+                if view.mask:
+                    result = self.chart(view, UNASSIGNED, self.raster(view,size)[0], empty, empty,
+                                        self.settings,Path(job),None)
+                    if result:
+                        return next(row for row in self.highpoly.results() if row.id == result[-1])
+                raise RuntimeError("Raw HighPoly and independently reconstructable foreground unavailable.") from error
+        raw_points, raw_faces = self.highpoly.mesh(raw)
+        self.vertices,self.faces = raw_points,raw_faces
+        self.native_ids = np.arange(len(raw_faces))
+        self.face_sources = np.full(len(raw_faces),-1)
+        self.groups = np.full(len(raw_faces),-1)
+        self.group_info = []
+        identity = [raw.metadata["artifacts"][name]["sha256"] for name in ("vertices.npy","faces.npy")]
         isolation = raw.metadata["diagnostics"]["backend"]["subject_isolation"]
-        mask = verified(raw, "subject-mask.png").read_bytes() if "subject-mask.png" in raw.metadata["artifacts"] else None
-        primary = self.view(self.target, isolation=isolation, mask=mask)
+        mask = verified(raw,"subject-mask.png").read_bytes() if "subject-mask.png" in raw.metadata["artifacts"] else None
+        primary = self.view(self.target,isolation=isolation,mask=mask)
         if primary.issue:
             self.warnings["Target landmarks"] = primary.issue
-        secondary = []
-        # Supports are only inferred in image space here. No supporting image
-        # can trigger a full volumetric PIFuHD pass.
-        for photo in self.service.supporting:
-            if photo.digest == self.target.digest:
-                continue
-            self.progress(f"Support · {photo.name} · finding local observations")
-            try:
-                view = self.view(photo)
-                if view.issue:
-                    self.warnings[photo.name] = view.issue
-                secondary.append(view)
-            except (OSError, ValueError) as error:
-                self.warnings[photo.name] = str(error)
-        base = self.depth_maps(self.vertices, self.faces, self.settings.resolution)
-        self.labels, observation, joints, parts = initial_attribution(
-            self.vertices, self.faces, *base, primary, self.cancel, image_labels=not secondary)
-        protected = (observation == 2) | (observation == 4)
-        self.groups = np.full(len(self.faces), -1, np.int32)
-        self.delta = np.zeros((len(self.faces), 3), dtype=self.vertices.dtype)
-        self.group_info = []
-        self.vertex_regions = [[] for _ in NAMES]
-        vertex_labels = np.full(len(self.vertices), len(REGIONS), dtype=np.int16)
-        if parts and secondary:
-            dimension = next(iter(parts.values()))[0].size
-            for start in range(0, len(self.vertices), BLOCK):
-                check_cancel(self.cancel)
-                vertex_labels[start:start + BLOCK] = label_points(
-                    self.vertices[start:start + BLOCK, :dimension], parts)
-            self.vertex_regions = [np.flatnonzero(vertex_labels == index) for index in range(len(NAMES))]
-        support_info = {view.photo.digest: {"name": view.photo.name, "regions": {}} for view in secondary}
-        if not secondary and not self.settings.regional:
-            with TemporaryDirectory(prefix=".postxp-", dir=self.highpoly.results_directory) as work:
-                return self.single_view(primary, raw, base, observation, parts, Path(work))
-        registrations = []
-        for view in secondary:
-            other = view.joints()
-            transforms = {name: transform for name in REGIONS if (transform := register(name, joints, other))}
-            registrations.append((view, transforms))
-        unresolved = {}
-        with TemporaryDirectory(prefix=".postxp-", dir=self.highpoly.results_directory) as work:
+        size = self.settings.resolution
+        front,behind = self.layer_maps(raw_points,raw_faces,size,identity)
+        back = np.where(np.isfinite(behind),behind,front)
+        labels,observation,joints,_ = initial_attribution(raw_points,raw_faces,front,back,primary,self.cancel,evidence=self.raster(primary,size))
+        self.progress(f"Assigning observed surface domains · {self.target.name}")
+        partitions = segments(primary.crop_points())
+        overrides = {name: self.settings.for_region(name) for name in self.settings.regional if name in NAMES}
+        with TemporaryDirectory(prefix=".postxp-",dir=self.highpoly.results_directory) as work:
             folder = Path(work)
-            current_raster = None
-            for index, name in enumerate(NAMES):
+            atlases = {}
+            for name,options in [*overrides.items(), ("Target visible surface",self.settings)]:
                 check_cancel(self.cancel)
-                indices = np.flatnonzero(self.labels == index)
-                if not len(indices):
-                    if name != UNASSIGNED:
-                        unresolved[name] = "No localized native geometry or correspondence"
+                n = options.resolution
+                f,b = (front,behind) if n==size else self.layer_maps(raw_points,raw_faces,n,identity)
+                fg = self.raster(primary,n)[0]
+                if n not in atlases:
+                    atlases[n] = region_map(np.where(fg,0,np.nan),partitions)
+                atlas = atlases[n]
+                domain = fg & (atlas == NAMES.index(name)) if name in overrides else fg & ~np.isin(
+                    atlas,[NAMES.index(key) for key in overrides])
+                if not domain.any():
                     continue
-                options = self.settings.for_region(name)
-                if current_raster != options.resolution:
-                    current_raster = options.resolution
-                    front, back = base if options.resolution == self.settings.resolution else self.depth_maps(
-                        self.vertices, self.faces, options.resolution)
-                    projected_regions = region_map(front, parts)
-                    foreground, _, covered, _ = primary.raster(options.resolution)
-                focal = projected_regions == index
-                # Neighboring regions overlap at the raster scale for integration
-                # while a native triangle belongs to only one final replacement.
-                domain = ndimage.binary_dilation(focal) & foreground
-                for _, field in self.patches(primary, name, front, domain, options, folder, raw.id):
-                    allowed = indices[protected[indices]]
-                    group = len(self.group_info)
-                    count = self.assign(allowed, self.vertices, (front, back), domain & ~covered, field, group)
-                    self.group_info.append({"region": name, "source": self.target.digest, "triangles": count})
-                    self.reference_use["target"] += count
-                candidates = [(view, transforms) for view, transforms in registrations if name in transforms]
-                candidates.sort(key=lambda item: (item[1][name].rms / item[1][name].scale, -item[1][name].count))
-                for view, transforms in candidates:
-                    remaining = indices[~protected[indices] & (self.groups[indices] < 0)]
-                    if not len(remaining):
-                        break
-                    info = support_info[view.photo.digest]["regions"]
-                    result = self.apply_support(view, name, transforms, options, remaining, observation,
-                                                folder, raw.id)
-                    info[name] = result
-                inferred = int(np.count_nonzero(self.groups[indices] < 0))
-                if inferred:
-                    unresolved[name] = f"{inferred} original triangles retained as inferred/reference surface"
-            for view, transforms in registrations:
-                record = support_info[view.photo.digest]
-                record["registered_regions"] = list(transforms)
-                if not record["regions"]:
-                    record["reason"] = "No usable regional correspondence" if not transforms else "No unresolved patch with usable coverage"
-            details = self.details(unresolved, support_info)
-            details["reference_result"] = raw.id
-            details["native_face_observation_counts"] = {
-                name: int(np.count_nonzero(observation == index)) for index, name in enumerate(
-                    ("outside frame", "occluded or unresolved", "visible outer surface, material unknown", "possible clothing",
-                     "visible skin-color candidate"))}
-            details["fusion_key"] = sha256(json.dumps([self.mesh_identity, view_identity(primary),
-                                                     [view_identity(view) for view in secondary],
-                                                     asdict(self.settings), self.group_info,
-                                                     sorted(normal["cache_asset"] for normal in self.normals.values()
-                                                            if normal is not None), self.warnings],
-                                                    sort_keys=True).encode()).hexdigest()
-            fusion_identity = [details["fusion_key"], sha256(self.groups.tobytes() + self.delta.tobytes()).hexdigest()]
-
-            def assemble():
-                self.progress("Stitching the registered patches and retained native triangles")
-                return dict(zip(("vertices", "faces"),
-                                stitch(self.vertices, self.faces, self.groups, self.delta, self.cancel)))
-
-            _, fused = cached(self.directory, "supermesh", fusion_identity, ("vertices", "faces"),
-                              assemble, self.cancel)
-            diagnostic = folder / "postxp-fusion.json"
-            write_json(diagnostic, details)
-            mapping = folder / "postxp-face-provenance.npz"
-            np.savez_compressed(mapping, native_region=self.labels, native_observation=observation,
-                                replacement_source=self.groups)
-            return self.publish("Experimental postXP · SuperMesh", (fused["vertices"], fused["faces"]),
-                                details, raw.id, [diagnostic, mapping])
-
-    def single_view(self, primary, raw, base, observation, parts, folder):
-        front, back = base
-        foreground, _, _, _ = primary.raster(self.settings.resolution)
-        domain = foreground & np.isfinite(front) & np.isfinite(back)
-        # A sole target provides the visible outer surface, including clothing.
-        # Material guesses remain provenance and cannot cut holes in that surface.
-        protected = observation >= 2
-        selected = np.flatnonzero(protected)
-        unresolved = {}
-        labels = region_map(front, parts)
-        output = None
-        for solved, field in self.patches(primary, "connected photo surface", front, domain,
-                                          self.settings, folder, raw.id, rear=back, attachment=domain):
-            configuration = solved.metadata["diagnostics"]
-            output = self.coherent_result(primary, raw, front, back, field, domain, selected,
-                                          configuration, observation, folder)
-            for index, name in enumerate(NAMES):
-                self.progress(f"Publishing {name} · {primary.photo.name}")
-                active = (labels == index) & np.isfinite(field)
-                if not active.any():
-                    unresolved[name] = "No localized visible sample"
-                    continue
-                ids = np.full(active.shape, -1, np.int32)
-                ids[active] = np.arange(np.count_nonzero(active))
+                result = self.chart(primary,name,domain,f,b,options,folder,raw.id)
+                if result:
+                    self.apply_chart(result,self.native_ids>=0,f,np.where(np.isfinite(b),b,f),
+                                     self.vertices,"target")
+                    if name == "Target visible surface":
+                        points, _, triangles, _, _, details, artifact = result
+                        cols, rows = np.rint(project(points[triangles].mean(axis=1), n)).astype(int).T
+                        owners = atlas[rows, cols]
+                        for index, region_name in enumerate(REGIONS):
+                            selected = triangles[owners == index]
+                            if len(selected):
+                                check_cancel(self.cancel)
+                                region = self.publish(f"postXP C · {region_name}", compact(points, selected),
+                                                      {**details, "region": region_name, "chart_artifact": artifact},
+                                                      artifact)
+                                self.regional.append(region.id)
+            for photo in dict.fromkeys(p.digest for p in self.service.supporting if p.digest != self.target.digest):
+                support = next(p for p in self.service.supporting if p.digest == photo)
+                self.progress(f"Acquiring complementary evidence · {support.name}")
                 try:
-                    mesh = triangulate(ids, field[active])
-                except ValueError:
-                    unresolved[name] = "Visible samples do not span a triangular patch"
+                    view = self.view(support)
+                except (OSError,ValueError,RuntimeError) as error:
+                    check_cancel(self.cancel)
+                    self.warnings[support.name] = str(error)
                     continue
-                details = {**configuration, "region": name, "regional_partition": "projected pose landmarks"}
-                region = self.publish(f"postXP · {name} · {configuration['configuration']}", mesh, details, solved.id)
-                self.regional.append(region.id)
-        if output is not None:
-            mesh, details, mapping = output
-            return self.publish("Experimental postXP · SuperMesh", mesh,
-                                {**details, "regional_results": self.regional,
-                                 "unresolved": {**details["unresolved"], **unresolved},
-                                 "warnings": self.warnings}, raw.id, [mapping])
-        details = self.details({"body": "Selected normal prediction unavailable or unsolvable"}, {})
-        details["reference_result"] = raw.id
-        details["requested_normal_sources"] = list(self.settings.sources)
-        return self.publish("Experimental postXP · SuperMesh (reference only)", (self.vertices, self.faces),
-                            details, raw.id)
-
-    def coherent_result(self, primary, raw, front, back, field, domain, indices, configuration, observation, folder):
-        count = self.assign(indices, self.vertices, (front, back), domain, field, 0)
-        self.reference_use["target"] = count
-        self.group_info.append({"source": self.target.digest, "triangles": count, "region": "connected photo surface"})
-        inferred = self.groups < 0
-        unresolved = {name: int(np.count_nonzero(inferred & (self.labels == index)))
-                      for index, name in enumerate(NAMES) if np.any(inferred & (self.labels == index))}
-        details = {**self.details(unresolved, {}), "reference_result": raw.id,
-                   "normal_prediction": configuration["normal_prediction"],
-                   "configuration": configuration["configuration"],
-                   "depth_reference_weight": configuration["depth_reference_weight"],
-                   "depth_filter": configuration["depth_filter"],
-                   "fusion": "connected screened depth with native attachment, shared native vertices",
-                   "requested_normal_sources": list(self.settings.sources),
-                   "single_photo_region_transforms": "identity"}
-        selected = ~inferred
-        identity = [self.mesh_identity, view_identity(primary), configuration["surface_cache_asset"],
-                    sha256(selected.tobytes()).hexdigest(), *self.solver_revision]
-        def assemble():
-            self.progress("Applying the continuous depth field through shared mesh edges")
-            return dict(zip(("vertices", "faces"),
-                            fuse_front(self.vertices, self.faces, selected, front, domain, field, self.cancel)))
-        _, fused = cached(self.directory, "supermesh", identity, ("vertices", "faces"), assemble, self.cancel)
-        mapping = folder / "postxp-face-provenance.npz"
-        np.savez_compressed(mapping, native_region=self.labels, native_observation=observation,
-                            replacement_source=self.groups)
-        return (fused["vertices"], fused["faces"]), details, mapping
-
-    def support_proxy(self, view, transforms):
-        if self.working_support is not None and self.working_support[0] == view.photo.digest:
-            return self.working_support[1:]
-        torso = transforms.get("chest") or transforms.get("pelvis/gluteal")
-        common = torso or min(transforms.values(), key=lambda item: item.rms / item.scale)
-        mapped = common.apply(self.vertices).astype(self.vertices.dtype)
-        for name, transform in transforms.items():
-            check_cancel(self.cancel)
-            members = self.vertex_regions[REGIONS.index(name)]
-            mapped[members] = transform.apply(self.vertices[members])
-        identity = {name: [transform.rotation.tolist(), transform.scale, transform.offset.tolist()]
-                    for name, transform in transforms.items()}
-        self.working_support = view.photo.digest, mapped, identity
-        return mapped, identity
-
-    def apply_support(self, view, region, transforms, options, indices, observation, job, parent):
-        transform = transforms[region]
-        note = {"registration_rms_in_support_crop": transform.rms, "correspondences": transform.count,
-                "replaced_triangles": 0}
-        if view.mask is None:
-            return {**note, "reason": "No localized supporting foreground for a visibility test"}
-        self.progress(f"Registering {region} · {view.photo.name}")
-        posed, registration_key = self.support_proxy(view, transforms)
-        mapped = posed.copy()
-        region_faces = self.faces[self.labels == REGIONS.index(region)]
-        members = np.unique(region_faces)
-        mapped[members] = transform.apply(self.vertices[members])
-        transform_key = [view_identity(view), registration_key, region]
-        front, back = self.depth_maps(mapped, self.faces, options.resolution, transform_key)
-        patch_front, _ = self.depth_maps(mapped, region_faces, options.resolution, [*transform_key, "region only"])
-        foreground, skin, covered, _ = view.raster(options.resolution)
-        variation = pixel_depth_range(front)
-        with np.errstate(invalid="ignore"):
-            overlapped = np.isfinite(patch_front) & (np.abs(patch_front - front) <= variation)
-        domain = overlapped & foreground
-        if not domain.any():
-            return {**note, "reason": "The registered patch is outside foreground or occluded"}
-        for _, field in self.patches(view, region, front, domain, options, job, parent, transform=transform):
-            group = len(self.group_info)
-            count = 0
-            edges = observation[indices] == 3
-            if (~edges).any():
-                count += self.assign(indices[~edges], mapped, (front, back), domain & ~covered, field, group, transform)
-            if edges.any() and skin.any():
-                count += self.assign(indices[edges], mapped, (front, back), domain & skin, field, group, transform)
-            self.reference_use["support"] += count
-            self.group_info.append({"region": region, "source": view.photo.digest, "triangles": count})
-            note["replaced_triangles"] = count
-        return note
-
-    def details(self, unresolved, supports):
-        return {"experimental_method": "postXP", "surface_resolution": self.settings.resolution,
-                "outcome": "partial" if unresolved or self.warnings else "complete",
-                "regional_results": self.regional, "unresolved": unresolved, "warnings": self.warnings,
-                "supporting_views": supports, "replacement_counts": self.reference_use,
-                "replacement_sources": self.group_info if hasattr(self, "group_info") else [],
-                "target_frame": self.target.digest,
-                "coverage_method": "foreground, native depth visibility and face-seeded material candidates"}
-
-    def partial(self, job):
-        primary = self.view(self.target)
-        if not primary.mask:
-            raise RuntimeError(f"No native volume or localized foreground for {self.target.name}. "
-                               f"{self.warnings['Raw HighPoly']}")
-        foreground, _, _, _ = primary.raster(self.settings.resolution)
-        front = np.where(foreground, 0, np.nan).astype(np.float32)
-        self.mesh_identity = ["relative-depth-partial", primary.photo.digest]
-        solved = list(self.patches(primary, UNASSIGNED, front, foreground, self.settings, job, None))
-        if not solved:
-            raise RuntimeError("No native volume or solvable normal surface was available.")
-        points, faces = self.highpoly.mesh(solved[0][0])
-        details = self.details({region: "No native depth reference" for region in REGIONS}, {})
-        details["surface_role"] = "relative depth only; no closed body or absolute depth"
-        return self.publish("Experimental postXP · SuperMesh (partial surface)", (points, faces), details)
+                registered = False
+                raster = {}
+                support_joints = view.joints()
+                for index,name in enumerate(REGIONS):
+                    retained = self.native_ids >= 0
+                    candidate = retained.copy()
+                    candidate[retained] = (observation[self.native_ids[retained]] < 2) & (labels[self.native_ids[retained]] == index)
+                    if not candidate.any():
+                        continue
+                    transform = register(name,joints,support_joints)
+                    if transform is None or view.mask is None:
+                        continue
+                    registered = True
+                    options = self.settings.for_region(name)
+                    n = options.resolution
+                    if n not in raster:
+                        raster[n] = self.raster(view,n)[0]
+                    self.progress(f"Registering {name} · {support.name}")
+                    mapped = transform.apply(raw_points)
+                    spec = [identity, transform.rotation.tolist(),transform.scale,transform.offset.tolist()]
+                    f,b = self.layer_maps(mapped,raw_faces,n,spec)
+                    ownership = self.native_ids[candidate]
+                    with np.errstate(invalid="ignore"):
+                        region_front = rasterize(mapped,raw_faces[ownership],n,self.cancel)
+                        overlap = np.isfinite(region_front) & (np.abs(region_front-f) <= pixel_depth_range(f))
+                    domain = raster[n] & overlap
+                    if not domain.any():
+                        continue
+                    result = self.chart(view,name,domain,f,b,options,folder,raw.id,transform)
+                    if result:
+                        result[5]["registration"]["foreground_proxy_overlap_samples"] = int(domain.sum())
+                        self.apply_chart(result,candidate,f,np.where(np.isfinite(b),b,f),
+                                         transform.apply(self.vertices),"support")
+                if not registered:
+                    self.warnings[support.name] = view.issue or "No observable complementary region with solvable registration."
+            if not self.group_info:
+                stage = "Experimental postXP · SuperMesh (reference only)"
+            elif self.warnings:
+                stage = "Experimental postXP · SuperMesh C (partial)"
+            else:
+                stage = "Experimental postXP · SuperMesh C"
+            provenance = folder / "postxp-face-provenance.npz"
+            np.savez_compressed(provenance,native_region=labels,native_observation=observation,
+                                replacement_source=self.groups,final_face_source=self.face_sources,
+                                final_native_face=self.native_ids)
+            used, reindex = np.unique(self.faces,return_inverse=True)
+            mesh = self.vertices[used], reindex.reshape(self.faces.shape)
+            return self.publish(stage,mesh,dict(experimental_method="postXP",architecture="C",
+                                surface_resolution=size,reference_result=raw.id, target_frame=self.target.digest,
+                                regional_results=self.regional,replacement_counts=self.reference_use,
+                                replacement_sources=self.group_info,warnings=self.warnings,
+                                requested_normal_sources=list(self.settings.sources),
+                                supporting_photos=[photo.digest for photo in self.service.supporting],
+                                outcome="partial" if self.warnings or not self.group_info else "complete"),
+                                raw.id,[provenance])

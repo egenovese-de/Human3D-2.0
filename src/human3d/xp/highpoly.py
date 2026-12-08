@@ -29,6 +29,7 @@ SCHEMA = 1
 CACHE_VERSION = 1
 # Pre-configurable-isovalue revisions produce identical geometry at 0.5.
 # Preserve their exact cache identities for LF and Windows CRLF checkouts.
+PRE_ISOVALUE_SAMPLER = ({'highpoly_field.py': '79293bcf9101366ad02954883c8cfe08caca9c08c6184a093cf17e3233b8b11b', 'highpoly_inference.py': 'b097818106eb57d4155606ff41dd1476358bbf05e68fe3ad3c68b3c2c4d82eeb'}, {'highpoly_field.py': '0e6663225221a97eff80c1d78d037cf33d22459759efd3a3daa99a92eff05bb5', 'highpoly_inference.py': 'c543121b3b3e7fdeee7501a77ce943c973542c95da6d5ae1c7e60bbad48424b1'})
 LEGACY_EXTRACTOR_HASHES = {
     'highpoly_inference.py': (
         'f56234affb7f06e11e548790700412d0970abc6556ffcc0abbdc6546db29e6c7',
@@ -80,7 +81,7 @@ class HighPolyService:
                 continue
         return sorted(results, key=lambda result: (result.metadata["finished_at"], result.id), reverse=True)
 
-    def raw_key(self, digest, mask_digest, *, legacy_line_endings=None):
+    def raw_key(self, digest, mask_digest, *, legacy_line_endings=None, compatible_sampler=None):
         settings = asdict(self.settings)
         for key in ("mask", "repair", "repair_connectivity", "repair_denoise", "repair_self_intersections",
                     "deformation_sweeps", "anatomy", "refine",
@@ -92,6 +93,8 @@ class HighPolyService:
             name: sha(Path(__file__).with_name(name))
             for name in ("highpoly_field.py", "highpoly_inference.py", "pifuhd.py")
         }
+        if compatible_sampler is not None:
+            implementation.update(PRE_ISOVALUE_SAMPLER[compatible_sampler])
         if legacy_line_endings is not None:
             del settings["isovalue"]
             implementation.update({name: choices[legacy_line_endings]
@@ -169,7 +172,8 @@ class HighPolyService:
             key = self.raw_key(target.digest, mask_digest)
             legacy = []
             if self.settings.isovalue == 0.5:
-                legacy = [self.raw_key(target.digest, mask_digest, legacy_line_endings=index) for index in (0, 1)]
+                legacy = [self.raw_key(target.digest, mask_digest, legacy_line_endings=index, compatible_sampler=index) for index in (0, 1)]
+                legacy += [self.raw_key(target.digest, mask_digest, compatible_sampler=index) for index in (0, 1)]
             raw = self.find_raw(key, *legacy)
             if raw is not None:
                 try:

@@ -63,7 +63,7 @@ def registered_normals(normals, active):
     return vectors
 
 
-def normal_system(normals, active, low, cancel, *, depth_interval=None):
+def normal_system(normals, active, low, cancel, *, depth_interval=None, prior_compatibility=True):
     """Assemble two one-sided tangency observations per grid edge."""
     size = len(active)
     step = 2 / size
@@ -92,7 +92,7 @@ def normal_system(normals, active, low, cancel, *, depth_interval=None):
             # Tangency residual for the broad reference direction. Cauchy
             # weights reduce coupling where either observation disagrees.
             mismatch = endpoint[:, axis] + nz * reference_slope
-            weight = 1 / (1 + mismatch ** 2)
+            weight = 1 / (1 + mismatch ** 2) if prior_compatibility else 1.0
             total += weight * nz ** 2
             target = -weight * nz * endpoint[:, axis] * distance
             np.add.at(rhs, first, -target)
@@ -107,9 +107,26 @@ def normal_system(normals, active, low, cancel, *, depth_interval=None):
     return matrix, rhs, ids
 
 
-def integrate(matrix, rhs, low, weight, size, cancel, *, seam=None):
+def integrate(matrix, rhs, low, weight, size, cancel, *, seam=None, reference_weight=None):
     check_cancel(cancel)
     screen = weight * (2 / size) ** 2
+    if reference_weight is not None:
+        _, components = connected_components(matrix, directed=False)
+        _, anchors = np.unique(components, return_index=True)
+        measured = np.bincount(components, weights=reference_weight)
+        diagonal = screen * reference_weight
+        floating = (measured == 0) | (screen == 0)
+        diagonal[anchors[floating]] += 1
+        values = spsolve(matrix + sparse.diags(diagonal, format="csc"),
+                         rhs + screen * reference_weight * low)
+        if not screen:
+            bias = np.bincount(components, weights=reference_weight * (low - values))
+            offsets = np.divide(bias, measured, out=np.zeros_like(bias), where=measured > 0)
+            values += offsets[components]
+        check_cancel(cancel)
+        if not np.isfinite(values).all():
+            raise ArithmeticError("Chart integration produced non-finite depth.")
+        return values
     fixed = np.isfinite(seam) if seam is not None else np.zeros(len(rhs), dtype=bool)
     free = ~fixed
     values = np.empty(len(rhs))
@@ -140,7 +157,7 @@ def integrate(matrix, rhs, low, weight, size, cancel, *, seam=None):
     return values
 
 
-def triangulate(ids, depth):
+def triangulate(ids, depth, *, adjacency=None):
     size = len(ids)
     rows, cols = np.where(ids >= 0)
     vertices = np.column_stack(((cols + .5) * (2 / size) - 1,
@@ -153,6 +170,15 @@ def triangulate(ids, depth):
     second = np.stack([np.where(alternate, ne, nw), np.where(alternate, sw, se),
                        np.where(alternate, se, ne)], axis=-1).reshape(-1, 3)
     faces = np.concatenate((first[(first >= 0).all(axis=1)], second[(second >= 0).all(axis=1)]))
+    if adjacency is not None and len(faces):
+        # The right-angle corner of each grid triangle must be connected to
+        # both axis-aligned neighbors in the integration graph.
+        grid_rows, grid_cols = rows[faces], cols[faces]
+        allowed = np.ones(len(faces), bool)
+        for a,b in ((0,1),(1,2),(2,0)):
+            cardinal = (grid_rows[:,a] == grid_rows[:,b]) | (grid_cols[:,a] == grid_cols[:,b])
+            allowed[cardinal] &= np.asarray(adjacency[faces[cardinal,a],faces[cardinal,b]]).ravel() < 0
+        faces = faces[allowed]
     if not len(faces):
         raise ValueError("The selected surface domain contains no triangle cells.")
     return compact(vertices.astype(np.float32), faces)
