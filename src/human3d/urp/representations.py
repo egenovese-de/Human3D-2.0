@@ -100,6 +100,6 @@ def extract_implicit(vertices,faces,grid,cancel,*,prior=None,prior_weight=.2,tar
         finally:
             field._mmap.close()
     return v,f,{"representation":"hybrid" if other is None else "anatomically guided implicit",
-                "grid_shape":list(shape),"spacing":h,"samples":total,
+                "grid_shape":[int(x) for x in shape],"spacing":h,"samples":total,
                 "negative_boundary_samples":boundary,"prior_weight":prior_weight if other is not None else 0,
                 "field":"approximate oriented-point tangent field; sign unreliable in ambiguous concavities"}
