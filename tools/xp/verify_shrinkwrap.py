@@ -88,18 +88,26 @@ class BlenderBackgroundQualification(unittest.TestCase):
             self.assertFalse(np.array_equal(before, after))
             with np.load(result.file("postxp-face-provenance.npz")) as provenance:
                 source = provenance["vertex_source"]
+                direct = provenance["direct_observation_owner"]
                 target_groups = [i for i, g in enumerate(details["replacement_sources"]) if g["source"] == target.digest]
                 support_groups = [i for i, g in enumerate(details["replacement_sources"]) if g["source"] == support.digest]
-                self.assertTrue(np.isin(source, target_groups).any())
-                self.assertTrue(np.isin(source, support_groups).any())
+                self.assertTrue(np.isin(direct, target_groups).any())
+                self.assertTrue(np.isin(direct, support_groups).any())
+                self.assertTrue((provenance["transition_owner"][direct >= 0] < 0).all())
                 np.testing.assert_array_equal(after[source < 0], before[source < 0])
                 first_support = next(g for g in details["replacement_sources"] if g["source"] == support.digest)
                 first_index = details["replacement_sources"].index(first_support)
                 previous = details["replacement_sources"][first_index - 1]
                 persisted = next(r for r in highpoly.results() if r.id == previous["adapted_mesh_artifact"])
                 target_mesh = np.load(persisted.file("vertices.npy"))
-                np.testing.assert_array_equal(after[np.isin(source, target_groups)],
-                                              target_mesh[np.isin(source, target_groups)])
+                np.testing.assert_array_equal(after[np.isin(direct, target_groups)],
+                                              target_mesh[np.isin(direct, target_groups)])
+                np.testing.assert_allclose(after - before, provenance["applied_displacement"], atol=1e-7)
+                self.assertIn("before_transitions", details["transition_statistics"])
+                self.assertIn("after_transitions", details["transition_statistics"])
+                for group in details["replacement_sources"]:
+                    projection = next(r for r in highpoly.results() if r.id == group["projection_artifact"])
+                    self.assertTrue(projection.file("native-vertex-proposal.npz").is_file())
             self.assertEqual(provider.calls, 1)
 
 

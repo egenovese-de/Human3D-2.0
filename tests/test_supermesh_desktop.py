@@ -445,13 +445,24 @@ class SuperMeshDesktopTests(unittest.TestCase):
                         owners = provenance["vertex_source"]
                         self.assertTrue((owners >= 0).any())
                         np.testing.assert_array_equal(vertices[owners < 0], raw_vertices[owners < 0])
-                        np.testing.assert_array_equal(vertices[raw_vertices[:, 2] < 0], raw_vertices[raw_vertices[:, 2] < 0])
+                        direct = provenance["direct_observation_owner"]
+                        self.assertFalse((direct[raw_vertices[:, 2] < 0] >= 0).any())
+                        self.assertTrue(np.all(provenance["transition_owner"][direct >= 0] < 0))
+                        np.testing.assert_allclose(vertices - raw_vertices, provenance["applied_displacement"], atol=1e-7)
                     self.assertFalse(np.array_equal(vertices, raw_vertices))
                     self.assertTrue(window.actions["Export 3D"].isEnabled())
                     stages = {window.artifact_stage.itemText(i) for i in range(window.artifact_stage.count())}
                     self.assertTrue({"Native mesh before surface application", "Native mesh after surface application",
                                      "Selected native surface region", "Adapted native surface region",
+                                     "Native surface after Shrinkwrap (before transitions)",
+                                     "Native mesh after transition reconciliation",
                                      "Final SuperMesh"}.issubset(stages))
+                    proposal = next(r for r in window.highpoly_service.results()
+                                    if r.id == details["replacement_sources"][0]["projection_artifact"])
+                    with np.load(proposal.file("native-vertex-proposal.npz")) as data:
+                        self.assertTrue(len(data["native_vertex_ids"]) > 0)
+                        self.assertTrue(np.isin(data["native_vertex_ids"], data["visible_vertex_ids"]).all())
+                        self.assertTrue(np.isin(data["visible_vertex_ids"], data["candidate_vertex_ids"]).all())
                     destination = folder / "adapted.obj"
                     with patch("human3d.empirical_desktop.QFileDialog.getSaveFileName",
                                return_value=(str(destination), "Wavefront OBJ")):

@@ -11,13 +11,9 @@ import sys
 from tempfile import TemporaryDirectory
 
 import numpy as np
-from scipy import sparse
-
 from .backend import check_cancel
 from .highpoly_mesh import BLOCK
-from .postxp_fusion import observe, pixel_depth_range
-
-TRANSITION_RINGS = 2
+from .highpoly_photo import project
 
 
 class BlenderUnavailable(RuntimeError):
@@ -50,51 +46,26 @@ def discover_blender():
 
 
 def visible_candidates(camera, faces, candidate, front, rear, free, cancel):
-    """Reuse the native face visibility test; exact per-vertex rays refine this in Blender."""
+    """Broad candidate coverage; exact raw-BVH visibility is the hard test.
+
+    The former incident-face-centroid visibility gate could discard a visible
+    vertex when all adjacent triangle centers rasterized behind a depth layer.
+    Keep the existing candidate face attribution and image bounds, but let
+    the exact native ray and chart triangle intersection decide correspondence.
+    Native depth layers remain available to the shared chart reconstruction.
+    """
     chosen = np.zeros(len(camera), bool)
-    variation = pixel_depth_range(front)
     for start in range(0, len(faces), BLOCK):
         check_cancel(cancel)
         selected = faces[start:start + BLOCK][candidate[start:start + BLOCK]]
-        if not len(selected):
-            continue
-        _, _, visible, _ = observe(camera[selected], front, rear, variation)
-        chosen[selected[visible].ravel()] = True
-    return chosen & free
-
-
-def native_adjacency(faces, count):
-    """Immutable original mesh edges; duplicate incidences are collapsed."""
-    a, b, c = np.asarray(faces, dtype=np.int32).T
-    source = np.concatenate((a, b, c, b, c, a))
-    target = np.concatenate((b, c, a, a, b, c))
-    return sparse.coo_matrix((np.ones(len(source), bool), (source, target)),
-                             shape=(count, count)).tocsr()
-
-
-def transition_displacement(adjacency, core, visible_free, core_delta, cancel, rings=TRANSITION_RINGS):
-    """Propagate displacement, not positions, along two native topological rings.
-
-    The observed core stays at full displacement. Only free, visible neighboring
-    vertices participate. The ring taper is not a displacement or quality cap.
-    """
-    displacement = np.zeros((len(core), 3), dtype=np.float64)
-    displacement[core] = core_delta
-    weights = core.astype(np.float32)
-    known = core.copy()
-    frontier = core
-    for ring in range(1, rings + 1):
-        check_cancel(cancel)
-        layer = (~known) & visible_free & (adjacency @ frontier)
-        if not layer.any():
-            break
-        neighbors = adjacency[layer]
-        counts = neighbors @ known.astype(np.float32)
-        displacement[layer] = (neighbors @ displacement) / counts[:, None]
-        weights[layer] = (rings + 1 - ring) / (rings + 1)
-        known |= layer
-        frontier = layer
-    return displacement * weights[:, None], known & ~core, weights
+        if len(selected):
+            chosen[selected.ravel()] = True
+    ids = np.flatnonzero(chosen & free)
+    xy = project(camera[ids], len(front))
+    inside = ((xy >= -.5) & (xy <= len(front) - .5)).all(axis=1)
+    result = np.zeros(len(camera), bool)
+    result[ids[inside]] = True
+    return result
 
 
 def run_blender(executable, camera, raw_camera, faces, points, triangles, candidates, cancel, work_root):
