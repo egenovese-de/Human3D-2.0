@@ -235,7 +235,7 @@ class EmpiricalWindow(QMainWindow):
             action = toolbar.addAction(self.style().standardIcon(icons[text]), text)
             action.triggered.connect(handler)
             self.actions[text] = action
-        primary = toolbar.widgetForAction(self.actions["Experimental postXP"])
+        primary = toolbar.widgetForAction(self.actions["Generate Unified 3D"])
         primary.setObjectName("generatePostXP")
         primary.setStyleSheet(
             "QToolButton#generatePostXP:enabled {background:#1769ad;color:white;padding:6px 9px;border-radius:3px;}"
@@ -902,7 +902,16 @@ class EmpiricalWindow(QMainWindow):
                       State.WARNINGS if partial else State.COMPLETED)
         if result.metadata["request"]["engine"] == HIGHPOLY:
             message = "partial result" if partial else "available"
-            self.status.setText(f"{result.metadata['stage']} · {message} · {result.metadata['duration_seconds']:.1f} s")
+            duration = result.metadata["duration_seconds"]
+            if details.get("pipeline")=="URP" and details.get("run_manifest"):
+                # Older results recorded publication time only; use their
+                # persisted manifest when available, not an inferred duration.
+                try:
+                    manifest = self.urp_native_store.directory / details["run_manifest"]
+                    duration = float(json.loads(manifest.read_text(encoding="utf-8"))["elapsed_seconds"])
+                except (OSError,ValueError,TypeError,KeyError):
+                    duration = details.get("total_seconds_before_publication",duration)
+            self.status.setText(f"{result.metadata['stage']} · {message} · {duration:.1f} s")
         else:
             self.status.setText(f"XP {self.state.value.lower()} · {result.metadata['duration_seconds']:.1f} s")
         self.xp_viewport_seconds = monotonic() - started
@@ -1422,7 +1431,14 @@ class EmpiricalWindow(QMainWindow):
     def show_highpoly_result(self, result):
         info = result.metadata
         metrics = info["diagnostics"]
-        self.diagnostics.setPlainText(json.dumps(info, indent=2, ensure_ascii=False))
+        diagnostics = info
+        if metrics.get("pipeline")=="URP" and metrics.get("run_manifest") and self.urp_native_store:
+            try:
+                manifest=json.loads((self.urp_native_store.directory/metrics["run_manifest"]).read_text(encoding="utf-8"))
+                diagnostics={"result":info,"urp_run":manifest}
+            except (OSError,ValueError,KeyError):
+                pass
+        self.diagnostics.setPlainText(json.dumps(diagnostics, indent=2, ensure_ascii=False))
         selection = self.artifact_stage.currentData() if self.artifact_rows else None
         stage = selection.split(":", 1)[1] if selection and selection.startswith(result.id + ":") else info["stage"]
         self.result_label.setText(f"{stage} · {result.id[:12]}")

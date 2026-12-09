@@ -16,7 +16,7 @@ from .evidence import EvidenceStore, PhotographicEvidence, associate_target_pose
 from .registration import register_views
 from .visibility import build_target
 from .anatomy import fit_prior, REGIONS
-from .geometry import ObjectiveSettings, fuse, solve
+from .geometry import ObjectiveSettings, fuse, reconstruct_iterative
 from .topology import complete
 from ..xp.highpoly_mesh import mapped_mesh
 from ..xp.highpoly import HighPolyService, RAW
@@ -24,6 +24,7 @@ from ..xp.highpoly_settings import HighPolySettings
 
 NATIVE_STAGE = "URP Native Geometry"
 FINAL_STAGE = "URP Unified Geometry"
+PRIOR_STAGE = "URP Anatomical Prior"
 STAGES = (
     "Input and compute initialization", "Photographic evidence extraction",
     "Native geometry reconstruction", "Spatial registration",
@@ -84,6 +85,14 @@ class URPNativeStore(HighPolyService):
             files, parent, key, started, cancel, reuse=reuse,
         )
 
+    def publish_prior(self,target,attempt,prior,artifact,raw,started,cancel):
+        return super().publish(target,attempt,PRIOR_STAGE,(prior.vertices,prior.faces),
+            {"pipeline":"URP","processing_stage":PRIOR_STAGE,"reference_result":raw.id,
+             "geometry_frame":"native PIFuHD normalized coordinates","anatomy":prior.metadata,
+             "debug_artifact":True,"outcome":"partial",
+             "warnings":{"prior":"Independent posed reference, not final reconstructed subject."}},
+            [artifact],raw.id,raw.metadata["raw_cache_key"],started,cancel)
+
     def publish_final(self, target, attempt, mesh, details, files, raw, started, cancel, *, reuse=None):
         return super().publish(target, attempt, FINAL_STAGE, mesh,
             {**details, "pipeline": "URP", "processing_stage": FINAL_STAGE,
@@ -137,7 +146,7 @@ class URPService:
         path = self.native.directory / "urp-runs" / run_id / "run.json"
         started = perf_counter()
         record = {
-            "schema_version": 1, "pipeline": "URP", "run_id": run_id,
+            "schema_version": 1, "pipeline": "URP", "algorithm_revision":"URP-P0-P1-P2-v2", "run_id": run_id,
             "application_revision": self.native.revision,
             "target": target.digest, "supporting": [p.digest for p in self.supporting],
             "requested_device": self.requested_device, "status": "running", "run_artifacts": {},
@@ -292,8 +301,12 @@ class URPService:
                     prior = fit_prior(self.anatomy_assets, store, record["evidence"]["views"],
                                       raw, target_evidence, cancel, progress)
                     record["anatomy"] = prior.metadata
-                    artifact("anatomical-prior.npz", prior.persist)
+                    prior_path=artifact("anatomical-prior.npz", prior.persist)
                     record["registration"]["articulated_cameras"] = prior.metadata["articulated_cameras"]
+                    prior_result=native.publish_prior(target,run_id,prior,prior_path,raw,tick,cancel)
+                    record["prior_result"]=prior_result.id
+                    save()
+                    progress(prior_result)
                 except (OSError, ValueError, RuntimeError, TypeError, KeyError, IndexError,
                         ArithmeticError, MemoryError, np.linalg.LinAlgError) as error:
                     check_cancel(cancel)
@@ -311,9 +324,11 @@ class URPService:
 
                 current = 7
                 tick = begin(current)
-                geometry = solve(vertices, faces, fused, self.objective, cancel, progress)
+                geometry, final_evidence = reconstruct_iterative(vertices, faces, target_evidence,
+                    prior, fused, self.objective, cancel, progress)
                 record["reconstruction"] = geometry.diagnostics
                 artifact("geometry-checkpoints.npz", geometry.persist)
+                artifact("final-fused-evidence.npz", final_evidence.persist)
                 end(current, tick, "converged" if geometry.diagnostics["converged"] else "finite_nonconverged")
 
                 current = 8
@@ -339,6 +354,8 @@ class URPService:
                                                "scope":"target mask agreement, not anatomical fidelity"}
                 if not geometry.diagnostics["converged"]:
                     warnings["solver"] = "Finite solution retained; relative residual did not reach requested tolerance."
+                if geometry.diagnostics.get("outer_stop")=="iteration_budget":
+                    warnings["outer_solver"]="Outer relinearization reached its experimental iteration budget; finite result retained."
                 if self.supporting:
                     warnings["support"] = "Supporting photographs adapt canonical prior; direct articulated surface transfer is not qualified."
                 if fused.metadata["photo"]["status"] != "available":
@@ -348,8 +365,8 @@ class URPService:
                 warnings["qualification"] = "Experimental reconstruction; real-photo anatomical fidelity is not qualified."
                 provenance = artifact("native-vertex-provenance-urp.npz", lambda path: np.savez_compressed(path,
                     local_mesh_native_vertex_ids=vertex_source, native_face_ids=face_source,
-                    anatomical_group=fused.groups[vertex_source], observation_weight=fused.photo_weight[vertex_source],
-                    application_weights=fused.anatomy_weight[vertex_source],
+                    anatomical_group=final_evidence.groups[vertex_source], observation_weight=final_evidence.photo_weight[vertex_source],
+                    application_weights=final_evidence.anatomy_weight[vertex_source],
                     applied_displacement=geometry.final_delta[vertex_source]))
                 end(current, tick, topology["status"])
 
@@ -365,10 +382,12 @@ class URPService:
                     "fusion": record["fusion"], "reconstruction": record["reconstruction"],
                     "topology": topology, "photo_metrics": record.get("photo_metrics",{}),
                     "regional_names": list(REGIONS), "run_artifacts": record["run_artifacts"],
-                    "total_seconds_before_publication":perf_counter()-started}
+                    "total_seconds_before_publication":perf_counter()-started,
+                    "algorithm_revision":record["algorithm_revision"],
+                    "prior_result":record.get("prior_result")}
                 same = np.array_equal(vertices, final_vertices) and np.array_equal(faces, final_faces)
                 final = native.publish_final(target,run_id,(final_vertices,final_faces),details,
-                                             [provenance],raw,tick,cancel,reuse=raw if same else None)
+                                             [provenance],raw,started,cancel,reuse=raw if same else None)
                 record["final_result"] = final.id
                 end(current, tick, "published")
                 progress(final)

@@ -64,7 +64,7 @@ def metrics(vertices,faces,cancel,*,target=None,truth=None):
 
 def ablations(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,full=None):
     """Nested DOF checkpoints plus matched-full-DOF component ablations."""
-    p=solve(vertices,faces,evidence,replace(settings,anatomy=0,detail=0),cancel,progress)
+    p=solve(vertices,faces,evidence,replace(settings,anatomy=0,detail=0,volume=0),cancel,progress)
     a=solve(vertices,faces,evidence,replace(settings,detail=0),cancel,progress)
     r=full if full is not None else solve(vertices,faces,evidence,settings,cancel,progress)
     fv,ff,source,_,topology=complete(r.vertices,faces,cancel)
@@ -104,5 +104,5 @@ def load_run(project,run_id):
     size=len(raster["observed"])
     crop=manifest["evidence"]["views"][0]["native_crop_xyxy"]
     target=TargetEvidence(size,raster.get("subject_probability"),raster["observed"],raster.get("foreground"),
-                          raster["front_depth"],raster["back_depth"],None,tuple(crop),manifest["context"]["grid"])
+                          raster["front_depth"],raster["back_depth"],raster.get("front_normals"),tuple(crop),manifest["context"]["grid"],raster.get("back_normals"))
     return manifest,raw,v,f,ev,target,load

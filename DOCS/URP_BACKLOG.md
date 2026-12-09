@@ -23,3 +23,12 @@
 | URP7-01 | Complete persistence, desktop and export qualification | REGRESSION PASS; ACTUAL FULL MODEL PENDING |
 | URP7-02 | Windows CPU real-photo B00–B03/U00–U05 comparison | HARNESS IMPLEMENTED; FIXTURE RUN IN PROGRESS; REAL PHOTO PENDING |
 | URP7-03 | Actual GPU qualification | BLOCKED: NO GPU RUNNER |
+
+| URP-P0-01 | Correct anatomical surface attribution and complete bone mapping | IMPLEMENTED |
+| URP-P0-02 | Publish independently posed anatomical prior for viewport inspection | IMPLEMENTED |
+| URP-P0-03 | Normalize geometry objective by area and physical length | IMPLEMENTED |
+| URP-P1-01 | Recompute correspondence and visibility in outer reconstruction iterations | IMPLEMENTED |
+| URP-P1-02 | Calibrate front/rear normal coordinate hypotheses and weight inferred rear evidence | IMPLEMENTED; MODEL VALIDATION PENDING |
+| URP-P1-03 | Introduce independent radial anatomical shape constraints | IMPLEMENTED |
+| URP-P2-01 | Display complete run duration and manifest diagnostics | IMPLEMENTED |
+| URP-P2-02 | Qualify controlled and real-photo regressions | TESTS PENDING |

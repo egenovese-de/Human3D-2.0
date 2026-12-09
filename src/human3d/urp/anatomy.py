@@ -301,7 +301,7 @@ def volumetric_constraints(vertices,prior,groups,cancel):
     summaries={}
     height=max(float(np.ptp(prior.vertices,axis=0).max()),1e-8)
     for group,name in enumerate(REGIONS):
-        if name in ("head/face","neck","unassigned") or "hand" in name or "foot" in name:
+        if name in ("head/face","neck","unassigned"):
             continue
         check_cancel(cancel)
         ids=np.flatnonzero(groups==group)
@@ -309,6 +309,12 @@ def volumetric_constraints(vertices,prior,groups,cancel):
         pairs=[pair for g,pair in prior.segments if g==group]
         if len(p)<12 or not len(ids) or not pairs:
             continue
+        # Restrict combined forearm/hand and calf/foot to the long-bone
+        # shaft support; small articulated extremities are not tubes.
+        shaft="hand" in name or "foot" in name
+        if shaft:
+            lengths=np.asarray([np.linalg.norm(pair[1]-pair[0]) for pair in pairs])
+            pairs=[pair for pair,length in zip(pairs,lengths) if length>=.65*lengths.max()]
         skeleton=np.asarray(pairs).reshape(-1,3)
         center=skeleton.mean(0)
         if name in ("thorax","abdomen","pelvis"):
@@ -327,6 +333,13 @@ def volumetric_constraints(vertices,prior,groups,cancel):
             angle=np.column_stack((radial@u,radial@w))/np.maximum(radius[:,None],1e-12)
             return t,radial,radius,angle
         t,_,r,angle=local(p)
+        if shaft:
+            shaft_t=(skeleton-center)@axis
+            known=(t>=shaft_t.min())&(t<=shaft_t.max())
+            t,r,angle=t[known],r[known],angle[known]
+            p=p[known]
+            if len(p)<12:
+                continue
         radius=max(float(np.median(r)),height*.005)
         # Same physical axial and angular distances. Match radial envelope
         # independently of the current native radius.
