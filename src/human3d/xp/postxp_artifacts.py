@@ -95,6 +95,7 @@ def entries_for(directory, results, anchor):
         group.append(anchor)
     references = {r.metadata.get("diagnostics", {}).get("reference_result") for r in group}
     references.update(r.metadata.get("parent") for r in group)
+    references.update(r.metadata.get("diagnostics",{}).get("target_reference_result") for r in group)
     group.extend(r for r in results if r.id in references and r.metadata.get("stage") in ("Raw HighPoly","URP Native Geometry"))
     for result in group:
         if result.id in existing:

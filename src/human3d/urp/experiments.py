@@ -62,20 +62,20 @@ def metrics(vertices,faces,cancel,*,target=None,truth=None):
     return report
 
 
-def ablations(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,full=None,target=None,prior=None):
+def ablations(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,full=None,target=None,prior=None,supporting=()):
     """Nested DOF checkpoints plus matched-full-DOF component ablations."""
     photo_settings=replace(settings,anatomy=0,detail=0,volume=0)
     anatomy_settings=replace(settings,detail=0)
     if target is not None:
-        p,_=reconstruct_iterative(vertices,faces,target,prior,evidence,photo_settings,cancel,progress)
-        a,_=reconstruct_iterative(vertices,faces,target,prior,evidence,anatomy_settings,cancel,progress)
+        p,_=reconstruct_iterative(vertices,faces,target,prior,evidence,photo_settings,cancel,progress,supporting=supporting)
+        a,_=reconstruct_iterative(vertices,faces,target,prior,evidence,anatomy_settings,cancel,progress,supporting=supporting)
     else:
         p=solve(vertices,faces,evidence,photo_settings,cancel,progress)
         a=solve(vertices,faces,evidence,anatomy_settings,cancel,progress)
     if full is not None:
         r=full
     elif target is not None:
-        r,_=reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,progress)
+        r,_=reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,progress,supporting=supporting)
     else:
         r=solve(vertices,faces,evidence,settings,cancel,progress)
     fv,ff,source,_,topology=complete(r.vertices,faces,cancel)

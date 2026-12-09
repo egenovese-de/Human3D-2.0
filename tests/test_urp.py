@@ -524,7 +524,7 @@ class URPPriorityRegressionTests(unittest.TestCase):
             info=final.metadata["diagnostics"]
             manifest=json.loads((base.directory/info["run_manifest"]).read_text())
             self.assertGreaterEqual(final.metadata["duration_seconds"],manifest["stages"][2]["seconds"])
-            self.assertEqual(manifest["algorithm_revision"],"URP-AGE-structural-local-v1")
+            self.assertEqual(manifest["algorithm_revision"],"URP-AGE-multiview-v1")
             self.assertIn("final-fused-evidence.npz",manifest["run_artifacts"])
             self.assertGreaterEqual(manifest["reconstruction"]["outer_iterations"],1)
 
@@ -618,3 +618,83 @@ class URPStructuralRecoveryTests(unittest.TestCase):
         self.assertGreater(w[1],0)
         self.assertLess(offset[1],0)
         self.assertEqual(w[0],0)
+
+
+class URPMultiviewTests(unittest.TestCase):
+    def test_independent_rear_surface_drives_posterior_not_target_front(self):
+        from human3d.urp.multiview import prepare_support,constraints
+        from human3d.urp.geometry import fuse,solve,ObjectiveSettings
+        from human3d.urp.visibility import TargetEvidence
+        from human3d.xp.highpoly_photo import rasterize
+        # Closed asymmetric ellipsoid triangulated with outward winding.
+        from scipy.spatial import ConvexHull
+        a=np.arange(64)*2*np.pi/64
+        phi=np.linspace(.05,np.pi-.05,40)
+        v=np.vstack([np.column_stack((.3*np.sin(h)*np.cos(a),
+                     np.full(len(a),.8*np.cos(h)),.18*np.sin(h)*np.sin(a))) for h in phi])
+        v=np.vstack((v,[0,.8,0],[0,-.8,0]))
+        f=ConvexHull(v).simplices.copy()
+        tri=v[f]
+        reverse=np.einsum("ij,ij->i",np.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0]),tri.mean(1))<0
+        f[reverse]=f[reverse][:,::-1]
+        rotation=np.diag([-1.,1.,-1.])
+        source=v@rotation.T
+        # This rear photo supplies an additional posterior bulge.
+        source[:,2]+=.055*np.exp(-((source[:,0]/.2)**2+((source[:,1]+.12)/.35)**2))*(source[:,2]>0)
+        joints=np.full((33,3),np.nan)
+        joints[[11,12,23,24]]=[[.20,.38,0],[-.20,.38,0],[.17,-.35,0],[-.17,-.35,0]]
+        sj=joints@rotation.T
+        cancel=Event();size=128
+        def target(mesh):
+            front=rasterize(mesh,f,size,cancel)
+            back=-rasterize(mesh*[1,1,-1],f,size,cancel)
+            mask=np.isfinite(front)
+            return TargetEvidence(size,mask.astype(float),np.ones_like(mask),mask,front,back,None,
+                (0,0,size,size),128)
+        te=target(v);se=target(source)
+        support=prepare_support(joints,sj,se,"rear","native-rear")
+        np.testing.assert_allclose(support.rotation,rotation,atol=1e-12)
+        self.assertAlmostEqual(np.linalg.det(support.rotation),1.)
+        matrix,rhs,constant,weight,owner,report=constraints(v,f,te,(support,),cancel)
+        self.assertGreater(report[0]["posterior_vertices"],100)
+        self.assertGreater(np.count_nonzero(weight),100)
+        self.assertFalse(weight[v[:,2]>.12].any())
+        self.assertLess(float(rhs[:,2].sum()),0)
+        ev=fuse(v,f,te,None,cancel,local=True,supporting=(support,))
+        self.assertGreater(ev.metadata["support_vertices"],100)
+        corrected=solve(v,f,ev,ObjectiveSettings(detail=0,photo=0),cancel)
+        rear=(v[:,2]<-.12)&(abs(v[:,1])<.3)&(abs(v[:,0])<.15)
+        self.assertLess(float(np.mean(corrected.final_delta[rear,2])),-.005)
+        np.testing.assert_array_equal(corrected.vertices[~ev.local_active],v[~ev.local_active])
+        np.testing.assert_allclose(corrected.vertices[v[:,2]>.12],v[v[:,2]>.12],atol=1e-10)
+        with TemporaryDirectory() as work:
+            path=Path(work)/"support.npz"
+            support.persist(path)
+            from human3d.urp.multiview import SupportView
+            with np.load(path,allow_pickle=False) as data:
+                replay=SupportView.restore(data,support.metadata)
+            np.testing.assert_allclose(replay.rotation,support.rotation)
+            np.testing.assert_array_equal(replay.evidence.front,support.evidence.front)
+
+    def test_every_distinct_support_is_reconstructed_and_cache_reused(self):
+        from unittest.mock import patch
+        with TemporaryDirectory() as work:
+            root=Path(work);a=root/"a.png";b=root/"b.png"
+            Image.new("RGB",(64,64),"white").save(a)
+            Image.new("RGB",(64,64),"black").save(b)
+            project=Session(root/"project",create=True)
+            project.ingest([str(a),str(b)])
+            photos=project.store.load().photos.photos
+            provider=Provider()
+            base=HighPolyService(project.store.directory,provider,"test")
+            service=URPService.from_highpoly(base,grid=128,supporting=(photos[1],))
+            # With no pose model the independent reconstruction must still
+            # occur; transfer must be explicitly unavailable, not fabricated.
+            first=service.generate(photos[0],Event(),lambda _:None)
+            self.assertEqual(provider.calls,2)
+            manifest=json.loads((base.directory/first.metadata["diagnostics"]["run_manifest"]).read_text())
+            self.assertEqual(manifest["support_native_results"][photos[1].digest]["status"],"available")
+            self.assertEqual(manifest["support_surfaces"][0]["status"],"unavailable")
+            self.assertIn("support_"+photos[1].digest[:12],manifest["warnings"])
+            service.generate(photos[0],Event(),lambda _:None)
+            self.assertEqual(provider.calls,2)

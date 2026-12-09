@@ -15,7 +15,8 @@ from .device import DeviceProvider, choose_device
 from .evidence import EvidenceStore, PhotographicEvidence, associate_target_pose
 from .registration import register_views
 from .visibility import build_target
-from .anatomy import fit_prior, REGIONS
+from .anatomy import fit_prior, place_joints, REGIONS
+from .multiview import prepare_support
 from .geometry import ObjectiveSettings, fuse, reconstruct_iterative
 from .topology import complete
 from ..xp.highpoly_mesh import mapped_mesh
@@ -105,6 +106,15 @@ class URPNativeStore(HighPolyService):
              "warnings":{"atlas":"Attributed reference proxy, not measured individual anatomy."}},
              [artifact],raw.id,raw.metadata["raw_cache_key"],started,cancel)
 
+    def publish_support(self,photo,attempt,mesh,details,raw,target_raw,artifact,started,cancel):
+        stage="URP Registered Support"
+        return super().publish(photo,attempt,stage,mesh,
+            {"pipeline":"URP","processing_stage":stage,"reference_result":raw.id,
+             "target_reference_result":target_raw.id,"source_photo_sha256":photo.digest,
+             "source_photo":photo.name,"geometry_frame":"target native PIFuHD normalized coordinates",
+             "registration":details,"debug_artifact":True,"outcome":"partial"},
+             [artifact],raw.id,raw.metadata["raw_cache_key"],started,cancel)
+
     def publish_final(self, target, attempt, mesh, details, files, raw, started, cancel, *, reuse=None):
         return super().publish(target, attempt, FINAL_STAGE, mesh,
             {**details, "pipeline": "URP", "processing_stage": FINAL_STAGE,
@@ -155,7 +165,7 @@ class URPService:
         path = self.native.directory / "urp-runs" / run_id / "run.json"
         started = perf_counter()
         record = {
-            "schema_version": 1, "pipeline": "URP", "algorithm_revision":"URP-AGE-structural-local-v1", "run_id": run_id,
+            "schema_version": 1, "pipeline": "URP", "algorithm_revision":"URP-AGE-multiview-v1", "run_id": run_id,
             "application_revision": self.native.revision,
             "target": target.digest, "supporting": [p.digest for p in self.supporting],
             "requested_device": self.requested_device, "status": "running", "run_artifacts": {},
@@ -220,6 +230,7 @@ class URPService:
             store = EvidenceStore(native.directory)
             views = []
             target_detection = None
+            detections=[]
 
             def optional(operation):
                 try:
@@ -242,6 +253,7 @@ class URPService:
                         if detection is not None and len(detection.candidates) == 1
                         else {"status": "unassociated", "reason": "No unique supporting candidate"})
                 views.append(view)
+                detections.append(detection)
             evidence = PhotographicEvidence(target.digest, tuple(p.digest for p in self.supporting),
                                             tuple(views))
             record["evidence"] = asdict(evidence)
@@ -264,6 +276,32 @@ class URPService:
             target_view["pose_association"] = associate_target_pose(
                 target_detection, backend.get("subject_isolation", {}))
             target_view["native_crop_xyxy"] = backend.get("subject_isolation", {}).get("crop_xyxy")
+            support_raw={}
+            record["support_native_results"]={}
+            if not native_only:
+                for index,photo in enumerate(self.supporting,1):
+                    check_cancel(cancel)
+                    if photo.digest==target.digest:
+                        record["support_native_results"][photo.digest]={"status":"duplicate_target"}
+                        continue
+                    if photo.digest in support_raw:
+                        continue
+                    progress(f"URP independent native reconstruction · {photo.name}")
+                    try:
+                        source_raw=native.generate(photo,cancel,progress,raw_only=True)
+                        support_raw[photo.digest]=source_raw
+                        source_backend=source_raw.metadata["diagnostics"].get("backend",{})
+                        source_view=record["evidence"]["views"][index]
+                        source_view["native_crop_xyxy"]=source_backend.get("subject_isolation",{}).get("crop_xyxy")
+                        source_view["pose_association"]=associate_target_pose(detections[index],
+                            source_backend.get("subject_isolation",{}))
+                        source_view["mask"]=optional(lambda:store.native_mask(source_raw,cancel))
+                        record["support_native_results"][photo.digest]={"status":"available","result":source_raw.id,
+                            "native_normals":source_backend.get("native_normals",{})}
+                    except (OSError,ValueError,RuntimeError,TypeError,KeyError,MemoryError) as error:
+                        check_cancel(cancel)
+                        record["support_native_results"][photo.digest]={"status":"unavailable","reason":str(error)}
+                    save()
             record["evidence"]["status"] = "source-frame observations; registration pending"
             end(current, tick)
             current = 4
@@ -301,7 +339,46 @@ class URPService:
                     end(current, tick, "native_publication_only")
                     progress(f"URP registration unavailable; retained native result: {error}")
                     return raw
-                end(current, tick, "target_registered_support_provisional")
+                registered_support=[]
+                record["support_surfaces"]=[]
+                try:
+                    target_joints,_=place_joints(record["registration"],target_evidence)
+                except (ValueError,KeyError,TypeError,IndexError) as error:
+                    target_joints=None
+                    if self.supporting:
+                        warnings["support_registration"]=str(error)
+                for index,photo in enumerate(self.supporting,1):
+                    check_cancel(cancel)
+                    row={"photo_digest":photo.digest,"photo_name":photo.name}
+                    source_raw=support_raw.get(photo.digest)
+                    try:
+                        if target_joints is None or source_raw is None:
+                            raise ValueError("Target pose or independent supporting native geometry unavailable.")
+                        if any(s.digest==photo.digest for s in registered_support):
+                            raise ValueError("Duplicate supporting photograph.")
+                        progress(f"URP register supporting surface · {photo.name}")
+                        source_view=record["evidence"]["views"][index]
+                        source_registration=register_views(store,[source_view],cancel)
+                        with mapped_mesh(source_raw) as (sv,sf):
+                            source_evidence=build_target(source_raw,sv,sf,native.settings.grid,cancel)
+                            source_joints,gauge=place_joints(source_registration,source_evidence)
+                            support=prepare_support(target_joints,source_joints,source_evidence,photo.digest,source_raw.id)
+                            support.metadata["source_depth_gauge"]=gauge
+                            name=f"support-{index:02d}.npz"
+                            data=artifact(name,support.persist)
+                            registered=native.publish_support(photo,run_id,
+                                (support.inverse(sv),np.asarray(sf)),support.metadata,source_raw,raw,data,tick,cancel)
+                            row.update(support.metadata,registered_result=registered.id,artifact=name)
+                            registered_support.append(support)
+                            progress(registered)
+                    except (OSError,ValueError,RuntimeError,TypeError,KeyError,IndexError,
+                            ArithmeticError,MemoryError,np.linalg.LinAlgError) as error:
+                        check_cancel(cancel)
+                        row.update(status="unavailable",reason=str(error))
+                    record["support_surfaces"].append(row)
+                    save()
+                record["registration"]["geometry_transfer_ready"]=bool(registered_support)
+                end(current, tick, "target_and_support_registered" if registered_support else "target_registered")
 
                 current = 5
                 tick = begin(current)
@@ -333,7 +410,7 @@ class URPService:
 
                 current = 6
                 tick = begin(current)
-                fused = fuse(vertices, faces, target_evidence, prior, cancel,local=True)
+                fused = fuse(vertices, faces, target_evidence, prior, cancel,local=True,supporting=registered_support)
                 record["fusion"] = fused.metadata
                 artifact("fused-evidence.npz", fused.persist)
                 end(current, tick)
@@ -341,7 +418,7 @@ class URPService:
                 current = 7
                 tick = begin(current)
                 geometry, final_evidence = reconstruct_iterative(vertices, faces, target_evidence,
-                    prior, fused, self.objective, cancel, progress)
+                    prior, fused, self.objective, cancel, progress,supporting=registered_support)
                 record["reconstruction"] = geometry.diagnostics
                 artifact("geometry-checkpoints.npz", geometry.persist)
                 artifact("final-fused-evidence.npz", final_evidence.persist)
@@ -373,7 +450,18 @@ class URPService:
                 if geometry.diagnostics.get("outer_stop")=="iteration_budget":
                     warnings["outer_solver"]="Outer relinearization reached its experimental iteration budget; finite result retained."
                 if self.supporting:
-                    warnings["support"] = "Supporting photographs are retained; direct articulated transfer remains unqualified."
+                    initial_reports=fused.metadata.get("support_views",[])
+                    report_by_digest={r["photo_digest"]:r for r in initial_reports}
+                    for row in record["support_surfaces"]:
+                        evidence_row=report_by_digest.get(row["photo_digest"])
+                        if row["status"]=="registered" and evidence_row is not None:
+                            row["initial_contribution"]=evidence_row
+                            row["status"]=evidence_row["status"]
+                        if row["status"]!="contributed":
+                            warnings["support_"+row["photo_digest"][:12]]=row.get("reason","No compatible front-visible support samples.")
+                    record["support_effect"]={"initial_supported_vertices":fused.metadata.get("support_vertices",0),
+                        "final_supported_vertices":final_evidence.metadata.get("support_vertices",0),
+                        "scope":"direct independent photo-native ray constraints; relative depth and compatible pose only"}
                 if fused.metadata["photo"]["status"] != "available":
                     warnings["photographic"] = fused.metadata["photo"]["reason"]
                 if prior is not None and prior.metadata.get("fallback"):
@@ -383,7 +471,9 @@ class URPService:
                     local_mesh_native_vertex_ids=vertex_source, native_face_ids=face_source,
                     anatomical_group=final_evidence.groups[vertex_source], observation_weight=final_evidence.photo_weight[vertex_source],
                     application_weights=final_evidence.anatomy_weight[vertex_source],
-                    applied_displacement=geometry.final_delta[vertex_source]))
+                    applied_displacement=geometry.final_delta[vertex_source],
+                    **({"support_weight":final_evidence.support_weight[vertex_source],
+                        "support_owner":final_evidence.support_owner[vertex_source]} if final_evidence.support_weight is not None else {})))
                 end(current, tick, topology["status"])
 
                 current = 9
@@ -401,7 +491,8 @@ class URPService:
                     "regional_names": list(REGIONS), "run_artifacts": record["run_artifacts"],
                     "total_seconds_before_publication":perf_counter()-started,
                     "algorithm_revision":record["algorithm_revision"],
-                    "prior_result":record.get("prior_result"),"atlas_results":record.get("atlas_results",{})}
+                    "prior_result":record.get("prior_result"),"atlas_results":record.get("atlas_results",{}),
+                    "support_surfaces":record.get("support_surfaces",[]),"support_effect":record.get("support_effect",{})}
                 same = np.array_equal(vertices, final_vertices) and np.array_equal(faces, final_faces)
                 final = native.publish_final(target,run_id,(final_vertices,final_faces),details,
                                              [provenance],raw,started,cancel,reuse=raw if same else None)

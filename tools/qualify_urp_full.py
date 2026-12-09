@@ -179,8 +179,11 @@ def actual(args):
         if "native_groups" in independent:
             prior=StructuralReference.restore(independent,manifest["anatomy"])
     settings=ObjectiveSettings(**manifest["reconstruction"]["settings"])
+    from human3d.urp.multiview import SupportView
+    supporting=tuple(SupportView.restore(load(row["artifact"]),row)
+                     for row in manifest.get("support_surfaces",[]) if row.get("artifact"))
     meshes,config=ablations(v,f,ev,settings,cancel,progress,full=reconstructed,
-                            target=observation,prior=prior)
+                            target=observation,prior=prior,supporting=supporting)
     report["ablation"]=config
     for name,(points,triangles) in meshes.items():
         report["cases"][name]=metrics(points,triangles,cancel,target=observation)

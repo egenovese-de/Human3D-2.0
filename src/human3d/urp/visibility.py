@@ -38,7 +38,7 @@ class TargetEvidence:
                 "back_normal_available": self.back_normals is not None,
                 "visibility_source": "native triangle z-buffer, positive Z toward camera",
                 "normal_source": "PIFuHD front prediction; correlated with native initialization",
-                "support_geometry_transfer": "not enabled"}
+                "support_geometry_transfer": "separate registered view observations"}
 
     def persist(self, path):
         arrays = {"observed": self.observed, "front_depth": self.front,

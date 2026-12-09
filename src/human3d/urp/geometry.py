@@ -31,9 +31,12 @@ class ObjectiveSettings:
     continuity_length_fraction: float = .008
     outer_iterations: int = 2
     outer_tolerance_fraction: float = .0002
+    multiview: float = 3.0
 
     def __post_init__(self):
-        values = (self.native,self.photo,self.anatomy,self.continuity,self.detail,self.tolerance)
+        values = (self.native,self.photo,self.anatomy,self.continuity,self.detail,self.tolerance,self.multiview)
+        if not np.isfinite(self.multiview) or self.multiview<0:
+            raise ValueError("Invalid multiview evidence weight.")
         if not np.isfinite(values).all() or self.native <= 0 or min(values[1:5]) < 0 or not 0 < self.tolerance < 1:
             raise ValueError("Invalid URP objective weights or numerical tolerance.")
         if not np.isfinite((self.volume,self.normal_length_fraction,self.continuity_length_fraction,self.outer_tolerance_fraction)).all() or self.volume<0 or min(self.normal_length_fraction,self.continuity_length_fraction,self.outer_tolerance_fraction)<=0 or type(self.outer_iterations) is not int or self.outer_iterations<1:
@@ -58,6 +61,11 @@ class UnifiedEvidenceModel:
     volume_weights: np.ndarray | None = None
     normal_sides: np.ndarray | None = None
     local_active: np.ndarray | None = None
+    support_matrix: np.ndarray | None = None
+    support_rhs: np.ndarray | None = None
+    support_constant: np.ndarray | None = None
+    support_weight: np.ndarray | None = None
+    support_owner: np.ndarray | None = None
 
     def persist(self, path):
         np.savez_compressed(path, photo_delta=self.photo_delta, photo_weight=self.photo_weight,
@@ -66,10 +74,13 @@ class UnifiedEvidenceModel:
             detail_normals=self.detail_normals, detail_weight=self.detail_weight,
             visible=self.visible, **{name:value for name,value in (
                 ('volume_directions',self.volume_directions),('volume_offsets',self.volume_offsets),
-                ('volume_weights',self.volume_weights),('normal_sides',self.normal_sides),('local_active',self.local_active)) if value is not None})
+                ('volume_weights',self.volume_weights),('normal_sides',self.normal_sides),('local_active',self.local_active),
+                ('support_matrix',self.support_matrix),('support_rhs',self.support_rhs),
+                ('support_constant',self.support_constant),('support_weight',self.support_weight),
+                ('support_owner',self.support_owner)) if value is not None})
 
 
-def fuse(vertices, faces, target, prior, cancel, *, calibration=None, local=False):
+def fuse(vertices, faces, target, prior, cancel, *, calibration=None, local=False, supporting=()):
     photo, photo_weight, summary = silhouette_constraints(vertices,target)
     _,_,visible,back = vertex_visibility(vertices,target)
     normals, normal_weight, normal_sides, normal_calibration = calibrated_normals(vertices,faces,target,cancel,calibration=calibration)
@@ -101,8 +112,20 @@ def fuse(vertices, faces, target, prior, cancel, *, calibration=None, local=Fals
         membership = np.zeros((len(vertices),len(REGIONS)),np.float32)
         membership[:,-1]=1.
         groups = np.full(len(vertices),len(REGIONS)-1,np.int16)
+    support_matrix=support_rhs=support_constant=support_weight=support_owner=None
+    support_reports=[]
+    if supporting:
+        from .multiview import constraints
+        support_matrix,support_rhs,support_constant,support_weight,support_owner,support_reports=constraints(
+            vertices,faces,target,supporting,cancel,normals=vn)
+        # Real supporting view takes precedence over the target model's
+        # hallucinated backside normals and native-derived radial estimate.
+        direct=np.clip(support_weight,0,1)
+        normal_weight=np.where(normal_sides==2,normal_weight*(1-direct),normal_weight)
+        if volume_w is not None:
+            volume_w*=1-direct
     active_mask=None
-    if local or structural:
+    if local or structural or supporting:
         # Seed changes only where the image actually disagrees with native
         # geometry. The deadband is one observation pixel, not a quality gate.
         pixel=2/target.size
@@ -113,6 +136,8 @@ def fuse(vertices, faces, target, prior, cancel, *, calibration=None, local=Fals
         # already consistent detail. Posterior normals stay low-confidence.
         normal_weight=normal_weight*np.clip((np.cos(np.deg2rad(20))-angle)/.3,0,1)
         active_mask=(photo_weight>.025)|(normal_weight>.15)
+        if support_weight is not None:
+            active_mask |= support_weight>.01
         if volume_w is not None:
             active_mask |= volume_w>.025
         # A fixed physical geodesic neighborhood is independent of mesh
@@ -143,11 +168,14 @@ def fuse(vertices, faces, target, prior, cancel, *, calibration=None, local=Fals
         "back_normal_vertices":int((normal_sides==2).sum()),
         "volume_regions":volume_summary,
         "correlation":"native occupancy and front normals share PIFuHD; pose and anatomy are photo-derived",
-        "support":"target-only structural inference; direct supporting surface transfer disabled",
+        "support":"direct independently reconstructed supporting front surfaces" if supporting else "no registered supporting surface",
+        "support_views":support_reports,
+        "support_vertices":int((support_weight>1e-5).sum()) if support_weight is not None else 0,
         "surface_attraction":"none" if structural or local else "controlled analytic reference",
         "active_vertices":int(active_mask.sum()) if active_mask is not None else len(vertices),
         "protected_vertices":int((~active_mask).sum()) if active_mask is not None else 0},
-        volume_n,volume_d,volume_w,normal_sides,active_mask)
+        volume_n,volume_d,volume_w,normal_sides,active_mask,
+        support_matrix,support_rhs,support_constant,support_weight,support_owner)
 
 
 def unique_edges(faces):
@@ -208,6 +236,10 @@ class Objective:
         self.volume_w=np.zeros(self.n) if evidence.volume_weights is None else settings.volume*evidence.volume_weights*self.area_weight
         self.volume_d=np.zeros(self.n) if evidence.volume_offsets is None else evidence.volume_offsets
         self.base_rhs+=(self.volume_w*self.volume_d)[:,None]*self.volume_n
+        self.support_scale=settings.multiview*self.area_weight
+        self.support_matrix=evidence.support_matrix
+        if self.support_matrix is not None:
+            self.base_rhs+=self.support_scale[:,None]*evidence.support_rhs
         # Edge-normal residuals constrain the actual surface tangent directly.
         normals=evidence.detail_normals
         n=normals[self.i]+normals[self.j]
@@ -226,6 +258,8 @@ class Objective:
         self.diag[:,:2]+=self.photo_w[:,None]
         self.diag+=self.anatomy_w[:,None]*self.anatomy_n**2
         self.diag+=self.laplacian.diagonal()[:,None]
+        if self.support_matrix is not None:
+            self.diag+=self.support_scale[:,None]*np.diagonal(self.support_matrix,axis1=1,axis2=2)
         self.detail_diag=np.column_stack([np.bincount(self.di,weights=self.dw*self.dn[:,k]**2,minlength=self.n)
                           +np.bincount(self.dj,weights=self.dw*self.dn[:,k]**2,minlength=self.n) for k in range(3)])
 
@@ -240,6 +274,8 @@ class Objective:
         out+=(self.volume_w*np.einsum('ij,ij->i',self.volume_n,d))[:,None]*self.volume_n
         out[:,:2]+=self.photo_w[:,None]*d[:,:2]
         out+=(self.anatomy_w*np.einsum("ij,ij->i",self.anatomy_n,d))[:,None]*self.anatomy_n
+        if self.support_matrix is not None:
+            out+=self.support_scale[:,None]*np.einsum("nij,nj->ni",self.support_matrix,d)
         if detail and len(self.di):
             projection=np.einsum("ij,ij->i",d[self.dj]-d[self.di],self.dn)
             out+=self._divergence((self.dw*projection)[:,None]*self.dn)
@@ -255,6 +291,9 @@ class Objective:
             "volume":float(np.sum(self.volume_w*(np.einsum("ij,ij->i",d,self.volume_n)-self.volume_d)**2)),
             "photo":float(np.sum(self.photo_w[:,None]*(d[:,:2]-self.evidence.photo_delta)**2)),
             "anatomy":float(np.sum(self.anatomy_w*(np.einsum("ij,ij->i",d,self.anatomy_n)-self.anatomy_offset)**2)),
+            "multiview":float(np.sum(self.support_scale*(np.einsum("ni,nij,nj->n",d,self.support_matrix,d)
+                -2*np.einsum("ni,ni->n",d,self.evidence.support_rhs)+self.evidence.support_constant)))
+                if self.support_matrix is not None else 0.,
             "continuity":float(np.sum((d+self.previous)*(self.laplacian@(d+self.previous)))),
             "detail":float(np.sum(self.dw*(np.einsum("ij,ij->i",d[self.dj]-d[self.di],self.dn)+self.offset)**2)) if detail else 0.}
 
@@ -378,7 +417,7 @@ def solve(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,ancho
     return ReconstructedGeometry(op.vertices+final,np.asarray(faces),global_delta,regional,final,diagnostics)
 
 
-def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,progress=lambda _:None):
+def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,progress=lambda _:None,*,supporting=()):
     """Relinearize the geometry, visibility and correspondences at each outer step.
 
     Anchor and displacement regularizer always reference the original native
@@ -433,7 +472,7 @@ def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,p
             break
         if i+1<settings.outer_iterations:
             projection=target.reproject(current,faces,cancel)
-            current_evidence=fuse(current,faces,projection,prior,cancel,calibration=calibration,local=local)
+            current_evidence=fuse(current,faces,projection,prior,cancel,calibration=calibration,local=local,supporting=supporting)
             if local:
                 # The same initial physical correction neighborhood remains
                 # active; a second pass cannot spread into unrelated regions.
@@ -441,7 +480,7 @@ def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,p
     # Recompute evidence at the actual published geometry, so reported
     # final energies are not stale linearized-optimum measurements.
     projection=target.reproject(current,faces,cancel)
-    final_evidence=fuse(current,faces,projection,prior,cancel,calibration=calibration,local=local)
+    final_evidence=fuse(current,faces,projection,prior,cancel,calibration=calibration,local=local,supporting=supporting)
     if local:
         final_evidence.local_active=initial_active
     final_objective=Objective(current,faces,final_evidence,settings,cancel,anchor=anchor)
@@ -491,6 +530,13 @@ def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,p
         diagnostics["protected_vertices_unchanged"]=bool(np.array_equal(current[~initial_active],anchor[~initial_active]))
         diagnostics["changed_vertices"]=int(np.count_nonzero(np.any(delta!=0,axis=1)))
     diagnostics["final_fusion"]=final_evidence.metadata
+    if evidence.support_weight is not None:
+        ids=evidence.support_weight>1e-5
+        diagnostics["multiview"]={"initial_supported_vertices":int(ids.sum()),
+            "final_supported_vertices":int((final_evidence.support_weight>1e-5).sum()) if final_evidence.support_weight is not None else 0,
+            "initial_supported_rms_displacement":float(np.sqrt(np.mean(np.sum(delta[ids]**2,axis=1)))) if ids.any() else 0.,
+            "initial_support_views":evidence.metadata.get("support_views",[]),
+            "final_support_views":final_evidence.metadata.get("support_views",[])}
     diagnostics["regions"]={}
     for i,name in enumerate(REGIONS):
         ids=final_evidence.groups==i

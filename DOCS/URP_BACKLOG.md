@@ -40,3 +40,9 @@
 | URP-R-03 | Evidence-supported local correction with immutable protected native geometry | IMPLEMENTED |
 | URP-R-04 | Publish separate structural and muscle reference artifacts with attribution | IMPLEMENTED |
 | URP-R-05 | Qualify no-template execution and real-photo quality | AUTOMATED TESTS ADDED; CI AND EMPIRICAL QUALIFICATION PENDING |
+
+| URP-MV-01 | Independent cached PIFuHD for every supporting photo | IMPLEMENTED |
+| URP-MV-02 | Register source surfaces by subject-relative torso frame and compatible pose domains | IMPLEMENTED; EMPIRICAL PENDING |
+| URP-MV-03 | Direct front-visible support rays in common objective and preserve target front | IMPLEMENTED |
+| URP-MV-04 | Per-photo source and registered geometry provenance and replay | IMPLEMENTED |
+| URP-MV-05 | Demonstrate rear-view contribution against identical native target | CONTROLLED TESTS ADDED; CI/REAL PHOTOS PENDING |

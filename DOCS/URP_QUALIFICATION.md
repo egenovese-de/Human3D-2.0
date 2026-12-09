@@ -41,3 +41,7 @@ First user Windows CPU run 0a7050c5: grid 1024, 756438 vertices / 1512872 triang
 
 ## Superseding structural recovery revision
 The second user real-photo result did not demonstrate a visual quality improvement. The generic skin fitting path is removed from URP. AGE scaffold/atlas construction is reused, and the surface correction is localized. Earlier numerical qualification applies only to its stated revision; do not treat it as qualification of this revision. Tests use actual bundled atlas geometry with a synthetic torso, verify no generic surface attraction, fixed protected vertices, radial corroboration and replay. No new anatomical assets were acquired. Actual CPU and private-photo tests remain necessary.
+
+
+## Multiview recovery
+The user observed that the added rear photograph did not contribute to URP-AGE-structural-local-v1. That implementation performed target-only geometry reconstruction. URP-AGE-multiview-v1 reconstructs each included source and transfers front-visible independent source geometry in compatible pose domains. Tests include a proper 180 degree rear registration, visible rear-depth observations and no support attraction of target front. The previous foundation suite passed; the Windows real-model lab run stopped on a legacy desktop test timeout/file-lock error before actual model qualification. New revision qualification is pending; direct articulated transfer remains unqualified.
