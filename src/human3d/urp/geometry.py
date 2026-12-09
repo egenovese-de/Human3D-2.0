@@ -14,8 +14,8 @@ from scipy import sparse
 from scipy.sparse.linalg import LinearOperator, cg
 
 from ..xp.backend import check_cancel
-from .anatomy import REGIONS, correspondence
-from .visibility import silhouette_constraints, normal_observations, vertex_visibility
+from .anatomy import REGIONS, correspondence, volumetric_constraints
+from .visibility import silhouette_constraints, calibrated_normals, vertex_visibility
 
 
 @dataclass(frozen=True)
@@ -26,11 +26,18 @@ class ObjectiveSettings:
     continuity: float = .8
     detail: float = .35
     tolerance: float = 1e-6
+    volume: float = .25
+    normal_length_fraction: float = .012
+    continuity_length_fraction: float = .008
+    outer_iterations: int = 4
+    outer_tolerance_fraction: float = .0002
 
     def __post_init__(self):
         values = (self.native,self.photo,self.anatomy,self.continuity,self.detail,self.tolerance)
         if not np.isfinite(values).all() or self.native <= 0 or min(values[1:5]) < 0 or not 0 < self.tolerance < 1:
             raise ValueError("Invalid URP objective weights or numerical tolerance.")
+        if not np.isfinite((self.volume,self.normal_length_fraction,self.continuity_length_fraction,self.outer_tolerance_fraction)).all() or self.volume<0 or min(self.normal_length_fraction,self.continuity_length_fraction,self.outer_tolerance_fraction)<=0 or type(self.outer_iterations) is not int or self.outer_iterations<1:
+            raise ValueError("Invalid URP reconstruction scales or iteration budget.")
 
 
 @dataclass
@@ -46,25 +53,37 @@ class UnifiedEvidenceModel:
     detail_weight: np.ndarray
     visible: np.ndarray
     metadata: dict
+    volume_directions: np.ndarray | None = None
+    volume_offsets: np.ndarray | None = None
+    volume_weights: np.ndarray | None = None
+    normal_sides: np.ndarray | None = None
 
     def persist(self, path):
         np.savez_compressed(path, photo_delta=self.photo_delta, photo_weight=self.photo_weight,
             anatomy_points=self.anatomy_points, anatomy_normals=self.anatomy_normals,
             anatomy_weight=self.anatomy_weight, membership=self.membership, groups=self.groups,
             detail_normals=self.detail_normals, detail_weight=self.detail_weight,
-            visible=self.visible)
+            visible=self.visible, **{name:value for name,value in (
+                ('volume_directions',self.volume_directions),('volume_offsets',self.volume_offsets),
+                ('volume_weights',self.volume_weights),('normal_sides',self.normal_sides)) if value is not None})
 
 
 def fuse(vertices, faces, target, prior, cancel):
     photo, photo_weight, summary = silhouette_constraints(vertices,target)
     _,_,visible,back = vertex_visibility(vertices,target)
-    normals, normal_weight = normal_observations(vertices,target)
+    normals, normal_weight, normal_sides, normal_calibration = calibrated_normals(vertices,faces,target,cancel)
+    volume_n=volume_d=volume_w=None
+    volume_summary={}
     if prior is not None:
         points,directions,weights,membership,groups = correspondence(vertices,faces,prior,cancel)
         # Native geometry and learned photo predictions are correlated.
         # Prior is also photo-adapted. Downweight its visible-surface shape
         # attraction so individual observations can dominate.
-        weights *= np.where(visible,.25,1.)
+        # Visible does not mean measured depth: only locally supported photo
+        # constraints should compete with the anatomical shape objective.
+        volume_n,volume_d,volume_w,volume_summary=volumetric_constraints(vertices,prior,groups,cancel)
+        weights *= 1-.5*np.clip(photo_weight,0,1)
+        volume_w *= np.sqrt(np.clip(weights,0,1))
     else:
         points = vertices.copy()
         directions = np.zeros_like(vertices)
@@ -76,9 +95,13 @@ def fuse(vertices, faces, target, prior, cancel):
         normals,normal_weight,visible,{"photo":summary,"visible_vertices":int(visible.sum()),
         "posterior_zbuffer_vertices":int(back.sum()),"prior_correspondences":int((weights>1e-8).sum()),
         "normal_observations":int((normal_weight>0).sum()),
-        "back_normal_use":"persisted but not used: backside coordinate and subject fidelity unqualified",
+        "normal_calibration":normal_calibration,
+        "front_normal_vertices":int((normal_sides==1).sum()),
+        "back_normal_vertices":int((normal_sides==2).sum()),
+        "volume_regions":volume_summary,
         "correlation":"native occupancy and front normals share PIFuHD; pose and anatomy are photo-derived",
-        "support":"canonical prior fitting only; direct surface transfer disabled"})
+        "support":"canonical prior fitting only; direct surface transfer disabled"},
+        volume_n,volume_d,volume_w,normal_sides)
 
 
 def unique_edges(faces):
@@ -90,7 +113,7 @@ def unique_edges(faces):
 
 
 class Objective:
-    def __init__(self,vertices,faces,evidence,settings,cancel):
+    def __init__(self,vertices,faces,evidence,settings,cancel,anchor=None):
         self.vertices=np.asarray(vertices,dtype=float)
         self.evidence=evidence
         self.settings=settings
@@ -98,33 +121,62 @@ class Objective:
         self.n=len(vertices)
         if not self.n:
             raise ValueError("Empty native vertex array.")
+        self.anchor=self.vertices if anchor is None else np.asarray(anchor,dtype=float)
+        self.previous=self.vertices-self.anchor
+        self.height=max(float(np.ptp(self.anchor,axis=0).max()),1e-8)
         self.edges=unique_edges(faces)
         self.i,self.j=self.edges.T
         degree=np.bincount(self.edges.ravel(),minlength=self.n)
         self.edge_factor=1/np.maximum(np.sqrt(degree[self.i]*degree[self.j]),1.)
-        w=settings.continuity*self.edge_factor
+        # Vertex weights approximate surface area quadrature; normalize their
+        # mean to one to preserve the nominal objective coefficient scale.
+        tri=self.anchor[np.asarray(faces)]
+        area=np.linalg.norm(np.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0]),axis=1)/6
+        va=np.bincount(np.asarray(faces).ravel(),weights=np.repeat(area,3),minlength=self.n)
+        del tri
+        if va.sum()>0:
+            va=va/va.mean()
+        else:
+            va=np.ones(self.n)
+        self.area_weight=np.maximum(va,1e-5)
+        # Use a physical characteristic length, not the current mesh spacing,
+        # to normalize edge-gradient penalties against displacement terms.
+        lengths=np.linalg.norm(self.anchor[self.i]-self.anchor[self.j],axis=1)
+        floor=max(self.height*1e-6,float(np.median(lengths))*.25 if len(lengths) else 0.)
+        lengths=np.maximum(lengths,floor)
+        self.edge_factor*=.5*(self.area_weight[self.i]+self.area_weight[self.j])
+        self.edge_length=lengths
+        w=settings.continuity*self.edge_factor*(self.height*settings.continuity_length_fraction/lengths)**2
         self.laplacian=sparse.coo_matrix((np.r_[w,w,-w,-w],
             (np.r_[self.i,self.j,self.i,self.j],np.r_[self.i,self.j,self.j,self.i])),
             shape=(self.n,self.n)).tocsr()
-        self.photo_w=settings.photo*np.asarray(evidence.photo_weight)
-        self.anatomy_w=settings.anatomy*np.asarray(evidence.anatomy_weight)
+        self.native_w=settings.native*self.area_weight
+        self.photo_w=settings.photo*np.asarray(evidence.photo_weight)*self.area_weight
+        self.anatomy_w=settings.anatomy*np.asarray(evidence.anatomy_weight)*self.area_weight
         self.anatomy_n=np.asarray(evidence.anatomy_normals)
         self.anatomy_offset=np.einsum("ij,ij->i",evidence.anatomy_points-self.vertices,self.anatomy_n)
-        self.base_rhs=np.zeros_like(self.vertices)
-        self.base_rhs[:,:2]=self.photo_w[:,None]*evidence.photo_delta
+        self.base_rhs=-self.native_w[:,None]*self.previous-self.laplacian@self.previous
+        self.base_rhs[:,:2]+=self.photo_w[:,None]*evidence.photo_delta
         self.base_rhs+= (self.anatomy_w*self.anatomy_offset)[:,None]*self.anatomy_n
+        self.volume_n=np.zeros_like(self.vertices) if evidence.volume_directions is None else evidence.volume_directions
+        self.volume_w=np.zeros(self.n) if evidence.volume_weights is None else settings.volume*evidence.volume_weights*self.area_weight
+        self.volume_d=np.zeros(self.n) if evidence.volume_offsets is None else evidence.volume_offsets
+        self.base_rhs+=(self.volume_w*self.volume_d)[:,None]*self.volume_n
         # Edge-normal residuals constrain the actual surface tangent directly.
         normals=evidence.detail_normals
         n=normals[self.i]+normals[self.j]
         length=np.linalg.norm(n,axis=1)
         support=np.minimum(evidence.detail_weight[self.i],evidence.detail_weight[self.j])
         selected=(support>0)&(length>1e-8)
+        if evidence.normal_sides is not None:
+            selected &= evidence.normal_sides[self.i]==evidence.normal_sides[self.j]
         self.di,self.dj=self.i[selected],self.j[selected]
         self.dn=n[selected]/length[selected,None]
-        self.dw=settings.detail*support[selected]*self.edge_factor[selected]
+        self.dw=settings.detail*support[selected]*self.edge_factor[selected]*(self.height*settings.normal_length_fraction/self.edge_length[selected])**2
         self.offset=np.einsum("ij,ij->i",self.vertices[self.dj]-self.vertices[self.di],self.dn)
         self.detail_rhs=self._divergence((-self.dw*self.offset)[:,None]*self.dn)
-        self.diag=np.full((self.n,3),settings.native)
+        self.diag=np.broadcast_to(self.native_w[:,None],(self.n,3)).copy()
+        self.diag+=self.volume_w[:,None]*self.volume_n**2
         self.diag[:,:2]+=self.photo_w[:,None]
         self.diag+=self.anatomy_w[:,None]*self.anatomy_n**2
         self.diag+=self.laplacian.diagonal()[:,None]
@@ -138,7 +190,8 @@ class Objective:
     def matvec(self,delta,detail=True):
         check_cancel(self.cancel)
         d=np.asarray(delta).reshape(self.n,3)
-        out=self.settings.native*d+self.laplacian@d
+        out=self.native_w[:,None]*d+self.laplacian@d
+        out+=(self.volume_w*np.einsum('ij,ij->i',self.volume_n,d))[:,None]*self.volume_n
         out[:,:2]+=self.photo_w[:,None]*d[:,:2]
         out+=(self.anatomy_w*np.einsum("ij,ij->i",self.anatomy_n,d))[:,None]*self.anatomy_n
         if detail and len(self.di):
@@ -152,10 +205,11 @@ class Objective:
     def energy(self,delta,detail=True):
         d=np.asarray(delta)
         return {
-            "native":float(self.settings.native*np.sum(d*d)),
+            "native":float(np.sum(self.native_w[:,None]*(d+self.previous)**2)),
+            "volume":float(np.sum(self.volume_w*(np.einsum("ij,ij->i",d,self.volume_n)-self.volume_d)**2)),
             "photo":float(np.sum(self.photo_w[:,None]*(d[:,:2]-self.evidence.photo_delta)**2)),
             "anatomy":float(np.sum(self.anatomy_w*(np.einsum("ij,ij->i",d,self.anatomy_n)-self.anatomy_offset)**2)),
-            "continuity":float(np.sum(d*(self.laplacian@d))),
+            "continuity":float(np.sum((d+self.previous)*(self.laplacian@(d+self.previous)))),
             "detail":float(np.sum(self.dw*(np.einsum("ij,ij->i",d[self.dj]-d[self.di],self.dn)+self.offset)**2)) if detail else 0.}
 
 
@@ -183,9 +237,9 @@ class ReconstructedGeometry:
                             final_delta=self.final_delta)
 
 
-def solve(vertices,faces,evidence,settings,cancel,progress=lambda _:None):
+def solve(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,anchor=None,hierarchy=True):
     started=perf_counter()
-    op=Objective(vertices,faces,evidence,settings,cancel)
+    op=Objective(vertices,faces,evidence,settings,cancel,anchor=anchor)
     n=op.n
     zero=np.zeros((n,3))
     center=op.vertices.mean(0)
@@ -195,14 +249,14 @@ def solve(vertices,faces,evidence,settings,cancel,progress=lambda _:None):
         return c[:3]+c[3]*centered
     def restrict(d):
         return np.r_[d.sum(0),np.sum(centered*d)]
-    global_delta=reduced_solve(op,zero,expand,restrict,4)
+    global_delta=reduced_solve(op,zero,expand,restrict,4) if hierarchy else zero.copy()
     check_cancel(cancel)
     progress("URP unified objective · anatomical regional morphology")
     membership=np.array(evidence.membership[:,:-1],dtype=np.float64,copy=True)
     membership*=np.sqrt(np.clip(evidence.anatomy_weight,0,1))[:,None]
     active=np.flatnonzero(np.any(membership>0,axis=0))
     regional=global_delta.copy()
-    if len(active):
+    if len(active) and hierarchy:
         basis=membership[:,active]
         regional=reduced_solve(op,global_delta,lambda c:basis@c.reshape(-1,3),
             lambda d:(basis.T@d).ravel(),3*len(active))
@@ -254,5 +308,79 @@ def solve(vertices,faces,evidence,settings,cancel,progress=lambda _:None):
         "iterations":iterations,"relative_residual":relative,"solver_info":int(info),"converged":info==0,
         "residual_history":history,"energies":energies,"normal_edge_constraints":len(op.di),
         "regions":regions,"seconds":perf_counter()-started,
-        "interpretation":"Linearized one-pass correspondence objective; convergence is not anatomical fidelity"}
+        "normalization":{"surface_area_quadrature":True,"normal_characteristic_length":op.height*settings.normal_length_fraction,
+                         "continuity_characteristic_length":op.height*settings.continuity_length_fraction},
+        "interpretation":"One linearized subproblem; convergence is not anatomical fidelity"}
     return ReconstructedGeometry(op.vertices+final,np.asarray(faces),global_delta,regional,final,diagnostics)
+
+
+def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,progress=lambda _:None):
+    """Relinearize the geometry, visibility and correspondences at each outer step.
+
+    Anchor and displacement regularizer always reference the original native
+    mesh, not the previous iterate. No final-quality acceptance gate.
+    Damped updates limit oscillations due to discrete raster correspondence.
+    """
+    from dataclasses import replace
+    started=perf_counter()
+    anchor=np.asarray(vertices,dtype=float)
+    current=anchor.copy()
+    history=[]
+    current_evidence=evidence
+    height=max(float(np.ptp(anchor,axis=0).max()),1e-8)
+    global_delta=regional_delta=None
+    for i in range(settings.outer_iterations):
+        check_cancel(cancel)
+        progress(f"URP geometry relinearization {i+1}/{settings.outer_iterations}")
+        step=solve(current,faces,current_evidence,settings,cancel,progress,
+                   anchor=anchor,hierarchy=(i==0))
+        if i==0:
+            global_delta=step.global_delta
+            regional_delta=step.regional_delta
+        # First step is the exact linearized optimum; later steps under-relax
+        # the nonlinear correspondence update to avoid raster oscillation.
+        damping=1. if i==0 else .7
+        update=step.final_delta*damping
+        current=current+update
+        rms=float(np.sqrt(np.mean(np.sum(update**2,axis=1))))
+        record={"outer_iteration":i+1,"linear_iterations":step.diagnostics["iterations"],
+                "linear_relative_residual":step.diagnostics["relative_residual"],
+                "linear_converged":step.diagnostics["converged"],"damping":damping,
+                "rms_update":rms,"energies_before":step.diagnostics["energies"]["native"],
+                "energies_linear_optimum":step.diagnostics["energies"]["detail"],
+                "evidence":current_evidence.metadata}
+        history.append(record)
+        if rms<=height*settings.outer_tolerance_fraction:
+            break
+        if i+1<settings.outer_iterations:
+            projection=target.reproject(current,faces,cancel)
+            current_evidence=fuse(current,faces,projection,prior,cancel)
+    # Recompute evidence at the actual published geometry, so reported
+    # final energies are not stale linearized-optimum measurements.
+    projection=target.reproject(current,faces,cancel)
+    final_evidence=fuse(current,faces,projection,prior,cancel)
+    final_objective=Objective(current,faces,final_evidence,settings,cancel,anchor=anchor)
+    delta=current-anchor
+    diagnostics=dict(step.diagnostics)
+    diagnostics["outer_iterations"]=len(history)
+    diagnostics["outer_history"]=history
+    diagnostics["outer_stop"]="update_tolerance" if history[-1]["rms_update"]<=height*settings.outer_tolerance_fraction else "iteration_budget"
+    diagnostics["initial_energy"]=history[0]["energies_before"]
+    diagnostics["final_relinearized_energy"]=final_objective.energy(np.zeros_like(current))
+    diagnostics["seconds"]=perf_counter()-started
+    diagnostics["interpretation"]="Recomputed correspondence and visibility; convergence is numerical, not measured anatomical accuracy."
+    diagnostics["converged"]=all(h["linear_converged"] for h in history)
+    diagnostics["total_rms_displacement"]=float(np.sqrt(np.mean(np.sum(delta**2,axis=1))))
+    diagnostics["final_fusion"]=final_evidence.metadata
+    diagnostics["regions"]={}
+    for i,name in enumerate(REGIONS):
+        ids=final_evidence.groups==i
+        if ids.any():
+            diagnostics["regions"][name]={"vertices":int(ids.sum()),
+                 "anatomy_supported":int((final_evidence.anatomy_weight[ids]>1e-8).sum()),
+                 "anatomy_weight_mean":float(final_evidence.anatomy_weight[ids].mean()),
+                 "photo_supported":int((final_evidence.photo_weight[ids]>1e-8).sum()),
+                 "visible":int(final_evidence.visible[ids].sum()),
+                 "rms_displacement":{stage:float(np.sqrt(np.mean(np.sum(d[ids]**2,axis=1))))
+                     for stage,d in (("global",global_delta),("regional",regional_delta),("detail",delta))}}
+    return ReconstructedGeometry(current,np.asarray(faces),global_delta,regional_delta,delta,diagnostics),final_evidence
