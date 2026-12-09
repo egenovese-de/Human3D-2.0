@@ -201,7 +201,20 @@ class HighPolyService:
             sync_directory(folder)
             check_cancel(cancel)
             destination = self.results_directory / identity
-            os.replace(folder, destination)
+            # Windows scanners may briefly retain a newly flushed file.
+            # Retry the same atomic publication, never remove an existing
+            # result or fall back to a partially copied directory.
+            deadline=perf_counter()+3.
+            while True:
+                check_cancel(cancel)
+                try:
+                    os.replace(folder,destination)
+                    break
+                except PermissionError as error:
+                    if (os.name!="nt" or getattr(error,"winerror",None) not in (5,32,33)
+                            or destination.exists() or perf_counter()>=deadline):
+                        raise
+                    cancel.wait(.05)
             sync_directory(self.results_directory)
         return Result(destination, metadata)
 

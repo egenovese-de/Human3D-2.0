@@ -51,4 +51,5 @@
 | URP-RS-02 | Publish all source and registered surfaces before assembly | IMPLEMENTED |
 | URP-RS-03 | Integrate original explicit cut/replace with target priority and multi-view support | IMPLEMENTED |
 | URP-RS-04 | Preserve native fusion and mixed-geometry provenance; expose seams | IMPLEMENTED |
-| URP-RS-05 | Qualify original-chart parity, actual triangle insertion and real-photo quality | TESTS PENDING |
+| URP-RS-05 | Qualify original-chart parity, actual triangle insertion and real-photo quality | CONTROLLED TESTS ADDED; CI/REAL PHOTOS PENDING |
+| URP-RS-06 | Address observed Windows atomic-publication lock and fixture timeout | IMPLEMENTED; CI PENDING |

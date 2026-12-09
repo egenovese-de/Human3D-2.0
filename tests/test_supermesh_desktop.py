@@ -102,11 +102,19 @@ class SuperMeshDesktopTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def complete(self, window, worker):
-        deadline = monotonic() + 10
+        # Actual Qt publication and Windows temporary-file scans can take
+        # longer on loaded CI workers. On a timeout, stop the worker before
+        # its project directory is torn down (no racing mmap/file handles).
+        deadline = monotonic() + 30
         while getattr(window, worker) is not None and monotonic() < deadline:
             self.app.processEvents()
             sleep(.01)
-        self.assertIsNone(getattr(window, worker), window.status.text())
+        active=getattr(window,worker)
+        if active is not None:
+            active.cancel.set()
+            active.wait()
+            self.app.processEvents()
+            self.fail("Desktop fixture timed out: "+window.status.text())
 
     def exercise(self, multi, *, cached=False):
         with TemporaryDirectory() as work:

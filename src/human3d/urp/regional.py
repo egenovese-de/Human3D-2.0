@@ -15,8 +15,8 @@ from PIL import Image
 from ..xp.backend import check_cancel,sha
 from ..xp.service import verified
 from ..xp.highpoly_photo import project,rasterize
-from ..xp.postxp import PostXPSettings,LABELS,compact
-from ..xp.postxp_artifacts import INDEPENDENT,REGISTERED,FULL
+from ..xp.postxp import LABELS,compact
+from ..xp.postxp_artifacts import INDEPENDENT,REGISTERED
 from ..xp.postxp_views import REGIONS,UNASSIGNED,segments
 from ..xp.postxp_supermesh import region_map
 from ..xp.postxp_replace import layers,solve_chart
@@ -26,7 +26,6 @@ from ..xp.postxp_evidence import cached,normal_evidence
 from ..originals import OriginalStore
 from .multiview import domain_labels
 from .registration import selected_pose,to_native_xy
-from .anatomy import vertex_normals
 
 NAMES=(*REGIONS,UNASSIGNED)
 FULL_SOURCE="Target visible surface"
@@ -113,6 +112,10 @@ def build_charts(native,raw,photo,vertices,faces,store,view,settings,cancel,prog
             row={"photo_digest":photo.digest,"photo_name":photo.name,"region":name,
                  "native_result":raw.id,"role":"target" if is_target else "support"}
             try:
+                source_name=options.sources[0]
+                if source_name not in predictions:
+                    predictions[source_name]=normals_for(raw,photo,source_name,native,cache,Path(work),cancel,progress)
+                vectors,normal_info=predictions[source_name]
                 size=options.resolution
                 if size not in rasters:
                     front,behind=layers(vertices,faces,size,cancel)
@@ -124,10 +127,6 @@ def build_charts(native,raw,photo,vertices,faces,store,view,settings,cancel,prog
                     ownership,[NAMES.index(key) for key in overrides])
                 if not domain.any():
                     raise ValueError("No observed photographic domain.")
-                source_name=options.sources[0]
-                if source_name not in predictions:
-                    predictions[source_name]=normals_for(raw,photo,source_name,native,cache,Path(work),cancel,progress)
-                vectors,normal_info=predictions[source_name]
                 progress(f"URP independent surface · {photo.name} · {name} · {LABELS[source_name]}")
                 opt=asdict(options);opt["regional"]={}
                 opt.pop("surface_application_method",None)
