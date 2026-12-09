@@ -190,6 +190,10 @@ def aggregate(n,edges,weights,cancel):
         return np.arange(n,dtype=np.int32),n
     i,j=edges.T
     strength=np.trace(weights,axis1=1,axis2=2)
+    # A globally consistent randomized ranking breaks equal-weight ties
+    # without creating long row-order chains on regularly sampled meshes.
+    # Fixed seed: repeatable numerical hierarchy, not stochastic geometry.
+    priority=np.random.default_rng(0).permutation(len(edges))
     root=np.arange(n,dtype=np.int32)
     free=np.ones(n,bool)
     for _ in range(4):
@@ -203,10 +207,11 @@ def aggregate(n,edges,weights,cancel):
         np.maximum.at(best,b,strength[active])
         choice=np.full(n,len(edges),np.int64)
         selected=strength[active]==best[a]
-        np.minimum.at(choice,a[selected],active[selected])
+        np.minimum.at(choice,a[selected],priority[active[selected]])
         selected=strength[active]==best[b]
-        np.minimum.at(choice,b[selected],active[selected])
-        match=active[(choice[a]==active)&(choice[b]==active)]
+        np.minimum.at(choice,b[selected],priority[active[selected]])
+        rank=priority[active]
+        match=active[(choice[a]==rank)&(choice[b]==rank)]
         if not len(match):
             break
         root[j[match]]=i[match]
