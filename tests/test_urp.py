@@ -369,7 +369,7 @@ class URPUnifiedGeometryTests(unittest.TestCase):
     def test_full_run_persists_checkpoint_and_usdz_without_decimation(self):
         from human3d.urp.experiments import load_run
         from human3d.urp.publication import export_urp
-        from pxr import Usd,UsdGeom
+        import subprocess, sys
         with TemporaryDirectory() as work:
             root=Path(work)
             source=root/"source.png"
@@ -390,7 +390,8 @@ class URPUnifiedGeometryTests(unittest.TestCase):
             self.assertEqual(provider.calls,1)
             path=root/"body.usdz"
             export_urp(result,path)
-            stage=Usd.Stage.Open(str(path))
-            mesh=UsdGeom.Mesh(stage.GetDefaultPrim())
-            self.assertEqual(len(mesh.GetPointsAttr().Get()),len(v))
-            self.assertEqual(len(mesh.GetFaceVertexCountsAttr().Get()),len(f))
+            # OpenUSD can retain an archive file mapping for the lifetime
+            # of the interpreter on Windows. Inspect in a disposable process.
+            probe = "from pxr import Usd,UsdGeom; import sys; s=Usd.Stage.Open(sys.argv[1]); m=UsdGeom.Mesh(s.GetDefaultPrim()); print(len(m.GetPointsAttr().Get()),len(m.GetFaceVertexCountsAttr().Get()))"
+            receipt=subprocess.check_output([sys.executable,"-c",probe,str(path)],text=True)
+            self.assertEqual(receipt.strip(),f"{len(v)} {len(f)}")
