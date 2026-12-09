@@ -133,6 +133,21 @@ class HighPolyTests(unittest.TestCase):
 
 
 class HighPolyViewportTests(unittest.TestCase):
+    def test_snapshot_worker_uses_plain_camera_state_and_returns_raster(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+        from PIL import Image
+        from human3d.xp.highpoly_canvas import draw_snapshot
+
+        state = SimpleNamespace(points=POINTS, faces=TRIANGLES, angle=0, elevation=0,
+                                zoom=1, pan=(0., 0.), mode="Clay", stop=Event())
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            image, seconds = pool.submit(draw_snapshot, state, 220, 190, 1.5).result()
+        self.assertIsInstance(image, Image.Image)
+        self.assertEqual(image.size, (330, 285))
+        self.assertGreater(len(image.getcolors()), 1)
+        self.assertGreaterEqual(seconds, 0)
+
     def test_async_snapshot_paints_without_widget_access(self):
         import os
         from time import monotonic, sleep

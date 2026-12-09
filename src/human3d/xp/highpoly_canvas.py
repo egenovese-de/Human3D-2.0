@@ -1,11 +1,13 @@
-"""Render HighPoly inspection snapshots on an off-UI-thread CPU painter."""
+"""Render HighPoly inspection snapshots with a Qt-free CPU worker."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from math import ceil
+from math import ceil, cos, radians, sin
 from time import perf_counter
 from types import SimpleNamespace
 
-from PySide6.QtCore import QPointF, QRect, QTimer
+import numpy as np
+from PIL import Image, ImageDraw
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QColor, QImage, QPainter
 
 from ..body_preview import MeshCanvas
@@ -14,16 +16,52 @@ _render_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="highpoly-vi
 
 
 def draw_snapshot(state, width, height, scale):
+    """Use only owned raster data and numerical camera state off the GUI thread.
+
+    Preserve the HighPoly orthographic camera, depth ordering and clay colors.
+    No Qt objects (including QImage, QColor or QPainter) are created or used
+    by the worker. Qt conversion and widget painting happen in present().
+    """
     started = perf_counter()
-    image = QImage(max(1, ceil(width * scale)), max(1, ceil(height * scale)), QImage.Format.Format_RGB32)
-    image.setDevicePixelRatio(scale)
-    image.fill(QColor("#18222c"))
-    if not state.stop.is_set():
-        painter = QPainter(image)
-        try:
-            MeshCanvas._draw_mesh(state, painter)
-        finally:
-            painter.end()
+    image = Image.new("RGB", (max(1, ceil(width * scale)), max(1, ceil(height * scale))), "#18222c")
+    if state.stop.is_set() or not len(state.faces):
+        return image, perf_counter() - started
+    vertices, faces = state.points, state.faces
+    angle, tilt = radians(state.angle), radians(state.elevation)
+    horizontal = vertices[:, 0] * cos(angle) + vertices[:, 2] * sin(angle)
+    depth = -vertices[:, 0] * sin(angle) + vertices[:, 2] * cos(angle)
+    projected = np.stack((horizontal, vertices[:, 1] * cos(tilt) - depth * sin(tilt),
+                          vertices[:, 1] * sin(tilt) + depth * cos(tilt)), axis=1)
+    visible = projected[faces.ravel(), :2]
+    low, high = visible.min(axis=0), visible.max(axis=0)
+    ratio = .88 * state.zoom * min(width / max(high[0] - low[0], .001),
+                                    height / max(high[1] - low[1], .001))
+    center = (low + high) / 2
+    polygons = projected[faces]
+    coords = (polygons[:, :, :2] - center) * ratio
+    coords[:, :, 0] += width / 2 + state.pan[0]
+    coords[:, :, 1] = height / 2 - coords[:, :, 1] + state.pan[1]
+    coords *= scale
+    draw = ImageDraw.Draw(image)
+    if faces.shape[1] == 2:
+        for index, edge in enumerate(coords):
+            if index % 2048 == 0 and state.stop.is_set():
+                break
+            draw.line([tuple(map(float, xy)) for xy in edge], fill="#9fe4f1", width=max(1, round(scale)))
+        return image, perf_counter() - started
+    normals = np.cross(polygons[:, 1] - polygons[:, 0], polygons[:, 2] - polygons[:, 0])
+    shading = .55 + .45 * np.abs(normals[:, 2]) / np.maximum(np.linalg.norm(normals, axis=1), 1e-9)
+    order = np.argsort(polygons[:, :, 2].mean(axis=1), kind="stable")
+    wireframe = state.mode == "Wireframe"
+    for progress, index in enumerate(order):
+        if progress % 2048 == 0 and state.stop.is_set():
+            break
+        corners = [tuple(map(float, xy)) for xy in coords[index]]
+        if wireframe:
+            draw.line(corners + [corners[0]], fill="#647685", width=max(1, round(scale)))
+        else:
+            shade = shading[index]
+            draw.polygon(corners, fill=(int(177 * shade), int(203 * shade), int(216 * shade)))
     return image, perf_counter() - started
 
 
@@ -51,11 +89,8 @@ class HighPolyCanvas(MeshCanvas):
                self.mode, id(points), id(self.faces))
         if self.pending is None and key != self.shown_key and not self._stop.is_set():
             state = SimpleNamespace(
-                width=lambda: width, height=lambda: height, rect=lambda: QRect(0, 0, width, height),
-                vertices=(points, points), faces=self.faces,
-                bootstrap=points, show_bootstrap=False, angle=self.angle, elevation=self.elevation,
-                zoom=self.zoom, pan=QPointF(self.pan), posed=False, show_garment=False, garment=None,
-                skeleton=None, face_colors=None, mode=self.mode, stop=self._stop,
+                points=points, faces=self.faces, angle=self.angle, elevation=self.elevation,
+                zoom=self.zoom, pan=(self.pan.x(), self.pan.y()), mode=self.mode, stop=self._stop,
             )
             self.request_key = key
             self.pending = _render_pool.submit(draw_snapshot, state, width, height, scale)
@@ -79,7 +114,11 @@ class HighPolyCanvas(MeshCanvas):
         finished, self.pending = self.pending, None
         self.poll.stop()
         try:
-            self.snapshot, seconds = finished.result()
+            raster, seconds = finished.result()
+            # Copy into Qt-owned memory on the GUI thread before releasing bytes.
+            self.snapshot = QImage(raster.tobytes(), raster.width, raster.height,
+                                   raster.width * 3, QImage.Format.Format_RGB888).copy()
+            self.snapshot.setDevicePixelRatio(self.request_key[2])
         except Exception as error:
             self.snapshot = None
             self.setToolTip(f"The viewport frame could not be drawn: {error}")
