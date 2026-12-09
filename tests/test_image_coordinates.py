@@ -91,6 +91,7 @@ class ImageCoordinates(unittest.TestCase):
                         self.assertEqual(thumb.convert("RGB").tobytes(),expected.tobytes())
                     native = _NativePoseLandmarker.__new__(_NativePoseLandmarker)
                     native._segmentation = True
+                    native._retain_partial = False
                     native._array = np.asarray
                     native._format = None
                     native._image = lambda **kw: kw["data"]

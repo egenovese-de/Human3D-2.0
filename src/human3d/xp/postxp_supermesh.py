@@ -12,7 +12,7 @@ import numpy as np
 from ..originals import OriginalStore
 from .backend import check_cancel, sha
 from .highpoly import HighPolyService
-from .highpoly_mesh import BLOCK
+from .highpoly_mesh import BLOCK, mapped_mesh
 from .highpoly_photo import project, rasterize
 from .postxp import LABELS, PostXPSettings, compact
 from .postxp_evidence import cached, normal_evidence
@@ -264,7 +264,14 @@ class _Attempt:
         self.highpoly.results_directory.mkdir(exist_ok=True)
         self.progress(f"Resolving Raw HighPoly · {self.target.name}")
         raw = self.highpoly.generate(self.target, self.cancel, self.progress, raw_only=True)
-        raw_points, raw_faces = self.highpoly.mesh(raw)
+        with mapped_mesh(raw) as (raw_points, raw_faces):
+            try:
+                return self.run_geometry(raw, raw_points, raw_faces)
+            finally:
+                # The attempt and traceback can outlive a cancelled worker.
+                self.vertices = self.faces = None
+
+    def run_geometry(self, raw, raw_points, raw_faces):
         self.record(raw, {}, RAW, (raw_points, raw_faces))
         self.vertices,self.faces = raw_points,raw_faces
         self.native_ids = np.arange(len(raw_faces))

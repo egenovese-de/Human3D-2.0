@@ -17,7 +17,7 @@ from ..originals import OriginalStore
 from ..project_store import sync_directory
 from ..reconstruction import Result, utc_now, write_json
 from .backend import check_cancel, sha
-from .highpoly_mesh import preview, usable
+from .highpoly_mesh import mapped_mesh, preview, usable
 from .highpoly_settings import HighPolySettings, logical_cpus
 from .pifuhd import COMMIT, PIFU_HASH, SEGMENTER_HASH
 from .service import FORMATS, verified
@@ -252,12 +252,15 @@ class HighPolyService:
             return raw if raw_only else self.process(target, source, raw, attempt, key, job, cancel, progress)
 
     def process(self, target, source, raw, attempt, key, job, cancel, progress):
+        with mapped_mesh(raw) as (vertices, faces):
+            return self._process(target, source, raw, attempt, key, job, cancel, progress, vertices, faces)
+
+    def _process(self, target, source, raw, attempt, key, job, cancel, progress, vertices, faces):
         from .highpoly_anatomy import landmarks, reconstruct
         from .highpoly_photo import crop_evidence, projected_gap_diagnostics, refine
         from .highpoly_repair import repair
 
         last = raw
-        vertices, faces = self.mesh(raw)
         isolation = raw.metadata["diagnostics"]["backend"]["subject_isolation"]
         mask = verified(raw, "subject-mask.png") if "subject-mask.png" in raw.metadata["artifacts"] else None
         failures = {}
@@ -331,5 +334,6 @@ class HighPolyService:
 
     @staticmethod
     def mesh(result):
-        return tuple(np.load(verified(result, name), mmap_mode="r", allow_pickle=False)
+        """Read an owned mesh for callers that need arrays beyond a mapping scope."""
+        return tuple(np.load(verified(result, name), allow_pickle=False)
                      for name in ("vertices.npy", "faces.npy"))

@@ -1,5 +1,6 @@
 """Render HighPoly inspection snapshots on an off-UI-thread CPU painter."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from math import ceil
 from time import perf_counter
 from types import SimpleNamespace
@@ -34,6 +35,7 @@ class HighPolyCanvas(MeshCanvas):
                          face_indices=faces, cache_frames=True)
         self._stop = Event()
         self.pending = None
+        self._geometry = ExitStack()
         self.snapshot = None
         self.request_key = None
         self.shown_key = None
@@ -72,7 +74,7 @@ class HighPolyCanvas(MeshCanvas):
             painter.end()
 
     def present(self):
-        if not self.pending.done():
+        if self.pending is None or not self.pending.done():
             return
         finished, self.pending = self.pending, None
         self.poll.stop()
@@ -87,8 +89,42 @@ class HighPolyCanvas(MeshCanvas):
         self.shown_key = self.request_key
         self.update()
 
-    def stop_render(self):
+    def drain_render(self):
+        """Stop queued work and join running work before releasing its input arrays."""
         self._stop.set()
-        if self.pending is not None:
-            self.pending.cancel()
         self.poll.stop()
+        pending, self.pending = self.pending, None
+        if pending is not None and not pending.cancel():
+            pending.result()
+
+    def replace_geometry(self, vertices, faces, ownership):
+        """Transfer ownership of a selected detail mesh only after the old frame ends."""
+        from threading import Event
+
+        try:
+            self.drain_render()
+        except BaseException:
+            ownership.close()
+            raise
+        self._geometry.close()
+        self._geometry = ownership
+        self.vertices = (vertices, vertices)
+        self.faces = faces
+        self.snapshot = None
+        self.request_key = self.shown_key = None
+        self._stop = Event()
+        self.update()
+
+    def stop_render(self):
+        try:
+            self.drain_render()
+        finally:
+            self._geometry.close()
+            # No queued snapshot can read the released mappings after the join.
+            self.vertices = (self.bootstrap, self.bootstrap)
+            self.faces = None
+            self.snapshot = None
+
+    def closeEvent(self, event):
+        self.stop_render()
+        super().closeEvent(event)

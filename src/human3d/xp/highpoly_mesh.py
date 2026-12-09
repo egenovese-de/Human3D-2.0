@@ -1,5 +1,6 @@
 """Full-resolution triangle storage, inspection and export for HighPoly."""
 import os
+from contextlib import contextmanager, ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -68,15 +69,27 @@ def write_usd(path, vertices, faces):
     stage.GetRootLayer().Save()
 
 
-def export(result, destination):
+@contextmanager
+def mapped_mesh(result):
+    """Own both read-only mappings until all consumers have finished."""
     from .service import verified
+
+    with ExitStack() as stack:
+        arrays = []
+        for name in ("vertices.npy", "faces.npy"):
+            array = np.load(verified(result, name), mmap_mode="r", allow_pickle=False)
+            stack.callback(array._mmap.close)
+            arrays.append(array)
+        yield tuple(arrays)
+
+
+def export(result, destination):
 
     suffix = destination.suffix.lower()
     if suffix not in (".obj", ".usd", ".usda", ".usdc"):
         raise ValueError("Use a Wavefront OBJ or OpenUSD file extension.")
-    vertices = np.load(verified(result, "vertices.npy"), mmap_mode="r", allow_pickle=False)
-    faces = np.load(verified(result, "faces.npy"), mmap_mode="r", allow_pickle=False)
-    with TemporaryDirectory(prefix=".highpoly-export-", dir=destination.parent) as temp:
+    with mapped_mesh(result) as (vertices, faces), TemporaryDirectory(
+            prefix=".highpoly-export-", dir=destination.parent) as temp:
         path = Path(temp) / ("mesh" + suffix)
         writer = write_obj if suffix == ".obj" else write_usd
         writer(path, vertices, faces)

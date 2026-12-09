@@ -201,7 +201,10 @@ class SuperMeshDesktopTests(unittest.TestCase):
             if not multi and not cached:
                 from human3d.xp.backend import check_cancel
 
+                mappings = []
+
                 def interrupt(*args, artifact):
+                    mappings.extend(array._mmap for array in args[:2] if isinstance(array, np.memmap))
                     def capture(stage, vertices, faces):
                         artifact(stage, vertices, faces)
                         if stage == "Retained native geometry":
@@ -215,6 +218,8 @@ class SuperMeshDesktopTests(unittest.TestCase):
                     reopened.actions["Experimental postXP"].trigger()
                     self.complete(reopened, "xp_worker")
                 self.assertIn("cancelled", reopened.status.text())
+                self.assertEqual(len(mappings), 2)
+                self.assertTrue(all(mapping.closed for mapping in mappings))
                 self.assertEqual(provider.calls, 1)
                 partial = next(json.loads(path.read_text()) for path in
                                (folder / "project" / "postxp-artifacts").glob("*.json")

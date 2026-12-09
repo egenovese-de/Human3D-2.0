@@ -155,6 +155,48 @@ class HighPolyViewportTests(unittest.TestCase):
             canvas.stop_render()
             canvas.close()
 
+    def test_retiring_viewport_joins_running_snapshot_before_releasing_mesh(self):
+        import os
+        from concurrent.futures import Future
+        from contextlib import ExitStack
+        from threading import Thread
+        from PySide6.QtWidgets import QApplication
+        from human3d.xp.highpoly_canvas import HighPolyCanvas
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        canvas = HighPolyCanvas(POINTS, TRIANGLES)
+        with TemporaryDirectory() as work:
+            path = Path(work) / "mesh.npy"
+            np.save(path, POINTS)
+            mapped = np.load(path, mmap_mode="r")
+            stack = ExitStack()
+            stack.callback(mapped._mmap.close)
+            canvas.replace_geometry(mapped, TRIANGLES, stack)
+            pending = Future()
+            pending.set_running_or_notify_cancel()
+            canvas.pending = pending
+            observed = []
+
+            def finish():
+                if canvas._stop.wait(5):
+                    observed.append(not mapped._mmap.closed)
+                pending.set_result((None, 0))
+
+            thread = Thread(target=finish)
+            thread.start()
+            try:
+                canvas.stop_render()
+                self.assertEqual(observed, [True])
+                self.assertTrue(mapped._mmap.closed)
+                self.assertIsNone(canvas.pending)
+                self.assertFalse(canvas.poll.isActive())
+                path.unlink()
+            finally:
+                thread.join()
+                canvas.close()
+            app.processEvents()
+
 
 class HighPolyStartupTests(unittest.TestCase):
     def test_import_and_highpoly_work_during_historical_runtime_check(self):

@@ -1,5 +1,6 @@
 """PySide6 workspace for empirical reconstruction and inspection."""
 import argparse
+from contextlib import ExitStack
 from dataclasses import replace
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -39,7 +40,7 @@ from .thumbnails import thumbnail
 from .xp.backend import LocalPIFuHD
 from .xp.highpoly import ENGINE_ID as HIGHPOLY, RAW as RAW_HIGHPOLY, HighPolyService
 from .xp.highpoly_canvas import HighPolyCanvas
-from .xp.highpoly_mesh import export as export_highpoly
+from .xp.highpoly_mesh import export as export_highpoly, mapped_mesh
 from .xp.highpoly_settings import GRIDS, HighPolySettings
 from .xp.postxp import PostXPSettings
 from .xp.postxp_controls import edit_highpoly, edit_postxp
@@ -490,6 +491,7 @@ class EmpiricalWindow(QMainWindow):
             self.engines["geometry"].basis = None
 
     def runtime_finished(self):
+        self.runtime_worker.wait()
         self.runtime_worker.deleteLater()
         self.runtime_worker = None
         self.update_actions()
@@ -543,8 +545,8 @@ class EmpiricalWindow(QMainWindow):
                 self.viewport_profile[key] += value
             if isinstance(self.canvas, HighPolyCanvas):
                 self.canvas.stop_render()
+            self.canvas.hide()
             self.preview_layout.removeWidget(self.canvas)
-            self.canvas.setParent(None)
             self.canvas.deleteLater()
             self.canvas = None
 
@@ -879,6 +881,7 @@ class EmpiricalWindow(QMainWindow):
             print(entry, file=sys.stderr, flush=True)
 
     def xp_finished(self):
+        self.xp_worker.wait()
         self.xp_worker.deleteLater()
         self.xp_worker = None
         self.progress_box.hide()
@@ -1145,6 +1148,7 @@ class EmpiricalWindow(QMainWindow):
 
     def on_finished(self):
         self.clock.stop()
+        self.worker.wait()
         self.worker.deleteLater()
         self.worker = None
         self.update_actions()
@@ -1462,14 +1466,13 @@ class EmpiricalWindow(QMainWindow):
         if full == getattr(self.canvas, "highpoly_full", False):
             return
         result = self.active_result
-        if full:
-            vertices = np.load(verified_xp(result, "vertices.npy"), mmap_mode="r", allow_pickle=False)
-            faces = np.load(verified_xp(result, "faces.npy"), mmap_mode="r", allow_pickle=False)
-        else:
-            with np.load(verified_xp(result, "preview.npz"), allow_pickle=False) as data:
-                vertices, faces = data["vertices"], data["faces"]
-        self.canvas.vertices = (vertices, vertices)
-        self.canvas.faces = faces
+        with ExitStack() as ownership:
+            if full:
+                vertices, faces = ownership.enter_context(mapped_mesh(result))
+            else:
+                with np.load(verified_xp(result, "preview.npz"), allow_pickle=False) as data:
+                    vertices, faces = data["vertices"], data["faces"]
+            self.canvas.replace_geometry(vertices, faces, ownership.pop_all())
         self.canvas.highpoly_full = full
 
     def set_orbit(self, index):
@@ -1600,6 +1603,7 @@ class EmpiricalWindow(QMainWindow):
         self.diagnostics.appendPlainText(f"{kind}: {message}\n{traceback}")
 
     def export_finished(self):
+        self.export_worker.wait()
         self.export_worker.deleteLater()
         self.export_worker = None
         self.update_actions()
@@ -1616,8 +1620,9 @@ class EmpiricalWindow(QMainWindow):
             self.status.setText("Closing when the runtime check finishes…")
             event.ignore()
         else:
-            if isinstance(self.canvas, HighPolyCanvas):
-                self.canvas.stop_render()
+            self.clock.stop()
+            self.monitor_clock.stop()
+            self.retire_canvas()
             super().closeEvent(event)
 
 
