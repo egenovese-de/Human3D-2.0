@@ -3,7 +3,8 @@
 The native checkpoint is not a completed unified reconstruction.
 Legacy HighPoly is used only as a raw inference/persistence adapter.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import perf_counter
@@ -12,7 +13,8 @@ import json
 import os
 
 from ..originals import OriginalStore
-from ..xp.backend import Cancelled, check_cancel, sha
+from ..xp.backend import Cancelled, LocalPIFuHD, check_cancel, sha
+from .device import DeviceProvider, choose_device
 from ..xp.highpoly import HighPolyService, RAW
 from ..xp.highpoly_settings import HighPolySettings
 
@@ -49,6 +51,14 @@ class URPNativeStore(HighPolyService):
     def results_directory(self):
         return self.directory / "urp-native-results"
 
+    def raw_key(self, digest, mask_digest, implementation, *, legacy_extractor=False):
+        key = super().raw_key(digest, mask_digest, implementation,
+                              legacy_extractor=legacy_extractor)
+        identity = getattr(self.provider, "cache_identity", None)
+        if identity is None:
+            return key
+        return sha256(json.dumps([key, identity()], sort_keys=True).encode()).hexdigest()
+
     def find_raw(self, *keys):
         return next((r for r in self.results()
                      if r.metadata.get("raw_cache_key") in keys
@@ -58,22 +68,28 @@ class URPNativeStore(HighPolyService):
                 key, started, cancel, *, reuse=None):
         if stage != RAW:
             raise RuntimeError("URP native adapter cannot publish legacy post-processing.")
+        files = list(files)
+        native = next((p for p in files if p.name == "native-vertices.npy"), None)
+        backend = details.get("backend", {})
+        for item in backend.get("native_normals", {}).values():
+            if native is None:
+                raise RuntimeError("Normal predictions have no native source directory.")
+            path = native.parent / item["artifact"]
+            if not path.is_file():
+                raise RuntimeError(f"Native normal artifact missing: {path.name}")
+            files.append(path)
         return super().publish(
             target, attempt, NATIVE_STAGE, mesh,
             {**details, "pipeline": "URP", "outcome": "partial",
-             "effective_device": "cpu",
+             "effective_device": backend.get("effective_device", "cpu"),
              "warnings": {"URP": "Native-only checkpoint; unified reconstruction not yet implemented."}},
             files, parent, key, started, cancel, reuse=reuse,
         )
 
 
 def resolve_device(requested):
-    if requested not in ("AUTO", "CPU", "GPU"):
-        raise ValueError(f"Unknown URP device: {requested}")
-    if requested == "GPU":
-        raise RuntimeError("URP GPU execution is not implemented at this checkpoint.")
-    # The existing isolated PIFuHD runtime is explicitly CPU-only.
-    return "cpu"
+    # The injected fixture provider has no GPU implementation.
+    return choose_device(requested, False)
 
 
 def write_manifest(path, record):
@@ -139,9 +155,16 @@ class URPService:
         current = 1
         try:
             tick = begin(current)
-            context = ReconstructionContext(run_id, self.requested_device,
-                                            resolve_device(self.requested_device),
-                                            self.native.settings.grid)
+            native = self.native
+            if isinstance(native.provider, LocalPIFuHD):
+                provider = DeviceProvider.resolve(native.provider, self.requested_device, cancel, progress)
+                native = replace(native, provider=provider)
+                effective = provider.effective_device
+                record["runtime"] = provider.runtime
+            else:
+                effective = resolve_device(self.requested_device)
+            context = ReconstructionContext(run_id, self.requested_device, effective,
+                                            native.settings.grid)
             record["context"] = asdict(context)
             originals = OriginalStore(self.native.directory)
             for photo in (target, *self.supporting):
@@ -156,11 +179,12 @@ class URPService:
             end(current, tick, "inventory_only")
             current = 3
             tick = begin(current)
-            result = self.native.generate(target, cancel, progress, raw_only=True)
+            result = native.generate(target, cancel, progress, raw_only=True)
             record["native_result"] = result.id
             record["native_stage"] = result.metadata["stage"]
             record["native_artifacts"] = result.metadata["artifacts"]
             record["native_diagnostics"] = result.metadata["diagnostics"]
+            record["evidence"]["native_normals"] = result.metadata["diagnostics"].get("backend", {}).get("native_normals", {})
             end(current, tick)
             current = 9
             tick = begin(current)
