@@ -829,6 +829,17 @@ class EmpiricalWindow(QMainWindow):
         self.xp_worker.start()
 
     def xp_progress(self, stage):
+        from .xp.age_solver import SolverProgress
+        if isinstance(stage, SolverProgress):
+            if self.xp_worker is None or self.xp_worker.cancel.is_set():
+                return
+            self.stage_progress.show()
+            self.stage_progress.setRange(0, 1000)
+            self.stage_progress.setValue(round(stage.convergence*10))
+            self.stage_progress.setFormat(f"{stage.convergence:.1f}% numerical convergence")
+            self.stage_progress.setToolTip("Logarithmic reduction of the true relative residual toward the solver tolerance. Not elapsed-time progress; may decrease.")
+            self.progress_detail.setText(str(stage))
+            return
         if not isinstance(stage, str):
             # Keep completed stages selectable without replacing the viewport
             # every time another region finishes.
@@ -838,6 +849,7 @@ class EmpiricalWindow(QMainWindow):
             entry = f"{stage.metadata['stage']} available"
         elif self.xp_worker is not None and not self.xp_worker.cancel.is_set():
             entry = stage
+            self.stage_progress.hide()
             self.progress_detail.setText(stage)
         else:
             return

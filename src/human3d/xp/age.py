@@ -8,7 +8,8 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import sparse
 from scipy.sparse.csgraph import dijkstra
-from scipy.sparse.linalg import cg, LinearOperator
+from time import perf_counter
+from .age_solver import I3, pcg, solve_blocks, sufficient_memory
 
 from .backend import check_cancel
 from .highpoly_mesh import BLOCK
@@ -433,39 +434,86 @@ def fit_field(points,B,structures,mass,delta,normals,edges,precision,force_data,
     return coefficients,B@coefficients
 
 
-def detail_field(points,edges,lengths,structures,group,mass,delta,normals,base,precision,force_data,cancel,*,normal_term=True,relations=True,weights=None):
-    """Solve residual detail while resisting strain of the total displacement.
+def detail_field(points,edges,lengths,structures,group,mass,delta,normals,base,precision,force_data,cancel,*,normal_term=True,relations=True,weights=None,
+                 progress=lambda _:None,threads=0,solver_mode="auto"):
+    """Same AGE v2 objective, with alternative exact numerical backends.
 
-    The volumetric field is not frozen. Its elastic derivative also enters
-    the residual objective, so the latter can correct excessive extrapolation.
+    Every native degree of freedom is retained. The coarse system is only
+    a preconditioner for the full-resolution solve.
     """
+    started=perf_counter()
     n=len(points)
     conduct,strain=anatomical_edge_weights(points,edges,lengths,structures,group,relations) if weights is None else weights
-    G=graph_matrix(edges,conduct,n)
-    degree=np.asarray(G.sum(axis=1)).ravel()
-    S=graph_matrix(edges,strain,n)
-    elastic_degree=np.asarray(S.sum(axis=1)).ravel()
-    elastic=sparse.diags(elastic_degree)-S
     normalizer=float(mass[mass>0].mean()) if (mass>0).any() else 1.
     norm_mass=mass/normalizer
     metric=8*precision/normalizer
     screen=.08
-    L=sparse.diags(degree+screen)-G+elastic
+    S=graph_matrix(edges,strain,n)
+    elastic_degree=np.asarray(S.sum(axis=1)).ravel()
+    elastic=sparse.diags(elastic_degree)-S
     rhs=8*force_data/normalizer-np.einsum("ijk,ik->ij",metric,base)-elastic@base
-    diagonal=(degree+elastic_degree+screen)[:,None]+np.diagonal(metric,axis1=1,axis2=2)
-    D=None
+    del S,elastic
+    chosen=np.empty((0,2),np.int32)
+    norm=np.empty((0,3))
+    w=np.empty(0)
     if normal_term:
         chosen,norm,w=normal_edges(edges,normals,norm_mass)
         if len(chosen):
-            a,b=chosen.T
-            index=np.arange(len(a))
-            D=sparse.coo_matrix((np.r_[-np.ones(len(a)),np.ones(len(a))],
-                                 (np.r_[index,index],np.r_[a,b])),shape=(len(a),n)).tocsr()
+            aa,bb=chosen.T
             w=2*w
-            target=-np.einsum("ij,ij->i",(points+base)[b]-(points+base)[a],norm)
-            rhs+=D.T@(w[:,None]*norm*target[:,None])
-            for endpoint in (a,b):
-                np.add.at(diagonal,endpoint,w[:,None]*norm**2)
+            target=-np.einsum("ij,ij->i",(points+base)[bb]-(points+base)[aa],norm)
+            term=w[:,None]*norm*target[:,None]
+            np.add.at(rhs,aa,-term)
+            np.add.at(rhs,bb,term)
+    check_cancel(cancel)
+    fallback=None
+    if solver_mode!="legacy" and sufficient_memory(n,len(edges)):
+        progress("AGE: assembling full-resolution block residual operator")
+        try:
+            node=metric+screen*I3
+            # The original L and D.T W D are exactly the graph block
+            # Laplacian: scalar edge weights plus w*n*n.T.
+            blocks=(conduct+strain)[:,None,None]*I3
+            if len(chosen):
+                keys=edges[:,0].astype(np.int64)*n+edges[:,1]
+                selected=np.searchsorted(keys,chosen[:,0].astype(np.int64)*n+chosen[:,1])
+                if np.any(selected>=len(edges)) or not np.array_equal(edges[selected],chosen):
+                    raise ValueError("Normal edge identity does not match the sorted native graph.")
+                for begin in range(0,len(chosen),BLOCK):
+                    end=begin+BLOCK
+                    v=norm[begin:end]
+                    blocks[selected[begin:end]]+=w[begin:end,None,None]*v[:,:,None]*v[:,None,:]
+                    check_cancel(cancel)
+            solution,stats=solve_blocks(node,edges,blocks,rhs,cancel,progress,threads=threads,mode=solver_mode)
+        except (MemoryError,np.linalg.LinAlgError) as error:
+            fallback=f"block hierarchy unavailable ({type(error).__name__}); exact matrix-free backend"
+        else:
+            stats["solver_total_seconds"]=perf_counter()-started
+            if not np.isfinite(solution).all():
+                raise ArithmeticError("AGE residual solver produced non-finite displacement.")
+            return solution.reshape(n,3),stats
+        finally:
+            # Release optional hierarchy inputs before any fallback.
+            node=blocks=None
+    elif solver_mode!="legacy":
+        fallback="available RAM below conservative hierarchy estimate; exact matrix-free backend"
+    if fallback:
+        progress("AGE: "+fallback)
+    else:
+        progress("AGE: preparing matrix-free reference residual solver")
+    G=graph_matrix(edges,conduct+strain,n)
+    degree=np.asarray(G.sum(axis=1)).ravel()
+    L=sparse.diags(degree+screen)-G
+    diagonal=(degree+screen)[:,None]+np.diagonal(metric,axis1=1,axis2=2)
+    D=None
+    if len(chosen):
+        a,b=chosen.T
+        index=np.arange(len(a))
+        D=sparse.coo_matrix((np.r_[-np.ones(len(a)),np.ones(len(a))],
+                             (np.r_[index,index],np.r_[a,b])),shape=(len(a),n)).tocsr()
+        for endpoint in (a,b):
+            np.add.at(diagonal,endpoint,w[:,None]*norm**2)
+    diagonal=diagonal.ravel()
     def mv(flat):
         x=flat.reshape(n,3)
         y=L@x+np.einsum("ijk,ik->ij",metric,x)
@@ -473,20 +521,14 @@ def detail_field(points,edges,lengths,structures,group,mass,delta,normals,base,p
             dot=np.einsum("ij,ij->i",D@x,norm)
             y+=D.T@(w[:,None]*norm*dot[:,None])
         return y.ravel()
-    operator=LinearOperator((n*3,n*3),matvec=mv,dtype=np.float64)
-    preconditioner=LinearOperator(operator.shape,matvec=lambda x:x/diagonal.ravel(),dtype=np.float64)
-    iterations=0
-    def callback(_):
-        nonlocal iterations
-        iterations+=1
-        check_cancel(cancel)
-    check_cancel(cancel)
-    solution,status=cg(operator,rhs.ravel(),M=preconditioner,rtol=1e-5,atol=0.,callback=callback)
-    check_cancel(cancel)
+    setup=perf_counter()-started
+    solution,stats=pcg(mv,lambda x:x/diagonal,rhs,cancel,progress,backend="matrix-free-diagonal-pcg")
+    stats.update(solver_setup_seconds=setup,solver_total_seconds=perf_counter()-started,
+                 solver_threads=1,solver_parallel_partitions=1,solver_levels=[n],
+                 solver_fallback_reason=fallback)
     if not np.isfinite(solution).all():
         raise ArithmeticError("AGE residual solver produced non-finite displacement.")
-    return solution.reshape(n,3),dict(solver_status=int(status),iterations=iterations,
-        residual_l2=float(np.linalg.norm(operator@solution-rhs.ravel())))
+    return solution.reshape(n,3),stats
 
 
 def decompose(points,delta,structures,group):
@@ -530,7 +572,7 @@ def cage_mesh(structures,coefficients=None):
 
 
 def solve(vertices,faces,structures,group,edges,lengths,graph,entries,cancel,progress=lambda _:None,
-          *,normal_term=True,relations=True,on_field=None):
+          *,normal_term=True,relations=True,on_field=None,threads=0,solver_mode="auto"):
     """Return full native-connectivity geometry and complete numerical provenance."""
     points=np.asarray(vertices,dtype=np.float64)
     progress("AGE: anatomical influence fields")
@@ -546,7 +588,8 @@ def solve(vertices,faces,structures,group,edges,lengths,graph,entries,cancel,pro
         on_field(points+base,coefficients,influence)
     progress("AGE: solving pose-relative surface residual")
     residual,stats=detail_field(points,edges,lengths,structures,group,mass,delta,normals,base,precision,force,cancel,
-                                normal_term=normal_term,relations=relations,weights=weights)
+                                normal_term=normal_term,relations=relations,weights=weights,
+                                progress=progress,threads=threads,solver_mode=solver_mode)
     applied=base+residual
     after=points+applied
     if not np.isfinite(after).all():

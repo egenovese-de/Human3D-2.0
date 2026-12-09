@@ -192,7 +192,8 @@ class AGEAttempt:
             attempt.regional.append(cage.id)
         points,arrays,stats=solve(self.vertices,self.faces,self.structures,self.group,self.edges,self.lengths,
                                    self.graph,self.entries,self.cancel,attempt.progress,normal_term=normal_term,
-                                   relations=relations,on_field=persist_field)
+                                   relations=relations,on_field=persist_field,
+                                   threads=attempt.highpoly.settings.threads)
         if not self.entries:
             attempt.warnings["AGE evidence"]="No placed photographic observations; computed field is initialization only."
         if not any(s.name in ("thorax","abdomen","pelvis") for s in self.structures):
