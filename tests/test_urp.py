@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 
 from human3d.session import Session
-from human3d.urp.pipeline import NATIVE_STAGE, URPService, resolve_device
+from human3d.urp.pipeline import NATIVE_STAGE, FINAL_STAGE, URPService, resolve_device
 from human3d.urp.device import choose_device
 from human3d.urp.worker import capture_normals, initial_batch
 from human3d.xp.highpoly_settings import HighPolySettings
@@ -61,8 +61,8 @@ class URPTests(unittest.TestCase):
                 for p in (self.base.directory / "urp-runs").glob("*/run.json")]
 
     def test_isolated_native_checkpoint_and_cache(self):
-        first = self.service.generate(self.target, Event(), lambda _: None)
-        second = self.service.generate(self.target, Event(), lambda _: None)
+        first = self.service.generate(self.target, Event(), lambda _: None, native_only=True)
+        second = self.service.generate(self.target, Event(), lambda _: None, native_only=True)
         self.assertEqual(first.id, second.id)
         self.assertEqual(self.provider.calls, 1)
         self.assertEqual(first.metadata["stage"], NATIVE_STAGE)
@@ -144,7 +144,8 @@ class URPDesktopTests(unittest.TestCase):
                     sleep(.01)
                 self.assertIsNone(window.xp_worker)
                 self.assertIsNotNone(window.active_result)
-                self.assertEqual(window.active_result.metadata["stage"], NATIVE_STAGE)
+                self.assertEqual(window.active_result.metadata["stage"], FINAL_STAGE)
+                self.assertEqual(len(window.urp_native_store.results()), 2)
                 self.assertTrue(window.actions["Export 3D"].isEnabled())
                 self.assertTrue(window.geometry_inspector.isEnabled())
                 self.assertEqual(window.highpoly_service.results(), [])

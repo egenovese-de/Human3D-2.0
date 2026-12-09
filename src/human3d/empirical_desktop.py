@@ -38,6 +38,8 @@ from .regional_xp.desktop_engine import ENGINE_ID as REGIONAL_XP
 from .regional_xp.xp_asset_engine import ENGINE_ID as EXPERIMENTAL_XP, LEGACY_STAGE_NAMES as XP_ASSET_LEGACY_STAGES
 from .thumbnails import thumbnail
 from .urp.pipeline import URPService
+from .urp.geometry import ObjectiveSettings
+from .urp.publication import export_urp
 from .xp.backend import LocalPIFuHD
 from .xp.highpoly import ENGINE_ID as HIGHPOLY, RAW as RAW_HIGHPOLY, HighPolyService
 from .xp.highpoly_canvas import HighPolyCanvas
@@ -772,7 +774,7 @@ class EmpiricalWindow(QMainWindow):
         unified = self.actions["Generate Unified 3D"]
         unified.setEnabled(ready and writable and self.urp_native_store is not None
                            and self.photos.currentItem() is not None)
-        unified.setToolTip("URP0 experimental native-only checkpoint; unified reconstruction is not yet implemented.")
+        unified.setToolTip("Experimental URP: native, photographic and independent anatomical evidence in one reconstruction objective.")
         self.urp_device.setEnabled(ready)
         self.urp_grid.setEnabled(ready)
         self.postxp_options.setEnabled(ready)
@@ -837,7 +839,7 @@ class EmpiricalWindow(QMainWindow):
         postxp = isinstance(service, PostXPService)
         urp = isinstance(service, URPService)
         if postxp or urp:
-            service = replace(service, supporting=tuple(photo for photo in photos.photos if photo.id != target.id))
+            service = replace(service, supporting=tuple(photo for photo in photos.photos if photo.id != target.id and (not urp or photo.included)))
         self.xp_started = monotonic()
         self.xp_steps.clear()
         self.resource_sampler.reset()
@@ -855,7 +857,7 @@ class EmpiricalWindow(QMainWindow):
         self.xp_worker.successful.connect(self.xp_success)
         self.xp_worker.unsuccessful.connect(self.xp_failure)
         self.xp_worker.finished.connect(self.xp_finished)
-        self.status.setText("Running URP native checkpoint…" if urp else
+        self.status.setText("Running Unified Reconstruction…" if urp else
                             "Running Experimental postXP…" if postxp else f"Running XP · {self.xp_backend.label}…")
         self.state_label.setText(self.state.value)
         self.update_actions()
@@ -973,7 +975,9 @@ class EmpiricalWindow(QMainWindow):
             def start():
                 service = URPService.from_highpoly(
                     self.highpoly_service, grid=self.urp_grid.currentData(),
-                    requested_device=self.urp_device.currentData())
+                    requested_device=self.urp_device.currentData(),
+                    anatomy_assets=self.runtime_assets / "makehuman" if self.runtime_assets else None,
+                    objective=ObjectiveSettings(**json.loads(self.settings.value("urp/objective", "{}"))))
                 self.start_xp_worker(service)
             self.guard(start)
 
@@ -1605,14 +1609,17 @@ class EmpiricalWindow(QMainWindow):
                 return
             selection = self.artifact_stage.currentData() if self.artifact_rows else None
             stage = selection.split(":", 1)[1] if selection and selection.startswith(result.id + ":") else result.metadata["stage"]
+            urp = result.metadata.get("diagnostics",{}).get("pipeline") == "URP"
             destination, selected_format = QFileDialog.getSaveFileName(
                 self, "Export selected surface", stage.lower().replace(" ", "-").replace("/", "-") + ".obj",
-                "Wavefront OBJ (*.obj);;OpenUSD (*.usd)")
+                "Wavefront OBJ (*.obj);;OpenUSD (*.usd)" + (";;USDZ package (*.usdz)" if urp else ""))
             if destination:
                 path = Path(destination)
                 if not path.suffix:
-                    path = path.with_suffix(".usd" if selected_format.startswith("OpenUSD") else ".obj")
-                self.start_export(lambda: export_highpoly(result, path), f"Exported {path.name}",
+                    path = path.with_suffix(".usdz" if selected_format.startswith("USDZ") else
+                                            ".usd" if selected_format.startswith("OpenUSD") else ".obj")
+                operation = export_urp if urp else export_highpoly
+                self.start_export(lambda: operation(result, path), f"Exported {path.name}",
                                   allow_during_xp=True)
             return
         if result is None or self.busy() or isinstance(self.pose.currentData(), str):

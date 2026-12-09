@@ -76,7 +76,7 @@ def main():
 
     try:
         a, fa = case("B00", base, raw_only=True)
-        b, fb = case("URP-native", URPService.from_highpoly(base, grid=args.grid, requested_device=args.device))
+        b, fb = case("URP-native", URPService.from_highpoly(base, grid=args.grid, requested_device=args.device), native_only=True)
         report["comparison"] = {
             "vertex_counts": [len(a), len(b)], "triangle_counts": [len(fa), len(fb)],
             "exact_vertices": bool(np.array_equal(a, b)), "exact_faces": bool(np.array_equal(fa, fb)),

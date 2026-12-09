@@ -198,7 +198,7 @@ def solve(vertices,faces,evidence,settings,cancel,progress=lambda _:None):
     global_delta=reduced_solve(op,zero,expand,restrict,4)
     check_cancel(cancel)
     progress("URP unified objective · anatomical regional morphology")
-    membership=np.asarray(evidence.membership[:,:-1],dtype=np.float64)
+    membership=np.array(evidence.membership[:,:-1],dtype=np.float64,copy=True)
     membership*=np.sqrt(np.clip(evidence.anatomy_weight,0,1))[:,None]
     active=np.flatnonzero(np.any(membership>0,axis=0))
     regional=global_delta.copy()

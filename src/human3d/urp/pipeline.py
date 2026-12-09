@@ -1,8 +1,4 @@
-"""URP0: isolated orchestration and native-only executable reference.
-
-The native checkpoint is not a completed unified reconstruction.
-Legacy HighPoly is used only as a raw inference/persistence adapter.
-"""
+"""Independent URP orchestrator. Legacy HighPoly is only an inference and storage adapter."""
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
@@ -11,16 +7,23 @@ from time import perf_counter
 from uuid import uuid4
 import json
 import os
+import numpy as np
 
 from ..originals import OriginalStore
 from ..xp.backend import Cancelled, LocalPIFuHD, check_cancel, sha
 from .device import DeviceProvider, choose_device
 from .evidence import EvidenceStore, PhotographicEvidence, associate_target_pose
 from .registration import register_views
+from .visibility import build_target
+from .anatomy import fit_prior, REGIONS
+from .geometry import ObjectiveSettings, fuse, solve
+from .topology import complete
+from ..xp.highpoly_mesh import mapped_mesh
 from ..xp.highpoly import HighPolyService, RAW
 from ..xp.highpoly_settings import HighPolySettings
 
 NATIVE_STAGE = "URP Native Geometry"
+FINAL_STAGE = "URP Unified Geometry"
 STAGES = (
     "Input and compute initialization", "Photographic evidence extraction",
     "Native geometry reconstruction", "Spatial registration",
@@ -77,9 +80,15 @@ class URPNativeStore(HighPolyService):
             target, attempt, NATIVE_STAGE, mesh,
             {**details, "pipeline": "URP", "outcome": "partial",
              "effective_device": backend.get("effective_device", "cpu"),
-             "warnings": {"URP": "Native-only checkpoint; unified reconstruction not yet implemented."}},
+             "warnings": {"URP": "Raw native checkpoint; unified reconstruction follows separately."}},
             files, parent, key, started, cancel, reuse=reuse,
         )
+
+    def publish_final(self, target, attempt, mesh, details, files, raw, started, cancel, *, reuse=None):
+        return super().publish(target, attempt, FINAL_STAGE, mesh,
+            {**details, "pipeline": "URP", "processing_stage": FINAL_STAGE,
+             "reference_result": raw.id, "geometry_frame": "native PIFuHD normalized coordinates"},
+            files, raw.id, raw.metadata["raw_cache_key"], started, cancel, reuse=reuse)
 
 
 def resolve_device(requested):
@@ -109,15 +118,20 @@ class URPService:
     native: URPNativeStore
     supporting: tuple = ()
     requested_device: str = "AUTO"
+    anatomy_assets: Path | None = None
+    objective: ObjectiveSettings = ObjectiveSettings()
 
     @classmethod
-    def from_highpoly(cls, base, *, grid=1024, supporting=(), requested_device="AUTO"):
+    def from_highpoly(cls, base, *, grid=1024, supporting=(), requested_device="AUTO",
+                      anatomy_assets=None, objective=None):
         settings = HighPolySettings(grid=grid, repair=False, anatomy=False, refine=False)
         native = URPNativeStore(base.directory, base.provider, base.revision,
                                 settings=settings, pose_model=base.pose_model)
-        return cls(native, tuple(supporting), requested_device)
+        return cls(native, tuple(supporting), requested_device,
+                   Path(anatomy_assets) if anatomy_assets is not None else None,
+                   objective or ObjectiveSettings())
 
-    def generate(self, target, cancel, progress):
+    def generate(self, target, cancel, progress, *, native_only=False):
         from dataclasses import asdict
         run_id = uuid4().hex
         path = self.native.directory / "urp-runs" / run_id / "run.json"
@@ -126,7 +140,7 @@ class URPService:
             "schema_version": 1, "pipeline": "URP", "run_id": run_id,
             "application_revision": self.native.revision,
             "target": target.digest, "supporting": [p.digest for p in self.supporting],
-            "requested_device": self.requested_device, "status": "running",
+            "requested_device": self.requested_device, "status": "running", "run_artifacts": {},
             "stages": [{"id": i, "name": name, "status": "not_implemented"}
                        for i, name in enumerate(STAGES, 1)],
         }
@@ -146,6 +160,22 @@ class URPService:
         def end(i, tick, status="complete"):
             record["stages"][i - 1].update(status=status, seconds=perf_counter() - tick)
             save()
+
+        def artifact(name, writer):
+            check_cancel(cancel)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            destination = path.parent / name
+            temporary = destination.with_name(".pending-" + destination.name)
+            try:
+                writer(temporary)
+                check_cancel(cancel)
+                digest = sha(temporary, cancel)
+                os.replace(temporary, destination)
+                record["run_artifacts"][name] = {"sha256": digest, "bytes": destination.stat().st_size}
+                save()
+                return destination
+            finally:
+                temporary.unlink(missing_ok=True)
 
         current = 1
         try:
@@ -221,13 +251,128 @@ class URPService:
             current = 4
             tick = begin(current)
             record["registration"] = register_views(store, record["evidence"]["views"], cancel)
-            end(current, tick, "provisional_registration")
-            current = 9
-            tick = begin(current)
-            record["status"] = "partial_native_only"
-            record["unimplemented"] = [5, 6, 7, 8]
-            end(current, tick, "native_publication_only")
-            return result
+            if native_only:
+                end(current, tick, "provisional_registration")
+                current = 9
+                tick = begin(current)
+                record["status"] = "partial_native_only"
+                record["unimplemented"] = [5, 6, 7, 8]
+                end(current, tick, "native_publication_only")
+                return result
+
+            # Native result is already immutable and available. Optional
+            # evidence failures do not suppress a finite reconstruction.
+            raw = result
+            warnings = {}
+            with mapped_mesh(raw) as (vertices, faces):
+                try:
+                    progress("URP target projection and front/back visibility")
+                    target_evidence = build_target(raw, vertices, faces, native.settings.grid, cancel)
+                    artifact("registered-target.npz", target_evidence.persist)
+                    record["registration"]["visibility"] = target_evidence.summary()
+                except (OSError, ValueError, RuntimeError, TypeError, KeyError, MemoryError) as error:
+                    check_cancel(cancel)
+                    record["registration"]["visibility"] = {"status": "unavailable", "reason": str(error)}
+                    end(current, tick, "technical_partial")
+                    record["status"] = "partial_native_only"
+                    record["unimplemented"] = []
+                    record["unavailable_stages"] = [5, 6, 7, 8]
+                    record["warnings"] = {"registration": str(error)}
+                    current = 9
+                    tick = begin(current)
+                    end(current, tick, "native_publication_only")
+                    progress(f"URP registration unavailable; retained native result: {error}")
+                    return raw
+                end(current, tick, "target_registered_support_provisional")
+
+                current = 5
+                tick = begin(current)
+                prior = None
+                try:
+                    prior = fit_prior(self.anatomy_assets, store, record["evidence"]["views"],
+                                      raw, target_evidence, cancel, progress)
+                    record["anatomy"] = prior.metadata
+                    artifact("anatomical-prior.npz", prior.persist)
+                    record["registration"]["articulated_cameras"] = prior.metadata["articulated_cameras"]
+                except (OSError, ValueError, RuntimeError, TypeError, KeyError, IndexError,
+                        ArithmeticError, MemoryError, np.linalg.LinAlgError) as error:
+                    check_cancel(cancel)
+                    prior = None
+                    warnings["anatomy"] = str(error)
+                    record["anatomy"] = {"status": "unavailable", "reason": str(error)}
+                end(current, tick, "available" if prior is not None else "partial")
+
+                current = 6
+                tick = begin(current)
+                fused = fuse(vertices, faces, target_evidence, prior, cancel)
+                record["fusion"] = fused.metadata
+                artifact("fused-evidence.npz", fused.persist)
+                end(current, tick)
+
+                current = 7
+                tick = begin(current)
+                geometry = solve(vertices, faces, fused, self.objective, cancel, progress)
+                record["reconstruction"] = geometry.diagnostics
+                artifact("geometry-checkpoints.npz", geometry.persist)
+                end(current, tick, "converged" if geometry.diagnostics["converged"] else "finite_nonconverged")
+
+                current = 8
+                tick = begin(current)
+                try:
+                    final_vertices, final_faces, vertex_source, face_source, topology = complete(
+                        geometry.vertices, geometry.faces, cancel)
+                except (OSError, ValueError, RuntimeError, MemoryError) as error:
+                    check_cancel(cancel)
+                    final_vertices, final_faces = geometry.vertices, geometry.faces
+                    vertex_source, face_source = np.arange(len(vertices)), np.arange(len(faces))
+                    topology = {"status":"partial","reason":str(error),"retained":"finite reconstructed geometry"}
+                    warnings["topology"] = str(error)
+                record["topology"] = topology
+                from ..xp.highpoly_photo import rasterize
+                projected = np.isfinite(rasterize(final_vertices, final_faces, target_evidence.size, cancel))
+                if target_evidence.foreground is not None:
+                    observed, mask = target_evidence.observed, target_evidence.foreground
+                    def iou(projection):
+                        return float((projection & mask & observed).sum()/max(1,((projection|mask)&observed).sum()))
+                    record["photo_metrics"] = {"native_silhouette_iou": iou(np.isfinite(target_evidence.front)),
+                                               "final_silhouette_iou": iou(projected),
+                                               "scope":"target mask agreement, not anatomical fidelity"}
+                if not geometry.diagnostics["converged"]:
+                    warnings["solver"] = "Finite solution retained; relative residual did not reach requested tolerance."
+                if self.supporting:
+                    warnings["support"] = "Supporting photographs adapt canonical prior; direct articulated surface transfer is not qualified."
+                if fused.metadata["photo"]["status"] != "available":
+                    warnings["photographic"] = fused.metadata["photo"]["reason"]
+                if prior is not None and prior.metadata.get("fallback"):
+                    warnings["prior_fit"] = prior.metadata["fallback"]
+                warnings["qualification"] = "Experimental reconstruction; real-photo anatomical fidelity is not qualified."
+                provenance = artifact("native-vertex-provenance-urp.npz", lambda path: np.savez_compressed(path,
+                    local_mesh_native_vertex_ids=vertex_source, native_face_ids=face_source,
+                    anatomical_group=fused.groups[vertex_source], observation_weight=fused.photo_weight[vertex_source],
+                    application_weights=fused.anatomy_weight[vertex_source],
+                    applied_displacement=geometry.final_delta[vertex_source]))
+                end(current, tick, topology["status"])
+
+                current = 9
+                tick = begin(current)
+                record["status"] = "experimental_partial" if len(warnings)>1 else "experimental_result"
+                record["warnings"] = warnings
+                record["unimplemented"] = []
+                details = {"outcome": "partial" if len(warnings)>1 else "complete",
+                    "effective_device": effective, "geometry_solver_device":"cpu",
+                    "backend": backend, "run_id": run_id, "run_manifest": "urp-runs/"+run_id+"/run.json",
+                    "warnings": warnings, "anatomy": record["anatomy"],
+                    "fusion": record["fusion"], "reconstruction": record["reconstruction"],
+                    "topology": topology, "photo_metrics": record.get("photo_metrics",{}),
+                    "regional_names": list(REGIONS), "run_artifacts": record["run_artifacts"],
+                    "total_seconds_before_publication":perf_counter()-started}
+                same = np.array_equal(vertices, final_vertices) and np.array_equal(faces, final_faces)
+                final = native.publish_final(target,run_id,(final_vertices,final_faces),details,
+                                             [provenance],raw,tick,cancel,reuse=raw if same else None)
+                record["final_result"] = final.id
+                end(current, tick, "published")
+                progress(final)
+                return final
         except Exception as error:
             record["status"] = "cancelled" if isinstance(error, Cancelled) else "failed"
             stage = record["stages"][current - 1]
