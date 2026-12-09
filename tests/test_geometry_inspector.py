@@ -5,6 +5,7 @@ from threading import Event
 from time import monotonic,sleep
 from unittest.mock import patch
 import unittest
+from uuid import uuid4
 
 import numpy as np
 
@@ -100,7 +101,7 @@ class GeometryInspectorTests(unittest.TestCase):
             folder=Path(work)
             service=HighPolyService(folder,None,"fixture",HighPolySettings(grid=128))
             service.results_directory.mkdir()
-            photo=Photo("photo","a"*64,"test.png")
+            photo=Photo(str(uuid4()),"a"*64,"test.png")
             v=np.array([[0,0,0],[1,0,0],[0,1,0]],np.float32)
             f=np.array([[0,1,2]],np.int32)
             raw=service.publish(photo,"raw",RAW,(v,f),{},[],None,None,0,self.cancel)
@@ -139,7 +140,7 @@ class GeometryInspectorTests(unittest.TestCase):
         with TemporaryDirectory() as work:
             service=HighPolyService(Path(work),None,"fixture",HighPolySettings(grid=128))
             service.results_directory.mkdir()
-            photo=Photo("photo","a"*64,"test.png")
+            photo=Photo(str(uuid4()),"a"*64,"test.png")
             v=np.array([[0,0,0],[1,0,0],[0,1,0],[3,0,0],[4,0,0],[3,1,0]],np.float32)
             f=np.array([[0,1,2],[3,4,5]],np.int32)
             result=service.publish(photo,"attempt",RAW,(v,f),{},[],None,None,0,self.cancel)
