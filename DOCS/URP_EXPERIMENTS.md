@@ -1,28 +1,32 @@
 # URP experiments
 
-No new geometric experiment has been executed at the initial checkpoint.
-B00 native PIFuHD, B01 Cut & Replace, B02 Shrinkwrap, B03 AGE v3, and U00–U05
-remain to be compared on identical inputs. The URP native-only checkpoint
-is a B00 adapter, not U00. Do not infer anatomical fidelity from mesh
-publication or from legacy controlled-fixture results.
+## Native runtime parity (URP1/URP2)
 
-## Native runtime parity (URP1)
+Actual Windows CPU PIFuHD, identical pinned smoke target, grid 128. Lab run 48354146105 (c0c0968); artifact 16307744808. Legacy and URP both 21,372 vertices / 42,740 triangles, exact coordinates and faces, zero array distance. Total times 35.68 / 39.27 seconds; peak inference-process RSS 3,683,393,536 / 3,699,257,344 bytes. Front/back normal arrays each [1,3,512,512], captured in approximately 3.46 ms without repeating inference. This verifies native parity only.
 
-`tools/qualify_urp_native.py` compares the actual legacy raw and URP native
-paths on identical input and grid. It saves full OBJ meshes, exact array
-comparison, bidirectional nearest-vertex distances (not point-to-surface),
-resource diagnostics and native-normal artifact provenance. No actual-model
-comparison result is available yet. B00–B03/U00–U05 remain pending.
+## Camera solver
 
-## Source evidence and initial camera solver
+33 synthetic noncoplanar points, scale 225, image translation (181,98), orientations 0/35/90/150/180 degrees yaw with 12/-7 degrees additional rotation. Weighted RMS 4.0874e-14, 3.4589e-14, 1.9202e-14, 2.1918e-14, 6.4769e-14 pixels respectively; maximum rotation-element error 4.45e-16. Two displaced observations yielded RMS 25.5150. Exact crop roundtrip (including negative origin) passed; coplanar reference rejected as unidentifiable. This does not qualify real-photo registration.
 
-Controlled local Python/SciPy experiment (same fit_camera implementation):
-33 synthetic noncoplanar points, scale 225, image translation (181, 98),
-orientations 0/35/90/150/180 degrees yaw with 12/-7 degrees additional
-rotation. Weighted RMS: 4.0874e-14, 3.4589e-14, 1.9202e-14, 2.1918e-14,
-6.4769e-14 pixels respectively; maximum rotation-element error 4.45e-16.
-Displacing two observations by (90, -65) pixels produced RMS 25.5150.
-Exact native crop roundtrip (including negative crop origin) PASS;
-coplanar reference rejected as unidentifiable. This establishes only
-synthetic camera recovery, not real-photo calibration or articulated
-registration. The provisional learned-pose Z gauge is not native depth.
+## Controlled geometric ablations
+
+Executed repository tools/qualify_urp_full.py --controlled --implicit-grid 64 locally from the downloaded lab source package, with only the committed JSON integer serialization correction (b5e623a). Two analytic ellipsoids, distorted native input, separate imperfect analytic prior, ground-truth mask and normals. Distances are nearest sampled vertex RMS in normalized coordinates, not exact point-to-surface or millimeters.
+
+| Case | Silhouette IoU | Candidate-to-truth RMS | Truth-to-candidate RMS | Vertices |
+|---|---:|---:|---:|---:|
+| U00 native anchor | 0.788188 | 0.045557 | 0.046832 | 2212 |
+| U01 photo global | 0.815482 | 0.039924 | 0.041006 | 2212 |
+| U02 photo + anatomy global | 0.819182 | 0.039063 | 0.040073 | 2212 |
+| U03 regional basis | 0.823494 | 0.038807 | 0.039699 | 2212 |
+| U04 full objective | 0.934334 | 0.030205 | 0.031574 | 2212 |
+| U05 topology | 0.934334 | 0.030205 | 0.031574 | 2212 |
+| Photo only, full DOF | 0.920921 | 0.034876 | 0.036569 | 2212 |
+| Photo + anatomy, full DOF | 0.934134 | 0.030260 | 0.031613 | 2212 |
+| Implicit | 0.828829 | 0.046492 | 0.039464 | 7840 |
+| Hybrid | 0.934535 | 0.037909 | 0.028465 | 8304 |
+
+All cases: two components, no boundary/nonmanifold edges, no zero-area/duplicate faces, no false foreground in measured negative space. U04 residual 9.31e-7. U05 reduces candidate RMS by 33.7% relative to U00. Matched DOF anatomy contribution improves RMS and IoU; front-normal detail produces a small additional gain on this fixture. Hybrid improves reverse RMS but worsens forward RMS and remeshes; retain explicit as default. These are synthetic data, not evidence of human anatomical fidelity. No claim that normal detail is robust to real-model prediction error.
+
+## Actual full comparison
+
+tools/qualify_urp_full.py runs actual PIFuHD, URP, B00 and U00–U05 ablations from stored evidence, optionally B01 Cut & Replace, B02 Shrinkwrap and B03 AGE with their existing dependencies. Separate lab/urp-full workflow on identical smoke fixture and grid 128. Run 48358239131 failed during Windows USDZ test cleanup due to open package mapping; fixed via disposable verification process. Run 48358787085 passed 206 regression tests and executed geometric variants but failed while serializing NumPy implicit grid integers. Corrected in b5e623a and lab 78faff1. Retest run 48359627467 started; full actual-model comparison has not yet been verified. Private real-photo ground truth is unavailable.

@@ -1,59 +1,28 @@
-# Unified Reconstruction Pipeline — baseline
+# Unified Reconstruction Pipeline — experimental architecture
 
 Reference: 291fa44ec55d1154668bfc40969d78bba3645da1.
-Branch: development/urp. XP, postXP, AGE and legacy result stores remain unchanged.
+Branch: development/urp. XP, postXP, AGE and legacy result stores retain their existing paths.
 
-## Dependencies and contracts
+## Sequence
 
-01 ReconstructionContext: source identity, device, units, cancellation, run identity.
-02 PhotographicEvidence: immutable observation arrays with source/model/frame,
-confidence, visibility and correlation group; no chart mesh.
-03 NativeGeometry: native PIFuHD surface and reusable internal predictions.
-04 RegisteredEvidence: coherent camera/pose transforms, correspondences, uncertainty.
-05 AnatomicalRepresentation: independent articulated prior, adapted to observations.
-06 UnifiedEvidenceModel: direct numerical observations with explicit provenance.
-07 ReconstructedGeometry: joint global / regional / detail objective.
-08 FinalGeometry: only necessary topology changes, no mandatory smoothing.
-09 Publication: immutable artifacts, run manifest, shared inspector/export.
+1. ReconstructionContext — identity, device, units, cancellation and run.
+2. PhotographicEvidence — source-frame observations, confidence, masks, contours, negative space and model correlation. MediaPipe supporting masks reuse pose inference; target mask comes from the native worker.
+3. NativeGeometry — existing PIFuHD raw-only adapter with repair/anatomy/refine disabled. Persist native mesh and both model normal predictions; no repeated model encoding for normals.
+4. RegisteredEvidence — exact native crop projection, front/back depth visibility, provisional learned-pose camera registration.
+5. AnatomicalRepresentation — independently sourced MakeHuman neutral surface, rig and native morph basis. Fit common canonical shape and articulated cameras to photographic observations. Resolve common depth translation from supported native torso intervals; this gauge is not independently measured.
+6. UnifiedEvidenceModel — numerical contour, confidence-weighted anatomical point/normal correspondences, visibility and front-normal observations. Opposing or ambiguous region matches contribute less. Supporting photos adapt the canonical prior; direct articulated surface transfer remains unqualified and disabled.
+7. ReconstructedGeometry — one linearized quadratic displacement objective with native anchor, photographic XY contour, anatomical normal-plane, graph displacement continuity and visible normal tangent constraints. Solve global translation/scale, regional skin basis and full vertex degrees of freedom. Default weights 0.25/1/0.2/0.8/0.35 respectively; relative residual tolerance 1e-6. Preserve finite nonconverged results with a warning.
+8. FinalGeometry — remove exact degenerate and duplicate faces and split disconnected vertex fans. No smoothing, arbitrary bridge deletion, hole filling, component pruning or decimation.
+9. Publication — independent native/final results, shared inspector and full-resolution OBJ/USD/USDZ. Persist numerical checkpoint deltas, per-vertex provenance and atomic run manifests. Export region subsets on demand, not mandatory render grids.
 
-URP implements an isolated native-only geometry reference, not Stages 05–08.
-The existing HighPoly raw-only adapter is used with repair/anatomy/refine
-disabled, separate urp-native-results, and a per-run urp-runs manifest.
-Stage 02 caches MediaPipe pose observations for target and support, with
-support segmentation from the same MediaPipe inference. The raw adapter
-provides the target mask in Stage 03. Contours and bracketed negative-space
-rasters remain in original oriented pixel coordinates. Stage 03 retains full native arrays and a representable
-mesh, with the existing display-only proxy. Stage 09 publishes only that
-native checkpoint, explicitly marked partial. Stage 04 currently exposes
-exact native crop projection and a provisional global learned-pose frame;
-absolute depth gauge, visibility, articulated registration and transfer
-correspondences remain unresolved. No anatomical quality gate.
+## Representation and device
 
-## Baseline audit
+The controlled two-component experiment favors the explicit solution over approximate implicit and hybrid extraction: comparable silhouette to hybrid without remeshing or vertex inflation, lower candidate-to-reference sampled RMS. This is a fixture-based default, not a proof of human anatomical fidelity. Implicit/hybrid alternatives remain optional qualification paths.
 
-HighPolyService.generate(raw_only=True) stops before the legacy process
-method. LocalPIFuHD runs in an isolated CPU runtime; highpoly.json removes
-the legacy timeout. Existing batch reduction handles allocation errors.
-postXP builds normal-integrated charts, triangulates them and publishes
-regional artifacts; its AGE path still collects chart evidence before
-deformation. Neither path is a required URP dependency. AGE v3 uses
-BodyParts3D reference proxies but its subject profiles depend on raw native
-geometry; the documented chart agreement regression is not anatomical
-qualification. BodyParts3D data licensing must remain separate from code.
+The native worker probes the actual model interpreter, resolves AUTO to CUDA:0 when available, otherwise CPU. Explicit GPU fails without CUDA; execution failures do not silently fall back. The network and queries share the chosen device. Segmentation, field storage, marching cubes and the SciPy unified solver remain CPU. Existing runtime batching and memory telemetry are retained. GPU hardware execution is not yet qualified. Front/back normals share native PIFuHD provenance; only qualified front-coordinate observations are used in the objective, and backside predictions are retained without direct application.
 
-## Numerical direction
+## Assets and limitations
 
-Use native and direct photograph observations as correlated evidence.
-Fit an independent articulated surface prior globally before regional
-morphology and detail. Compare explicit, implicit and hybrid representations
-on identical fixtures before selecting the default. Do not prescribe a
-solver or a fixed topology before experiments. CPU/GPU must share objectives.
-URP1 uses a separate device-aware model worker without changing the XP
-runtime files. The actual model interpreter resolves AUTO to CUDA:0 when
-available, otherwise CPU. Explicit GPU fails without CUDA; execution
-failures do not silently fall back. The network and query tensors share
-the selected device; CPU segmentation, occupancy storage and marching
-cubes are common. The model's existing netG.nmlF/nmlB predictions are
-persisted directly, with shared PIFuHD provenance (not independent or
-registered evidence). Device and worker identity participate in the
-native cache key. GPU support remains hardware-unqualified.
+MakeHuman asset manifest: DOCS/manifests/makehuman-v1.3.0.json (CC0-1.0, pinned upstream 1f508f6083b2f823dab15de924b3bde72e08d77c); reuse existing checked neutral/rig/morph data. PIFuHD uses its existing noncommercial CC BY-NC 4.0 asset terms; redistribution/use must respect the upstream licenses and existing runtime provisioning rules. BodyParts3D (CC BY-SA 2.1 JP) is not incorporated into URP. No additional learned body model or gated SMPL-X assets are introduced.
+
+URP is experimental. It does not infer individualized internal anatomy, measured absolute scale/depth or unseen surface detail. Fixed correspondences, orthographic projection and provisional cross-view association remain limitations. Optional unavailable evidence does not impose an anatomical acceptance gate. Cancellation and technical errors retain the immutable native checkpoint and any persisted numerical checkpoints.

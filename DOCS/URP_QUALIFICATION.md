@@ -1,54 +1,27 @@
 # URP qualification
 
-## Controlled checkpoint 311522c
+## Status
 
-Required checks run 48346185981: Ubuntu foundation PASS (197 tests, 7 URP
-tests passed); Windows foundation PASS (197 tests, 7 URP tests passed);
-security scan and required summary PASS. These are controlled
-fixture tests and do not load PIFuHD model weights. The initial standalone
-workflow and a later optional actual-model job both failed before scheduling
-any jobs; the established Required checks workflow has been restored.
-The later runtime telemetry and parity harness commits are not covered by
-that completed run; run 48347078486 for ee29fbb is still in progress.
+* Windows and Ubuntu required checks run 48358763938 (d52d0dc): PASS, including 206 regression tests, compile, security/asset verification, packaging and Windows clean-install. This covers the full experimental CTA, numerical solver contracts, structural topology, finite partial behavior, provenance, OBJ/USD/USDZ and unchanged legacy regression coverage. Tests use controlled providers unless explicitly stated.
+* Actual Windows CPU native parity run 48354146105: PASS, exact PIFuHD mesh equality and both normal maps captured in the same model execution.
+* Controlled representation ablations: PASS, executed locally with repository harness and JSON correction b5e623a. See URP_EXPERIMENTS.md for exact metrics.
+* Final JSON serialization fix: required checks run 48359605470 started.
+* Full actual CPU fixture comparison: lab/urp-full, run 48359627467 started; not yet qualified. Private real-photo and GPU qualification remain open.
 
-## Runtime checkpoint
+## Reproduce
 
-The URP-native worker executes common CPU/CUDA model encoding and queries,
-CPU segmentation and CPU field extraction. Device selection is probed in
-the actual model interpreter; there is no silent fallback after a CUDA
-execution failure. Existing CPU XP runtime remains the default. To use
-a separate CUDA-enabled Python environment with compatible Torch,
-Torchvision and XP image dependencies, set HUMAN3D_URP_PYTHON to its
-absolute Python executable path before launching the desktop application.
-Do not replace the legacy CPU environment. The existing pinned PIFuHD
-assets and license terms still apply. CUDA hardware and PyTorch kernel
-compatibility must be tested on the actual device.
+From repository root, use the existing desktop asset setup and pinned XP runtime. CPU is the default when CUDA is unavailable. To use an independently provisioned compatible CUDA Python environment, set HUMAN3D_URP_PYTHON to its absolute Python executable path; do not replace the legacy CPU environment. Explicit GPU requires actual CUDA support. Respect upstream PIFuHD license.
 
 ```powershell
-python tools/qualify_urp_native.py --runtime local-data/xp --photo local-data/xp/smoke-target.png --output qualification/urp-cpu --grid 128 --device CPU
+$env:PYTHONPATH = "src"
+python tools/qualify_urp_native.py --runtime local-data/xp --photo local-data/xp/smoke-target.png --output qualification/urp-native --grid 128 --device CPU
+python tools/qualify_urp_full.py --runtime local-data/xp --assets local-data/m7-runtime --photo local-data/xp/smoke-target.png --output qualification/urp-full --grid 128 --device CPU --legacy --legacy-grid 128
 ```
 
-Use a new output directory, and use GPU with a separately provisioned
-CUDA-enabled interpreter only when hardware is available. The comparison
-runs both actual model paths, not a mock. It has not been executed here.
-Private photographs, model weights, a usable local checkout and GPU
-hardware are unavailable to the connector execution environment. Stage 02
-still lacks distinct photographic evidence and supporting-view extraction;
-Stages 04–08 remain unimplemented. No geometric improvement is claimed.
+Use new output directories and actual installed asset paths. The controlled implicit/hybrid comparison needs scikit-image (available in the existing XP model interpreter). B02 needs Blender. B01/B02/B03 failures are recorded as unavailable, not fabricated scores.
 
-## URP2 / initial URP3 checkpoint
+Desktop: use Generate Unified 3D with target and selected supporting views, AUTO/CPU/GPU and URP grid setting. Native and final artifacts are independently selectable; export full resolution. Inspect the run manifest and numerical checkpoints before drawing conclusions about anatomical quality. Region checkpoint exporter accepts project and run ID.
 
-Required checks run 48347078486 for ee29fbb completed successfully.
-Source-frame pose and mask evidence are integrated. Required checks run
-48352801927 (f4b0bac) completed successfully: Windows and Ubuntu 199 tests
-PASS, including all 9 URP tests; required summary and security scan PASS. Local controlled SciPy camera
-solver results are recorded in URP_EXPERIMENTS.md. Registration remains
-provisional and unqualified against real images; support-to-native geometry
-transfer is disabled. MediaPipe worker model reuse across uncached photos,
-actual PIFuHD parity, visibility and articulated pose registration are open.
+## Remaining limits
 
-URP3 integration commit 1febfbc: Required checks run 48353911720 in progress.
-Actual CPU native parity experiment isolated in lab/urp-native, commit
-c0c0968, workflow run 48354146105. Job started; no model result available
-at this checkpoint. The lab branch changes only the copied XP workflow;
-development/urp and historical XP branches retain their existing CI paths.
+Real-photo anatomical quality, high-resolution runtime/memory performance, actual articulated support-to-native geometry transfer, backside normal use and GPU hardware remain unqualified. The prior is image-adapted, not measured individual anatomy. A failed prior fit can still produce an experimental photo/native result, explicitly marked partial. No runtime anatomical quality gate is introduced. Existing pipeline behavior is not replaced.
