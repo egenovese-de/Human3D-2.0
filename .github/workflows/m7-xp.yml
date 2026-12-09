@@ -1,7 +1,7 @@
 name: M7-XP desktop inference
 on:
   push:
-    branches: [development/m7-xp]
+    branches: [lab/urp-regional-recovery]
     paths:
       - '.github/workflows/m7-xp.yml'
       - 'src/**'
@@ -13,7 +13,7 @@ permissions:
 jobs:
   xp-windows:
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 90
     env:
       QT_QPA_PLATFORM: offscreen
       PYTHONPATH: src
@@ -48,38 +48,48 @@ jobs:
           $exe = Join-Path $env:XP_APP '.venv/Scripts/python.exe'
           & $exe -m unittest discover -s tests -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Provision and execute real CPU inference
+      - name: Provision pinned CPU model runtime
         shell: pwsh
         run: |
           $exe = Join-Path $env:XP_APP '.venv/Scripts/python.exe'
           $runtime = Join-Path $env:XP_APP 'local-data/xp'
           & $exe tools/setup_xp.py --home $runtime --accept-noncommercial
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $exe tools/xp/qualify_desktop.py "$env:XP_APP/local-data/m7-runtime" $runtime "$runtime/smoke-target.png" qualification $env:GITHUB_SHA
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force qualification | Out-Null
           Copy-Item "$runtime/ready.json" qualification/runtime-provenance.json
-      - name: Verify the actual XP OBJ in Blender
+      - name: Controlled explicit, implicit and hybrid ablation
         shell: pwsh
         run: |
-          $base = 'https://download.blender.org/release/Blender4.5'
-          $archive = 'blender-4.5.3-windows-x64.zip'
-          Invoke-WebRequest "$base/$archive" -OutFile $archive
-          $line = (Invoke-RestMethod "$base/blender-4.5.3.sha256") -split "`n" | Where-Object { $_.Trim().EndsWith($archive) }
-          if (@($line).Count -ne 1 -or (Get-FileHash $archive -Algorithm SHA256).Hash -ine (($line.Trim() -split '\s+')[0])) { throw 'Blender checksum mismatch' }
-          Expand-Archive $archive -DestinationPath blender
-          $exe = (Get-ChildItem blender -Recurse -Filter blender.exe | Select-Object -First 1).FullName
-          & $exe --background --factory-startup --threads 2 --python-exit-code 1 --python tools/xp/qualify_blender.py -- qualification/xp-export.obj qualification/blender.json
+          $exe = Join-Path $env:XP_APP 'local-data/xp/python/Scripts/python.exe'
+          & $exe tools/qualify_urp_full.py --controlled --output qualification/urp-controlled --implicit-grid 64
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Full regional URP on pinned CPU fixture
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:XP_APP '.venv/Scripts/python.exe'
+          $runtime = Join-Path $env:XP_APP 'local-data/xp'
+          $assets = Join-Path $env:XP_APP 'local-data/m7-runtime'
+          & $exe tools/qualify_urp_full.py --runtime $runtime --assets $assets --photo "$runtime/smoke-target.png" --output qualification/urp-full --grid 128
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = Get-Content qualification/urp-full/full.json -Raw | ConvertFrom-Json
+          if ($report.manifest.anatomy.status -ne "available") { throw "Independent anatomical prior was not executed: $($report.manifest.anatomy.reason)" }
+          if (!$report.manifest.prior_result) { throw "Scaffold artifact missing" }
+          if (!$report.manifest.reconstruction.protected_vertices_unchanged) { throw "Protected native geometry changed" }
+          if ($report.manifest.fusion.surface_attraction -ne "none") { throw "Unexpected skin attraction" }
+          if (!$report.manifest.regional_geometry_used -or $report.manifest.regional_assembly_summary.inserted_faces -le 0) { throw "Original independent chart did not enter final mesh" }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: m7-xp-windows
+          name: urp-regional-recovery-qualification
           path: |
             native-start.png
-            qualification/xp-*.png
             qualification/*.json
-            qualification/xp-export.obj
-            qualification/blender.blend
+            qualification/urp-controlled/*.json
+            qualification/urp-controlled/*.obj
+            qualification/urp-full/*.json
+            qualification/urp-full/*.obj
+            qualification/urp-full/*.usd
+            qualification/urp-full/*.usdz
             dist/Human3D-*.zip
           if-no-files-found: warn
           retention-days: 14
