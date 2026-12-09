@@ -37,6 +37,7 @@ from .hybrid.engine import ENGINE_ID as HYBRID
 from .regional_xp.desktop_engine import ENGINE_ID as REGIONAL_XP
 from .regional_xp.xp_asset_engine import ENGINE_ID as EXPERIMENTAL_XP, LEGACY_STAGE_NAMES as XP_ASSET_LEGACY_STAGES
 from .thumbnails import thumbnail
+from .urp.pipeline import URPService
 from .xp.backend import LocalPIFuHD
 from .xp.highpoly import ENGINE_ID as HIGHPOLY, RAW as RAW_HIGHPOLY, HighPolyService
 from .xp.highpoly_canvas import HighPolyCanvas
@@ -154,6 +155,7 @@ class EmpiricalWindow(QMainWindow):
         self.xp_worker = None
         self.xp_service = None
         self.highpoly_service = None
+        self.urp_native_store = None
         self.xp_viewport_seconds = None
         self.xp_steps = []
         self.xp_started = 0.
@@ -212,6 +214,7 @@ class EmpiricalWindow(QMainWindow):
             ("New Project", self.new_project), ("Open Project", self.open_project),
             ("Import Photos", self.import_dialog),
             ("Generate HighPoly", self.generate_highpoly), ("Experimental postXP", self.generate_postxp),
+            ("Generate Unified 3D", self.generate_unified),
             ("Cancel", self.cancel), ("Export 3D", self.export_dialog),
         ]
         self.actions = {}
@@ -221,6 +224,7 @@ class EmpiricalWindow(QMainWindow):
             "Import Photos": QStyle.StandardPixmap.SP_FileDialogDetailedView,
             "Generate HighPoly": QStyle.StandardPixmap.SP_MediaPlay,
             "Experimental postXP": QStyle.StandardPixmap.SP_MediaPlay,
+            "Generate Unified 3D": QStyle.StandardPixmap.SP_MediaPlay,
             "Cancel": QStyle.StandardPixmap.SP_MediaStop,
             "Export 3D": QStyle.StandardPixmap.SP_DialogSaveButton,
         }
@@ -442,6 +446,24 @@ class EmpiricalWindow(QMainWindow):
         self.postxp_options = QPushButton("postXP options…")
         self.postxp_options.clicked.connect(self.configure_postxp)
         settings_row.addWidget(self.postxp_options, 2, 3)
+        self.urp_device = QComboBox()
+        for device in ("AUTO", "CPU", "GPU"):
+            self.urp_device.addItem(device, device)
+        self.urp_device.setCurrentIndex(max(0, self.urp_device.findData(self.settings.value("urp/device", "AUTO"))))
+        self.urp_device.currentIndexChanged.connect(
+            lambda: self.settings.setValue("urp/device", self.urp_device.currentData()))
+        self.urp_device.setToolTip("Initial URP checkpoint: AUTO and CPU use the existing CPU runtime; GPU is not implemented.")
+        self.urp_grid = QComboBox()
+        for grid in GRIDS:
+            self.urp_grid.addItem(str(grid), grid)
+        index = self.urp_grid.findData(self.settings.value("urp/grid", 1024, type=int))
+        self.urp_grid.setCurrentIndex(index if index >= 0 else GRIDS.index(1024))
+        self.urp_grid.currentIndexChanged.connect(
+            lambda: self.settings.setValue("urp/grid", self.urp_grid.currentData()))
+        settings_row.addWidget(QLabel("URP device"), 3, 0)
+        settings_row.addWidget(self.urp_device, 3, 1)
+        settings_row.addWidget(QLabel("URP native grid"), 3, 2)
+        settings_row.addWidget(self.urp_grid, 3, 3)
         detail_layout.addLayout(settings_row)
         detail_layout.addWidget(QLabel("Technical diagnostics and stage timings"))
         self.diagnostics = QPlainTextEdit()
@@ -591,6 +613,7 @@ class EmpiricalWindow(QMainWindow):
         local_pose = getattr(self.xp_backend, "root", session.store.directory) / "pose.task"
         pose = local_pose if local_pose.is_file() else self.runtime_assets / "pose.task" if self.runtime_assets else None
         self.highpoly_service = HighPolyService(session.store.directory, self.xp_backend, self.revision, pose_model=pose)
+        self.urp_native_store = URPService.from_highpoly(self.highpoly_service).native
         project_id = session.store.load().id
         self.calibration = self.settings.value("calibration/" + project_id, "") or None
         for control, key in ((self.engine, "engine"), (self.garment, "garment")):
@@ -746,6 +769,12 @@ class EmpiricalWindow(QMainWindow):
         postxp.setEnabled(ready and writable and self.highpoly_service is not None
                           and self.photos.currentItem() is not None)
         postxp.setToolTip("Reconstruct and fuse regional surfaces in the selected target pose.")
+        unified = self.actions["Generate Unified 3D"]
+        unified.setEnabled(ready and writable and self.urp_native_store is not None
+                           and self.photos.currentItem() is not None)
+        unified.setToolTip("URP0 experimental native-only checkpoint; unified reconstruction is not yet implemented.")
+        self.urp_device.setEnabled(ready)
+        self.urp_grid.setEnabled(ready)
         self.postxp_options.setEnabled(ready)
         self.highpoly_grid.setEnabled(ready)
         self.highpoly_options.setEnabled(ready)
@@ -796,7 +825,7 @@ class EmpiricalWindow(QMainWindow):
         self.calibration_button.setEnabled(ready and self.service is not None and self.engine.currentData() == "geometry")
         self.garment.setEnabled(ready)
         self.results.setEnabled(ready or (self.xp_worker is not None
-                                          and isinstance(self.xp_worker.service, (HighPolyService, PostXPService))))
+                                          and isinstance(self.xp_worker.service, (HighPolyService, PostXPService, URPService))))
 
     def start_xp_worker(self, service):
         photos = self.service.session.store.load().photos
@@ -806,12 +835,14 @@ class EmpiricalWindow(QMainWindow):
         self.execution_label.clear()
         self.status.setToolTip("")
         postxp = isinstance(service, PostXPService)
-        if postxp:
+        urp = isinstance(service, URPService)
+        if postxp or urp:
             service = replace(service, supporting=tuple(photo for photo in photos.photos if photo.id != target.id))
         self.xp_started = monotonic()
         self.xp_steps.clear()
         self.resource_sampler.reset()
-        self.progress_heading.setText("Experimental postXP" if postxp else "XP reconstruction progress")
+        self.progress_heading.setText("Unified reconstruction" if urp else
+                                      "Experimental postXP" if postxp else "XP reconstruction progress")
         self.progress_detail.setText(f"Preparing {target.name}")
         self.overall_progress.setRange(0, 0)
         self.stage_progress.hide()
@@ -824,7 +855,8 @@ class EmpiricalWindow(QMainWindow):
         self.xp_worker.successful.connect(self.xp_success)
         self.xp_worker.unsuccessful.connect(self.xp_failure)
         self.xp_worker.finished.connect(self.xp_finished)
-        self.status.setText("Running Experimental postXP…" if postxp else f"Running XP · {self.xp_backend.label}…")
+        self.status.setText("Running URP native checkpoint…" if urp else
+                            "Running Experimental postXP…" if postxp else f"Running XP · {self.xp_backend.label}…")
         self.state_label.setText(self.state.value)
         self.update_actions()
         self.xp_worker.start()
@@ -887,7 +919,8 @@ class EmpiricalWindow(QMainWindow):
         kind, message, traceback = failure
         cancelled = kind == "Cancelled"
         self.state = State.CANCELLED if cancelled else State.FAILED
-        name = "Experimental postXP" if isinstance(self.xp_worker.service, PostXPService) else "XP"
+        name = ("URP" if isinstance(self.xp_worker.service, URPService) else
+                "Experimental postXP" if isinstance(self.xp_worker.service, PostXPService) else "XP")
         summary = (message.splitlines() or [kind])[0]
         self.status.setText(f"{name} cancelled." if cancelled else f"{name} failed. {summary[:240]}")
         self.diagnostics.appendPlainText(traceback)
@@ -934,6 +967,20 @@ class EmpiricalWindow(QMainWindow):
                 highpoly = replace(self.highpoly_service, settings=self.highpoly_configuration())
                 self.start_xp_worker(PostXPService(highpoly, options))
             self.guard(start)
+
+    def generate_unified(self):
+        if self.actions["Generate Unified 3D"].isEnabled():
+            def start():
+                service = URPService.from_highpoly(
+                    self.highpoly_service, grid=self.urp_grid.currentData(),
+                    requested_device=self.urp_device.currentData())
+                self.start_xp_worker(service)
+            self.guard(start)
+
+    def geometry_results(self, anchor):
+        if anchor.metadata.get("diagnostics", {}).get("pipeline") == "URP":
+            return self.urp_native_store.results()
+        return self.highpoly_service.results()
 
     def generate_highpoly(self):
         if self.actions["Generate HighPoly"].isEnabled():
@@ -1187,6 +1234,8 @@ class EmpiricalWindow(QMainWindow):
             results += self.xp_service.results() if self.xp_service is not None else []
             if self.highpoly_service is not None:
                 results += self.highpoly_service.results()
+            if self.urp_native_store is not None:
+                results += self.urp_native_store.results()
             if not results:
                 self.results.addItem("No completed reconstructions")
             for result in results:
@@ -1234,7 +1283,7 @@ class EmpiricalWindow(QMainWindow):
         prior = (self.artifact_photo.currentData(), self.artifact_region.currentData(),
                  self.artifact_stage.currentData()) if preserve else (None, None, None)
         self.artifact_rows = entries_for(self.highpoly_service.directory,
-                                         self.highpoly_service.results(), anchor)
+                                         self.geometry_results(anchor), anchor)
         preferred = next((row for row, result in self.artifact_rows
                           if result.id == anchor.id and row["stage"] ==
                           anchor.metadata.get("diagnostics", {}).get("processing_stage")), None)
@@ -1362,7 +1411,7 @@ class EmpiricalWindow(QMainWindow):
         from .xp.geometry_inspector_dialog import GeometryInspectorDialog
         selection = self.artifact_stage.currentData() if self.artifact_rows else None
         stage = selection.split(":",1)[1] if selection else None
-        dialog = GeometryInspectorDialog(self, self.active_result, self.highpoly_service.results(),
+        dialog = GeometryInspectorDialog(self, self.active_result, self.geometry_results(self.active_result),
                                          selected_stage=stage)
         dialog.exec()
 
