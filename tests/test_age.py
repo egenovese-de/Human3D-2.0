@@ -6,7 +6,7 @@ import numpy as np
 from scipy.sparse.csgraph import connected_components
 
 from human3d.xp.age import (Observation, scaffold, solve, influence_weights,
-                             cage_mesh, observations, attachments)
+                             cage_mesh, observations, attachments, anatomical_edge_weights, design, fit_field)
 from human3d.xp.postxp_views import REGIONS
 
 
@@ -108,6 +108,24 @@ class AgeTests(unittest.TestCase):
         self.assertGreater(applied[left].mean(),applied[~left].mean())
         repeated,_,_=self.run_field()
         np.testing.assert_allclose(final,repeated,atol=1e-12)
+
+    def test_elastic_field_resists_homogeneous_normal_collapse(self):
+        structures,group,edges,lengths,graph=self.scaffold
+        w=influence_weights(*self.scaffold,self.cancel)
+        B=design(self.v,structures,w,self.cancel)
+        mass,delta,normals,owner,precision,force=observations(len(self.v),self.entries)
+        _,strain=anatomical_edge_weights(self.v,edges,lengths,structures,group,True)
+        _,unregularized=fit_field(self.v,B,structures,mass,delta,normals,edges,precision,force,self.cancel)
+        _,regularized=fit_field(self.v,B,structures,mass,delta,normals,edges,precision,force,self.cancel,strain=strain)
+        i,j=edges.T
+        def energy(d):
+            return float(np.sum(strain*np.sum((d[j]-d[i])**2,axis=1)))
+        self.assertLess(energy(regularized),energy(unregularized))
+        final,data,stats=self.run_field()
+        self.assertTrue(stats["elastic_total_displacement"])
+        # The normal term remains constructive, not removed or conditionally suppressed.
+        without,_,_=self.run_field(normal_term=False)
+        self.assertGreater(np.linalg.norm(final-without),1e-8)
 
     def test_missing_pose_and_evidence_is_explicit(self):
         inferred=scaffold(self.v,self.f,np.full_like(self.j,np.nan),self.labels,self.cancel)

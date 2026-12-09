@@ -14,7 +14,7 @@ from .backend import check_cancel
 from .highpoly_mesh import BLOCK
 from .postxp_views import REGIONS, segments
 
-REVISION = "age-anatomical-field-v1"
+REVISION = "age-anatomical-field-v2"
 TORSO = ("thorax", "abdomen", "pelvis")
 # Relational anatomy: attachments, not prescribed shape or displacement.
 RELATIONS = (("skull","neck"),("neck","thorax"),("thorax","abdomen"),("abdomen","pelvis")) + tuple(
@@ -330,7 +330,30 @@ def normal_edges(edges,normals,mass):
     return chosen,n,w
 
 
-def fit_field(points,B,structures,mass,delta,normals,edges,precision,force_data,cancel,*,normal_term=True,relations=True):
+def anatomical_edge_weights(points,edges,lengths,structures,group,relations):
+    """Native metric and directional tissue weights, independent of photo visibility.
+
+    Mobility encourages propagation in soft tissue; inverse mobility expresses
+    its softer elastic resistance. Both preserve the native graph.
+    """
+    i,j=edges.T
+    scale=float(np.median(lengths)) if len(lengths) else 1.
+    direction=(points[j]-points[i])/lengths[:,None]
+    axes=np.stack([s.axes[0] for s in structures])
+    longitudinal=(np.abs(np.einsum("ij,ij->i",direction,axes[group[i]]))+
+                  np.abs(np.einsum("ij,ij->i",direction,axes[group[j]])))/2
+    mobility=np.array([s.mobility for s in structures])
+    local_mobility=(mobility[group[i]]+mobility[group[j]])/2
+    metric=(scale/lengths)**2*(.5+longitudinal)
+    if relations:
+        linked=group[i]==group[j]
+        for a,b in attachments(structures):
+            linked|=((group[i]==a)&(group[j]==b))|((group[i]==b)&(group[j]==a))
+        metric*=np.where(linked,1.,.1)
+    return metric*local_mobility,metric/local_mobility
+
+
+def fit_field(points,B,structures,mass,delta,normals,edges,precision,force_data,cancel,*,normal_term=True,relations=True,strain=None):
     """Fit vector-valued anatomical free-form deformation coefficients.
 
     Surface positions and edge tangency both contribute to the objective.
@@ -353,6 +376,17 @@ def fit_field(points,B,structures,mass,delta,normals,edges,precision,force_data,
                 system[b*k:(b+1)*k,a*k:(a+1)*k]=block.T
     force=np.asarray(obs_B.T@(force_data[obs]/normalizer)).T.ravel()
     H=np.zeros((k,k))
+    # A homogeneous normal tangency residual alone can be minimized by
+    # collapsing an edge. Penalize gradients of the actual volumetric
+    # displacement in the native edge metric, not gradients of the final
+    # positions. This is a soft elastic prior: neither a length constraint
+    # nor a volume-preservation or anatomical quality gate.
+    if strain is not None:
+        for start in range(0,len(edges),BLOCK):
+            check_cancel(cancel)
+            a,b=edges[start:start+BLOCK].T
+            diff=B[b]-B[a]
+            H+=(diff.T@diff.multiply(strain[start:start+BLOCK,None])).toarray()
     # Relative structural/soft-tissue priors; never limit fitted amplitude.
     strength=max(float(weights.sum())/max(k,1),1.)*.002
     for i,s in enumerate(structures):
@@ -399,38 +433,26 @@ def fit_field(points,B,structures,mass,delta,normals,edges,precision,force_data,
     return coefficients,B@coefficients
 
 
-def detail_field(points,edges,lengths,structures,group,mass,delta,normals,base,precision,force_data,cancel,*,normal_term=True,relations=True):
-    """Local anisotropic residual field on the actual native edge graph.
+def detail_field(points,edges,lengths,structures,group,mass,delta,normals,base,precision,force_data,cancel,*,normal_term=True,relations=True,weights=None):
+    """Solve residual detail while resisting strain of the total displacement.
 
-    Photographic detail competes with the volumetric field rather than being
-    frozen. The soft residual anchor preserves unobserved initialization
-    where the anatomical field and observations offer no displacement.
+    The volumetric field is not frozen. Its elastic derivative also enters
+    the residual objective, so the latter can correct excessive extrapolation.
     """
     n=len(points)
-    i,j=edges.T
-    scale=float(np.median(lengths)) if len(lengths) else 1.
-    direction=(points[j]-points[i])/lengths[:,None]
-    axes=np.stack([s.axes[0] for s in structures])
-    longitudinal=(np.abs(np.einsum("ij,ij->i",direction,axes[group[i]]))+
-                  np.abs(np.einsum("ij,ij->i",direction,axes[group[j]])))/2
-    mobility=np.array([s.mobility for s in structures])
-    # Different structural mobility and longitudinal/circumferential behavior.
-    conduct=(scale/lengths)**2*(.5+longitudinal)*(mobility[group[i]]+mobility[group[j]])/2
-    if relations:
-        linked=group[i]==group[j]
-        for a,b in attachments(structures):
-            linked|=((group[i]==a)&(group[j]==b))|((group[i]==b)&(group[j]==a))
-        # Non-anatomical contacts receive weaker continuity; they are not cut.
-        conduct*=np.where(linked,1.,.1)
+    conduct,strain=anatomical_edge_weights(points,edges,lengths,structures,group,relations) if weights is None else weights
     G=graph_matrix(edges,conduct,n)
     degree=np.asarray(G.sum(axis=1)).ravel()
+    S=graph_matrix(edges,strain,n)
+    elastic_degree=np.asarray(S.sum(axis=1)).ravel()
+    elastic=sparse.diags(elastic_degree)-S
     normalizer=float(mass[mass>0].mean()) if (mass>0).any() else 1.
     norm_mass=mass/normalizer
     metric=8*precision/normalizer
     screen=.08
-    L=sparse.diags(degree+screen)-G
-    rhs=8*force_data/normalizer-np.einsum("ijk,ik->ij",metric,base)
-    diagonal=(degree+screen)[:,None]+np.diagonal(metric,axis1=1,axis2=2)
+    L=sparse.diags(degree+screen)-G+elastic
+    rhs=8*force_data/normalizer-np.einsum("ijk,ik->ij",metric,base)-elastic@base
+    diagonal=(degree+elastic_degree+screen)[:,None]+np.diagonal(metric,axis1=1,axis2=2)
     D=None
     if normal_term:
         chosen,norm,w=normal_edges(edges,normals,norm_mass)
@@ -516,20 +538,36 @@ def solve(vertices,faces,structures,group,edges,lengths,graph,entries,cancel,pro
     B=design(points,structures,influence,cancel)
     mass,delta,normals,owner,precision,force=observations(len(points),entries)
     progress("AGE: fitting volumetric anatomical field")
+    weights=anatomical_edge_weights(points,edges,lengths,structures,group,relations)
     coefficients,base=fit_field(points,B,structures,mass,delta,normals,edges,precision,force,cancel,
-                                normal_term=normal_term,relations=relations)
+                                normal_term=normal_term,relations=relations,strain=weights[1])
     del B
     if on_field is not None:
         on_field(points+base,coefficients,influence)
     progress("AGE: solving pose-relative surface residual")
     residual,stats=detail_field(points,edges,lengths,structures,group,mass,delta,normals,base,precision,force,cancel,
-                                normal_term=normal_term,relations=relations)
+                                normal_term=normal_term,relations=relations,weights=weights)
     applied=base+residual
     after=points+applied
     if not np.isfinite(after).all():
         raise ArithmeticError("AGE generated non-finite surface geometry.")
     components=decompose(points,applied,structures,group)
-    stats.update(observed_vertices=int((mass>0).sum()),inferred_changed_vertices=int(((mass==0)&(np.linalg.norm(applied,axis=1)>0)).sum()),
+    i,j=edges.T
+    strain_norm=np.linalg.norm(applied[j]-applied[i],axis=1)/lengths
+    chosen,normal_vectors,normal_weights=normal_edges(edges,normals,mass)
+    ni,nj=chosen.T
+    if len(chosen):
+        before_normal=np.einsum("ij,ij->i",points[nj]-points[ni],normal_vectors)
+        after_normal=np.einsum("ij,ij->i",after[nj]-after[ni],normal_vectors)
+        normal_before=float(np.sqrt(np.average(before_normal**2,weights=normal_weights)))
+        normal_after=float(np.sqrt(np.average(after_normal**2,weights=normal_weights)))
+    else:
+        normal_before=normal_after=None
+    stats.update(relative_displacement_gradient_rms=float(np.sqrt(np.mean(strain_norm**2))) if len(strain_norm) else None,
+                 observed_edge_normal_tangency_rms_before=normal_before,
+                 observed_edge_normal_tangency_rms_after=normal_after,
+                 elastic_total_displacement=True,
+                 observed_vertices=int((mass>0).sum()),inferred_changed_vertices=int(((mass==0)&(np.linalg.norm(applied,axis=1)>0)).sum()),
                  displacement_rms=float(np.sqrt(np.mean(np.sum(applied**2,axis=1)))),
                  observed_directional_residual_rms=float(np.sqrt(max(0.,np.einsum("ij,ijk,ik->",applied-delta,precision,applied-delta))/mass.sum())) if mass.sum()>0 else None,
                  anatomical_groups=[s.name for s in structures],normal_term=normal_term,relational_guidance=relations)
