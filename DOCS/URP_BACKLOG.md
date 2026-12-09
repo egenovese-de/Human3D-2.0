@@ -5,8 +5,8 @@
 | URP0-01 | Freeze reference and isolate branch | DONE |
 | URP0-02 | Establish architecture and sequential backlog | DONE |
 | URP0-03 | Implement isolated native-only orchestrator and manifest | IMPLEMENTED |
-| URP0-04 | Register dedicated desktop CTA and inspector integration | PENDING |
-| URP0-05 | Qualify isolation and native adapter contracts | PENDING |
+| URP0-04 | Register dedicated desktop CTA and inspector integration | IMPLEMENTED |
+| URP0-05 | Qualify isolation and native adapter contracts | TESTS ADDED; NOT RUN |
 | URP1-01 | Device-aware inference and model reuse | TODO |
 | URP1-02 | Dynamic batching, resource telemetry and cancellation qualification | TODO |
 | URP2-01 | Extract and cache distinct photographic evidence | TODO |
