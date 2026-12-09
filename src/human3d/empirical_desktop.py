@@ -452,7 +452,7 @@ class EmpiricalWindow(QMainWindow):
         self.urp_device.setCurrentIndex(max(0, self.urp_device.findData(self.settings.value("urp/device", "AUTO"))))
         self.urp_device.currentIndexChanged.connect(
             lambda: self.settings.setValue("urp/device", self.urp_device.currentData()))
-        self.urp_device.setToolTip("Initial URP checkpoint: AUTO and CPU use the existing CPU runtime; GPU is not implemented.")
+        self.urp_device.setToolTip("AUTO selects CUDA when available in the URP model interpreter. Explicit GPU requires CUDA. CUDA inference is not yet hardware-qualified.")
         self.urp_grid = QComboBox()
         for grid in GRIDS:
             self.urp_grid.addItem(str(grid), grid)
