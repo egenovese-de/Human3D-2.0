@@ -139,7 +139,7 @@ def controlled(output,implicit_grid):
 
 
 def actual(args):
-    out=args.output
+    out=args.output.resolve()
     out.mkdir(parents=True,exist_ok=True)
     project=Session(out/"project",create=True)
     project.ingest([str(args.photo),*map(str,args.support)])

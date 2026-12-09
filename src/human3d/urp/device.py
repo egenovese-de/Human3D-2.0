@@ -85,6 +85,9 @@ class DeviceProvider:
                 "interpreter": str(self.python)}
 
     def reconstruct(self, job, cancel, progress):
+        # The child process changes cwd to the job. Pass an absolute path so
+        # relative project directories cannot be interpreted twice.
+        job = Path(job).resolve()
         started = monotonic()
         progress("Verifying PIFuHD model weights")
         for name, (_, digest, _) in ASSETS.items():
