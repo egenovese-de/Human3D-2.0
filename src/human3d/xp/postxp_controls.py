@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 
 from .highpoly_settings import HighPolySettings
 from .postxp import LABELS, PostXPSettings
+from .postxp_application import APPLICATION_METHODS, CUT_REPLACE, PostXPConfiguration
 from .postxp_views import REGIONS, UNASSIGNED
 
 CONNECTIVITY = "native_depth_interval_connectivity"
@@ -154,6 +155,14 @@ def edit_postxp(parent, settings):
         combo = QComboBox()
         combo.addItems(names)
         combo.setObjectName("postxp-region")
+        method = QComboBox()
+        method.setObjectName("surface_application_method")
+        for value, label in APPLICATION_METHODS.items():
+            method.addItem(label, value)
+        method.setCurrentIndex(method.findData(getattr(settings, "surface_application_method", CUT_REPLACE)))
+        method.setToolTip("Global application method. Both choices reuse the same photographic reconstruction.")
+        widgets["method"] = method
+        form.addRow("Surface application method", method)
         form.addRow("Region", combo)
         widgets["section"] = combo
         override = QCheckBox("Override global defaults for this region")
@@ -188,6 +197,7 @@ def edit_postxp(parent, settings):
 
     def reader():
         store()
-        return PostXPSettings(**defaults, regional=stored)
+        return PostXPConfiguration(**defaults, regional=stored,
+                                   surface_application_method=widgets["method"].currentData())
 
     return edit_dialog(parent, "Experimental postXP settings", reader, build)

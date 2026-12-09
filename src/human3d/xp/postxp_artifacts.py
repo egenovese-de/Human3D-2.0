@@ -50,9 +50,11 @@ class ArtifactCatalog:
             except (OSError, ValueError, KeyError, TypeError):
                 continue
 
-    def record(self, result, photo_digest, photo_name, region, stage, mesh=None):
+    def record(self, result, photo_digest, photo_name, region, stage, mesh=None, *, application_method=None):
         row = dict(result=result.id, photo_digest=photo_digest, photo_name=photo_name,
                    region=region, stage=stage)
+        if application_method is not None:
+            row["surface_application_method"] = application_method
         if mesh is not None and len(mesh[1]):
             row["mesh_key"] = fingerprint(mesh)
             self.meshes[row["mesh_key"]] = result

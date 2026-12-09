@@ -23,6 +23,7 @@ from human3d.xp.highpoly import HighPolyService, PRE_ISOVALUE_SAMPLER, PRE_RUNTI
 from human3d.xp.highpoly_field import evaluate
 from human3d.xp.pifuhd import timed
 from human3d.xp.postxp_replace import boundary_edges, stitch_boundaries, solve_chart, layers
+from human3d.xp.postxp_application import BLENDER_SHRINKWRAP, CUT_REPLACE
 from human3d.xp.postxp_evidence import cached
 from human3d.xp.postxp_artifacts import INDEPENDENT
 from human3d.xp.highpoly_photo import project
@@ -363,6 +364,113 @@ class SuperMeshDesktopTests(unittest.TestCase):
         self.assertTrue(result.native_depth_interval_connectivity)
         self.assertFalse(result.for_region("chest").native_depth_interval_connectivity)
         self.assertTrue(result.for_region("neck").native_depth_interval_connectivity)
+
+    def test_application_method_switch_reuses_chart_and_preserves_native_connectivity(self):
+        with TemporaryDirectory() as work:
+            folder = Path(work)
+            settings = QSettings(str(folder / "fixture.ini"), QSettings.Format.IniFormat)
+            settings.setValue("highpoly/grid", 128)
+            settings.setValue("postxp/options", json.dumps({"sources": ["S1"], "resolution": 32}))
+            provider = Provider()
+            window = EmpiricalWindow({}, "fixture", settings=settings, reopen=False, xp_backend=provider)
+            self.addCleanup(window.close)
+            window.attach(folder / "project", create=True)
+            primary = folder / "target.png"
+            Image.new("RGB", (80, 80)).save(primary)
+            window.ingest([primary])
+            self.assertEqual(window.postxp_configuration().surface_application_method, CUT_REPLACE)
+            builds = []
+
+            def cached_normals(directory, source, photo, isolation, mask, job, name, highpoly, cancel, progress):
+                def build():
+                    builds.append(photo.digest)
+                    array, _ = normals(directory, source, photo, isolation, mask, job, name, highpoly, cancel, progress)
+                    return {"normals": array}
+                path, data = cached(directory, "fixture-normal", [photo.digest, name], ("normals",), build, cancel)
+                return data["normals"], {"cache_asset": path.name}
+
+            def dialog(parent, title, reader, build):
+                widget = QWidget()
+                form = QFormLayout(widget)
+                build(form)
+                selector = widget.findChild(QComboBox, "surface_application_method")
+                self.assertEqual(selector.currentData(), CUT_REPLACE)
+                selector.setCurrentIndex(selector.findData(BLENDER_SHRINKWRAP))
+                return reader()
+
+            def backend(executable, camera, raw, faces, points, triangles, candidates, cancel, root):
+                # Test orchestration independently of optional executable.
+                # Actual Blender projection is qualified by verify_shrinkwrap.py.
+                visible = candidates & (raw[:, 2] > 0)
+                core = visible & (np.abs(raw[:, 0]) < .4)
+                return core, visible, np.full(int(core.sum()), .05), "fixture"
+
+            try:
+                with (patch("human3d.xp.postxp_supermesh.view_evidence", side_effect=views),
+                      patch("human3d.xp.postxp_supermesh.normal_evidence", side_effect=cached_normals),
+                      patch("human3d.xp.postxp_supermesh.solve_chart", wraps=solve_chart) as solve,
+                      patch("human3d.xp.postxp_supermesh.layers", wraps=layers) as raster):
+                    window.actions["Experimental postXP"].trigger()
+                    self.complete(window, "xp_worker")
+                    cut = window.active_result.metadata["diagnostics"]
+                    self.assertEqual(cut["surface_application_method"], CUT_REPLACE)
+                    with patch("human3d.xp.postxp_controls.edit_dialog", side_effect=dialog):
+                        window.configure_postxp()
+                    self.assertEqual(window.postxp_configuration().surface_application_method, BLENDER_SHRINKWRAP)
+                    settings.sync()
+                    with (patch("human3d.xp.postxp_supermesh.discover_blender", return_value=Path("fixture-blender")),
+                          patch("human3d.xp.postxp_supermesh.run_blender", side_effect=backend) as apply,
+                          patch("human3d.xp.postxp_supermesh.clip_and_replace", side_effect=AssertionError("cut in Blender mode"))):
+                        window.actions["Experimental postXP"].trigger()
+                        self.complete(window, "xp_worker")
+                    self.assertEqual(apply.call_count, 1)
+                    final = window.active_result
+                    details = final.metadata["diagnostics"]
+                    self.assertEqual(details["surface_application_method"], BLENDER_SHRINKWRAP)
+                    self.assertTrue(details["native_connectivity_preserved"])
+                    self.assertEqual(details["reference_result"], cut["reference_result"])
+                    self.assertEqual(details["replacement_sources"][0]["evidence_cache"],
+                                     cut["replacement_sources"][0]["evidence_cache"])
+                    self.assertEqual(details["replacement_sources"][0]["chart_cache"], "hit")
+                    self.assertEqual(solve.call_count, 1)
+                    self.assertEqual(raster.call_count, 1)
+                    self.assertEqual(len(builds), 1)
+                    self.assertEqual(provider.calls, 1)
+                    raw = next(r for r in window.highpoly_service.results() if r.id == details["reference_result"])
+                    raw_vertices = np.load(raw.file("vertices.npy"))
+                    vertices = np.load(final.file("vertices.npy"))
+                    np.testing.assert_array_equal(np.load(final.file("faces.npy")), np.load(raw.file("faces.npy")))
+                    self.assertEqual(vertices.shape, raw_vertices.shape)
+                    with np.load(final.file("postxp-face-provenance.npz")) as provenance:
+                        owners = provenance["vertex_source"]
+                        self.assertTrue((owners >= 0).any())
+                        np.testing.assert_array_equal(vertices[owners < 0], raw_vertices[owners < 0])
+                        np.testing.assert_array_equal(vertices[raw_vertices[:, 2] < 0], raw_vertices[raw_vertices[:, 2] < 0])
+                    self.assertFalse(np.array_equal(vertices, raw_vertices))
+                    self.assertTrue(window.actions["Export 3D"].isEnabled())
+                    stages = {window.artifact_stage.itemText(i) for i in range(window.artifact_stage.count())}
+                    self.assertTrue({"Native mesh before surface application", "Native mesh after surface application",
+                                     "Selected native surface region", "Adapted native surface region",
+                                     "Final SuperMesh"}.issubset(stages))
+                    destination = folder / "adapted.obj"
+                    with patch("human3d.empirical_desktop.QFileDialog.getSaveFileName",
+                               return_value=(str(destination), "Wavefront OBJ")):
+                        window.actions["Export 3D"].trigger()
+                        self.complete(window, "export_worker")
+                    self.assertEqual(sum(row.startswith("f ") for row in destination.read_text().splitlines()),
+                                     len(np.load(raw.file("faces.npy"))))
+                    # The configuration is read from persisted QSettings, not a transient control.
+                    window.close()
+                    reopened = EmpiricalWindow({}, "fixture", settings=settings, reopen=False, xp_backend=provider)
+                    try:
+                        reopened.attach(folder / "project")
+                        self.assertEqual(reopened.postxp_configuration().surface_application_method, BLENDER_SHRINKWRAP)
+                        reopened.refresh_results(final.id)
+                        self.assertEqual(reopened.artifact_stage.currentText(), "Final SuperMesh")
+                    finally:
+                        reopened.close()
+            finally:
+                window.close()
 
     def test_single_photo_replaces_native_geometry(self):
         self.exercise(False)

@@ -7,6 +7,8 @@ on:
       - 'src/human3d/empirical_desktop.py'
       - 'src/human3d/xp/**'
       - 'tests/test_supermesh_desktop.py'
+      - 'tests/test_postxp_blender.py'
+      - 'tools/xp/verify_shrinkwrap.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,3 +30,36 @@ jobs:
       - run: >-
           python -m pip install --only-binary=:all: --require-hashes --no-deps -r requirements-windows.lock
       - run: python -m unittest discover -s tests -p test_supermesh_desktop.py -v
+  postxp-blender-windows:
+    runs-on: windows-2022
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONPATH: src
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11.9'
+      - run: >-
+          python -m pip install --only-binary=:all: --require-hashes --no-deps -r requirements-windows.lock
+      - name: Provision official Blender 4.5.3 (existing probe convention)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://download.blender.org/release/Blender4.5'
+          $archive = 'blender-4.5.3-windows-x64.zip'
+          Invoke-WebRequest "$base/$archive" -OutFile $archive
+          Invoke-WebRequest "$base/blender-4.5.3.sha256" -OutFile checksums.txt
+          $line = Get-Content checksums.txt | Where-Object { $_ -match [regex]::Escape($archive) }
+          if (@($line).Count -ne 1) { throw 'Missing unique official checksum' }
+          $expected = ($line.Trim() -split '\s+')[0]
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
+          Expand-Archive $archive -DestinationPath blender
+          $exe = (Get-ChildItem blender -Recurse -Filter blender.exe | Select-Object -First 1).FullName
+          if (!$exe) { throw 'Blender executable missing' }
+          "BLENDER_EXE=$exe" >> $env:GITHUB_ENV
+      - run: python tools/xp/verify_shrinkwrap.py

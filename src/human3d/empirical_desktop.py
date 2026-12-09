@@ -42,7 +42,7 @@ from .xp.highpoly import ENGINE_ID as HIGHPOLY, RAW as RAW_HIGHPOLY, HighPolySer
 from .xp.highpoly_canvas import HighPolyCanvas
 from .xp.highpoly_mesh import export as export_highpoly, mapped_mesh
 from .xp.highpoly_settings import GRIDS, HighPolySettings
-from .xp.postxp import PostXPSettings
+from .xp.postxp_application import PostXPConfiguration
 from .xp.postxp_controls import edit_highpoly, edit_postxp
 from .xp.postxp_supermesh import PostXPService
 from .xp.postxp_artifacts import entries_for
@@ -893,7 +893,7 @@ class EmpiricalWindow(QMainWindow):
     def postxp_configuration(self, text=None):
         value = self.settings.value("postxp/options", "{}") if text is None else text
         try:
-            return PostXPSettings(**json.loads(value))
+            return PostXPConfiguration(**json.loads(value))
         except (TypeError, ValueError) as error:
             raise ValueError(f"Invalid postXP options: {error}") from error
 
