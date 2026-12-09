@@ -306,6 +306,7 @@ def trunk_reference_field(points,structures,coefficients,features):
     axial=(points-ref.origin)@ref.axes[0]
     values=[]
     weights=[]
+    distances=[]
     for i in members:
         s=structures[i]
         if s.profile is None:
@@ -314,6 +315,7 @@ def trunk_reference_field(points,structures,coefficients,features):
         lo,hi=s.profile.bounds+offset
         width=float(np.mean(s.scales[1:]))
         outside=np.maximum(np.maximum(lo-axial,axial-hi),0.)
+        distances.append(outside)
         x=np.clip(1-outside/max(width,np.finfo(float).eps),0,1)
         w=x*x*(3-2*x)
         values.append(s.basis(points)@coefficients[i*features:(i+1)*features])
@@ -326,8 +328,8 @@ def trunk_reference_field(points,structures,coefficients,features):
     # domain supplies only an inferred reference displacement in that case.
     missing=total==0
     if missing.any():
-        weights[missing,0]=axial[missing]<0
-        weights[missing,-1]=axial[missing]>=0
+        nearest=np.argmin(np.stack(distances,axis=1)[missing],axis=1)
+        weights[np.flatnonzero(missing),nearest]=1.
         total=weights.sum(axis=1)
     return np.einsum("ni,nij->nj",weights/total[:,None],np.stack(values,axis=1))
 

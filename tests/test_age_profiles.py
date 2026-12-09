@@ -81,6 +81,31 @@ class AgeProfileTests(unittest.TestCase):
         ref=atlas_reference_mesh(self.structures,self.j,"structural",arrays["coefficients"])
         self.assertTrue(np.isfinite(ref[0][0]).all())
 
+    def test_atlas_extension_with_only_one_supported_profile(self):
+        from dataclasses import replace
+        structures=[s if s.name=="thorax" else replace(s,profile=None) for s in self.structures]
+        coefficients=np.ones((len(structures)*10,3))*.001
+        points=np.array([[0.,2.,0.],[0.,-2.,0.]])
+        field=trunk_reference_field(points,structures,coefficients,10)
+        self.assertTrue(np.isfinite(field).all())
+
+    def test_reference_export_credit(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from human3d.xp.highpoly_mesh import write_obj,write_usd
+        from pxr import Usd
+        (v,f),owners=atlas_reference_mesh(self.structures,self.j,"structural")
+        credit="BodyParts3D, Copyright (c) The Database Center for Life Science; CC BY-SA 2.1 Japan"
+        with TemporaryDirectory() as work:
+            folder=Path(work)
+            obj=folder/"reference.obj"
+            usd=folder/"reference.usda"
+            write_obj(obj,v,f,attribution=credit)
+            self.assertIn("# "+credit,obj.read_text(encoding="ascii"))
+            write_usd(usd,v,f,attribution=credit)
+            stage=Usd.Stage.Open(str(usd))
+            self.assertIn(credit,stage.GetMetadata("comment"))
+
     def test_no_phantom_limb_profile(self):
         pose=self.j.copy()
         pose[[13,15,17,19,21]]=[[.48,.85,0],[.55,1.1,0],[.56,1.2,0],[.56,1.22,0],[.54,1.2,0]]

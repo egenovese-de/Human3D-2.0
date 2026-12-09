@@ -157,7 +157,10 @@ def run(output):
         ref=atlas_reference_mesh(state[0],j,kind)
         if ref is not None:
             (av,af),owners=ref
-            write_obj(folder/("atlas-"+kind.replace(" ","-")+".obj"),av,af)
+            write_obj(folder/("atlas-"+kind.replace(" ","-")+".obj"),av,af,
+                      attribution="BodyParts3D, Copyright (c) The Database Center for Life Science; "
+                      "CC BY-SA 2.1 Japan; clustered and subject-relative reference proxy. "
+                      "https://creativecommons.org/licenses/by-sa/2.1/jp/")
             np.savez_compressed(folder/("atlas-"+kind.replace(" ","-")+".npz"),face_fma_id=owners)
     report["connected_torso_fixture"]=torso
     report["resource_note"]="Sampled total working set at 50 ms intervals, including observable subprocesses; not exact peak or isolated incremental allocation."

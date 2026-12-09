@@ -43,22 +43,28 @@ def preview(vertices, faces, target=50_000):
         cells = max(8, int(cells * 0.75))
 
 
-def write_obj(path, vertices, faces):
+def write_obj(path, vertices, faces, *, attribution=None):
     with path.open("w", encoding="ascii", newline="\n") as out:
         out.write("# Human3D HighPoly, native XP coordinates\n")
+        if attribution:
+            for line in attribution.splitlines():
+                out.write("# "+line.encode("ascii","backslashreplace").decode("ascii")+"\n")
         for start in range(0, len(vertices), BLOCK):
             np.savetxt(out, vertices[start:start + BLOCK], fmt="v %.17g %.17g %.17g")
         for start in range(0, len(faces), BLOCK):
             np.savetxt(out, faces[start:start + BLOCK] + 1, fmt="f %d %d %d")
 
 
-def write_usd(path, vertices, faces):
+def write_usd(path, vertices, faces, *, attribution=None):
     from pxr import Sdf, Usd, UsdGeom, Vt
 
     stage = Usd.Stage.CreateNew(str(path))
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
     # PIFuHD has normalized coordinates and no observed physical scale.
-    stage.SetMetadata("comment", "Human3D HighPoly; native pose and normalized coordinates; absolute scale unknown")
+    comment="Human3D HighPoly; native pose and normalized coordinates; absolute scale unknown"
+    if attribution:
+        comment+="\n"+attribution
+    stage.SetMetadata("comment",comment)
     mesh = UsdGeom.Mesh.Define(stage, Sdf.Path("/HighPoly"))
     stage.SetDefaultPrim(mesh.GetPrim())
     mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
@@ -92,7 +98,16 @@ def export(result, destination):
             prefix=".highpoly-export-", dir=destination.parent) as temp:
         path = Path(temp) / ("mesh" + suffix)
         writer = write_obj if suffix == ".obj" else write_usd
-        writer(path, vertices, faces)
+        details=result.metadata.get("diagnostics",{})
+        if details.get("atlas_reference_kind"):
+            credit=("BodyParts3D, Copyright (c) The Database Center for Life Science. "
+                    "Licensed CC BY-SA 2.1 Japan: https://creativecommons.org/licenses/by-sa/2.1/jp/. "
+                    "Source: https://github.com/Kevin-Mattheus-Moerman/BodyParts3D/tree/"
+                    +details["anatomical_atlas_revision"]+"/assets/BodyParts3D_data. "
+                    "Modified by vertex clustering and subject-relative reference placement; not measured anatomy.")
+            writer(path,vertices,faces,attribution=credit)
+        else:
+            writer(path, vertices, faces)
         with path.open("rb+") as stream:
             os.fsync(stream.fileno())
         os.replace(path, destination)

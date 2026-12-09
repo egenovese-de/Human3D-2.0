@@ -82,3 +82,22 @@ Private subject photographs and caches are unavailable here. The exact
 reason for the user's previous partial result cannot be inferred from its
 screenshot; the result diagnostics warnings remain authoritative. Real-photo
 anatomical accuracy and dense-mesh performance must be measured locally.
+
+Atlas reference OBJ and USD export embeds the source attribution, license and
+modification notice. Existing subject-mesh exports are unchanged. The final
+postXP status tooltip exposes persisted warning reasons; a warning is not
+silently suppressed or reclassified by AGE v3.
+
+### Initial controlled comparison (commit c47e0a0, Windows CI 48334533722)
+
+- Common synthetic shell: v3 preserved 162 vertices / 320 triangles, one
+  component, no open boundary or crossing pairs, final relative residual
+  8.47e-6. Chart overlap 440/1024, depth RMS .06786245 versus v2 .05229440
+  in prior identical shell runs. This is a regression in chart agreement,
+  not proof of better anatomy.
+- Same connected asymmetric torso, direct v2/v3 comparison: both 260 vertices
+  / 480 triangles, one component, zero crossing pairs. Normal tangency RMS
+  .02948021 -> .02922269; directional residual RMS .01063412 -> .01073257;
+  displacement-gradient RMS .05334520 -> .05709268; transverse displacement
+  RMS .01012331 -> .01097259. v3/v2 geometric RMS difference .00366475.
+  Neither fixture constitutes photographic anatomical ground truth.

@@ -804,6 +804,7 @@ class EmpiricalWindow(QMainWindow):
         if target is None:
             return
         self.execution_label.clear()
+        self.status.setToolTip("")
         postxp = isinstance(service, PostXPService)
         if postxp:
             service = replace(service, supporting=tuple(photo for photo in photos.photos if photo.id != target.id))
@@ -876,6 +877,11 @@ class EmpiricalWindow(QMainWindow):
             f"{counts[0]:,} vertices · {counts[1]:,} triangles" if None not in counts else
             f"Viewport publication · {self.xp_viewport_seconds:.2f} s")
         self.execution_label.setToolTip("\n".join(self.xp_steps))
+        warnings=details.get("warnings",{})
+        if isinstance(warnings,dict) and warnings:
+            self.status.setToolTip("\n".join(f"{key}: {value}" for key,value in warnings.items()))
+        elif warnings:
+            self.status.setToolTip("\n".join(map(str,warnings)))
 
     def xp_failure(self, failure):
         kind, message, traceback = failure
