@@ -44,5 +44,12 @@ Fit an independent articulated surface prior globally before regional
 morphology and detail. Compare explicit, implicit and hybrid representations
 on identical fixtures before selecting the default. Do not prescribe a
 solver or a fixed topology before experiments. CPU/GPU must share objectives.
-AUTO currently resolves to CPU; explicit GPU fails transparently until an
-actual device-aware backend exists. Do not silently fall back.
+URP1 uses a separate device-aware model worker without changing the XP
+runtime files. The actual model interpreter resolves AUTO to CUDA:0 when
+available, otherwise CPU. Explicit GPU fails without CUDA; execution
+failures do not silently fall back. The network and query tensors share
+the selected device; CPU segmentation, occupancy storage and marching
+cubes are common. The model's existing netG.nmlF/nmlB predictions are
+persisted directly, with shared PIFuHD provenance (not independent or
+registered evidence). Device and worker identity participate in the
+native cache key. GPU support remains hardware-unqualified.
