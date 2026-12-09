@@ -39,10 +39,16 @@ Stages 04–08 remain unimplemented. No geometric improvement is claimed.
 ## URP2 / initial URP3 checkpoint
 
 Required checks run 48347078486 for ee29fbb completed successfully.
-Source-frame pose and mask evidence are now integrated; URP2 tests are
-in run 48352801927 (f4b0bac). At the observed checkpoint Ubuntu unittest
-step passed and Windows tests were running. Local controlled SciPy camera
+Source-frame pose and mask evidence are integrated. Required checks run
+48352801927 (f4b0bac) completed successfully: Windows and Ubuntu 199 tests
+PASS, including all 9 URP tests; required summary and security scan PASS. Local controlled SciPy camera
 solver results are recorded in URP_EXPERIMENTS.md. Registration remains
 provisional and unqualified against real images; support-to-native geometry
 transfer is disabled. MediaPipe worker model reuse across uncached photos,
 actual PIFuHD parity, visibility and articulated pose registration are open.
+
+URP3 integration commit 1febfbc: Required checks run 48353911720 in progress.
+Actual CPU native parity experiment isolated in lab/urp-native, commit
+c0c0968, workflow run 48354146105. Job started; no model result available
+at this checkpoint. The lab branch changes only the copied XP workflow;
+development/urp and historical XP branches retain their existing CI paths.
