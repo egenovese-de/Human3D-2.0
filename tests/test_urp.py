@@ -84,7 +84,10 @@ class URPTests(unittest.TestCase):
             self.assertEqual(record["stages"][1]["status"], "partial_source_observations")
             self.assertEqual(record["evidence"]["views"][0]["mask"]["status"], "available")
             self.assertEqual(record["evidence"]["views"][0]["mask"]["foreground_pixels"], 4096)
-            self.assertEqual(record["unimplemented"], [4, 5, 6, 7, 8])
+            self.assertEqual(record["unimplemented"], [5, 6, 7, 8])
+            self.assertEqual(record["registration"]["native_depth_gauge"], "unresolved")
+            self.assertEqual(record["registration"]["native_to_target_pixel_edges"], [[32, 0, 0, 32], [0, -32, 0, 32]])
+            self.assertFalse(record["registration"]["geometry_transfer_ready"])
 
     def test_explicit_gpu_never_silently_falls_back(self):
         self.assertEqual(resolve_device("AUTO"), "cpu")
@@ -263,3 +266,32 @@ class URPEvidenceTests(unittest.TestCase):
             self.assertEqual(store.support_mask(a, multiple, Event())["status"], "unassociated")
             ambiguous = associate_target_pose(multiple, {"subject_xyxy": [0, 0, 20, 10]})
             self.assertEqual(ambiguous["status"], "unassociated")
+
+
+class URPRegistrationTests(unittest.TestCase):
+    def test_native_crop_roundtrip(self):
+        from human3d.urp.registration import native_projection, to_native_xy
+        points = np.array([[-1., -1., 0.], [1., 1., 1.], [0., 0., .5]])
+        crop = (-20, 15, 180, 215)
+        transform = native_projection(crop)
+        pixels = points @ transform[:, :3].T + transform[:, 3]
+        np.testing.assert_allclose(to_native_xy(pixels, crop), points[:, :2])
+
+    def test_global_camera_recovery_and_pose_residual(self):
+        from scipy.spatial.transform import Rotation
+        from human3d.urp.registration import fit_camera
+        rng = np.random.default_rng(42)
+        points = rng.normal(size=(33, 3)) * [.23, .7, .14]
+        for yaw in (0, 35, 90, 150, 180):
+            rotation = Rotation.from_euler("yxz", [yaw, 12, -7], degrees=True).as_matrix()
+            pixels = 225 * points @ rotation[:2].T + [181, 98]
+            result = fit_camera(points, pixels, np.ones(33))
+            np.testing.assert_allclose(result["rotation"], rotation, atol=1e-9)
+            self.assertAlmostEqual(result["scale"], 225)
+            self.assertLess(result["weighted_rms"], 1e-9)
+            self.assertIsNone(result["depth_translation"])
+            self.assertFalse(result["metric_calibration"])
+        pixels[15:17] += [90, -65]
+        self.assertGreater(fit_camera(points, pixels, np.ones(33))["weighted_rms"], 10)
+        with self.assertRaises(ValueError):
+            fit_camera(points * [1, 1, 0], pixels, np.ones(33))

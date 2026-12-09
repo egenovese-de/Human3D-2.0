@@ -35,3 +35,14 @@ Private photographs, model weights, a usable local checkout and GPU
 hardware are unavailable to the connector execution environment. Stage 02
 still lacks distinct photographic evidence and supporting-view extraction;
 Stages 04–08 remain unimplemented. No geometric improvement is claimed.
+
+## URP2 / initial URP3 checkpoint
+
+Required checks run 48347078486 for ee29fbb completed successfully.
+Source-frame pose and mask evidence are now integrated; URP2 tests are
+in run 48352801927 (f4b0bac). At the observed checkpoint Ubuntu unittest
+step passed and Windows tests were running. Local controlled SciPy camera
+solver results are recorded in URP_EXPERIMENTS.md. Registration remains
+provisional and unqualified against real images; support-to-native geometry
+transfer is disabled. MediaPipe worker model reuse across uncached photos,
+actual PIFuHD parity, visibility and articulated pose registration are open.

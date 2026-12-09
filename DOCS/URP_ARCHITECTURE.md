@@ -16,14 +16,18 @@ confidence, visibility and correlation group; no chart mesh.
 08 FinalGeometry: only necessary topology changes, no mandatory smoothing.
 09 Publication: immutable artifacts, run manifest, shared inspector/export.
 
-URP0 implements an isolated native-only reference, not Stages 04–08.
+URP implements an isolated native-only geometry reference, not Stages 05–08.
 The existing HighPoly raw-only adapter is used with repair/anatomy/refine
 disabled, separate urp-native-results, and a per-run urp-runs manifest.
-Stage 02 currently inventories verified originals only; the raw adapter
-persists its target segmentation when available. Supporting images are not
-yet interpreted. Stage 03 retains full native arrays and a representable
+Stage 02 caches MediaPipe pose observations for target and support, with
+support segmentation from the same MediaPipe inference. The raw adapter
+provides the target mask in Stage 03. Contours and bracketed negative-space
+rasters remain in original oriented pixel coordinates. Stage 03 retains full native arrays and a representable
 mesh, with the existing display-only proxy. Stage 09 publishes only that
-native checkpoint, explicitly marked partial. No anatomical quality gate.
+native checkpoint, explicitly marked partial. Stage 04 currently exposes
+exact native crop projection and a provisional global learned-pose frame;
+absolute depth gauge, visibility, articulated registration and transfer
+correspondences remain unresolved. No anatomical quality gate.
 
 ## Baseline audit
 

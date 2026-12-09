@@ -16,6 +16,7 @@ from ..originals import OriginalStore
 from ..xp.backend import Cancelled, LocalPIFuHD, check_cancel, sha
 from .device import DeviceProvider, choose_device
 from .evidence import EvidenceStore, PhotographicEvidence, associate_target_pose
+from .registration import register_views
 from ..xp.highpoly import HighPolyService, RAW
 from ..xp.highpoly_settings import HighPolySettings
 
@@ -217,10 +218,14 @@ class URPService:
             target_view["native_crop_xyxy"] = backend.get("subject_isolation", {}).get("crop_xyxy")
             record["evidence"]["status"] = "source-frame observations; registration pending"
             end(current, tick)
+            current = 4
+            tick = begin(current)
+            record["registration"] = register_views(store, record["evidence"]["views"], cancel)
+            end(current, tick, "provisional_registration")
             current = 9
             tick = begin(current)
             record["status"] = "partial_native_only"
-            record["unimplemented"] = [4, 5, 6, 7, 8]
+            record["unimplemented"] = [5, 6, 7, 8]
             end(current, tick, "native_publication_only")
             return result
         except Exception as error:

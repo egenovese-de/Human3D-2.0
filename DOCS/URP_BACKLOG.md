@@ -9,9 +9,9 @@
 | URP0-05 | Qualify isolation and native adapter contracts | CONTROLLED PASS (311522c) |
 | URP1-01 | Device-aware inference and model reuse | IMPLEMENTED; MODEL PARITY PENDING |
 | URP1-02 | Dynamic batching, resource telemetry and cancellation qualification | IMPLEMENTED; RUNTIME QUALIFICATION PENDING |
-| URP2-01 | Extract and cache distinct photographic evidence | TODO |
+| URP2-01 | Extract and cache distinct photographic evidence | IMPLEMENTED; CONTROLLED QUALIFICATION PENDING |
 | URP2-02 | Acquire native normals without repeated inference | IMPLEMENTED; MODEL QUALIFICATION PENDING |
-| URP3-01 | Coherent camera and articulated registration | TODO |
+| URP3-01 | Coherent camera and articulated registration | PARTIAL; GLOBAL CAMERA SOLVER IMPLEMENTED |
 | URP3-02 | Visibility, correspondence and controlled registration tests | TODO |
 | URP4-01 | Evaluate and select independent anatomical prior | TODO |
 | URP4-02 | Fit prior and demonstrate constructive contribution | TODO |
