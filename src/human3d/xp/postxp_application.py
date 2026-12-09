@@ -5,9 +5,11 @@ from .postxp import PostXPSettings
 
 CUT_REPLACE = "cut_replace"
 BLENDER_SHRINKWRAP = "blender_shrinkwrap"
+ANATOMICAL_GUIDANCE = "anatomical_guidance"
 APPLICATION_METHODS = {
     CUT_REPLACE: "Cut & Replace — Architecture C",
     BLENDER_SHRINKWRAP: "Blender Shrinkwrap",
+    ANATOMICAL_GUIDANCE: "Anatomical Guidance Engine (AGE)",
 }
 
 

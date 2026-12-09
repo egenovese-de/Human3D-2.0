@@ -352,15 +352,17 @@ def compare_native(before, after, faces, arrays, cancel):
 def is_native(result):
     info, d = result.metadata, result.metadata.get("diagnostics", {})
     return info.get("stage") == "Raw HighPoly" or (
-        d.get("surface_application_method") == "blender_shrinkwrap" and d.get("processing_stage") in
-        ("Final SuperMesh", "Native mesh before surface application", "Native mesh after surface application",
+        d.get("surface_application_method") in ("blender_shrinkwrap","anatomical_guidance") and d.get("processing_stage") in
+        ("Final SuperMesh", "AGE volumetric field surface", "Native mesh before surface application", "Native mesh after surface application",
          "Native mesh after transition reconciliation", "Native surface after Shrinkwrap (before transitions)"))
 
 
 def local_native_ids(result):
-    if "native-vertex-proposal.npz" not in result.metadata["artifacts"]:
+    name=next((key for key in result.metadata["artifacts"] if key=="native-vertex-proposal.npz"
+               or key.startswith("age-observation-")),None)
+    if name is None:
         return None
-    with np.load(verified(result, "native-vertex-proposal.npz"), allow_pickle=False) as data:
+    with np.load(verified(result, name), allow_pickle=False) as data:
         return data["local_mesh_native_vertex_ids"]
 
 
@@ -541,11 +543,14 @@ def inspect_artifact(result, reference, results, cancel, progress=lambda _: None
             summaries["structural"] = summary
             check_cancel(cancel)
             provenance_name = next((name for name in result.metadata["artifacts"]
-                                    if name == "postxp-face-provenance.npz" or name.startswith("native-vertex-provenance")), None)
+                                    if name in ("postxp-face-provenance.npz","age-volumetric-field.npz")
+                                       or name.startswith("native-vertex-provenance")), None)
             if provenance_name:
                 with np.load(verified(result, provenance_name), allow_pickle=False) as data:
                     for name in ("vertex_source", "vertex_kind", "direct_observation_owner", "transition_owner",
-                                 "proposed_displacement", "applied_displacement", "application_weights"):
+                                 "proposed_displacement", "applied_displacement", "application_weights",
+                                 "anatomical_group", "observation_weight", "anatomical_displacement_components",
+                                 "volumetric_displacement","residual_displacement"):
                         if name in data and len(data[name]) == len(vertices):
                             arrays[name] = data[name]
                     if "final_face_source" in data and len(data["final_face_source"]) == len(faces):
@@ -555,6 +560,22 @@ def inspect_artifact(result, reference, results, cancel, progress=lambda _: None
                         valid = ~structure["invalid_faces"]
                         owner[valid] = arrays["vertex_source"][faces[valid]].max(axis=1)
                         arrays["observation_owner"] = owner
+                    if "anatomical_group" in arrays:
+                        owner=np.full(len(faces),-1,np.int32)
+                        valid=~structure["invalid_faces"]
+                        owner[valid]=arrays["anatomical_group"][faces[valid,0]]
+                        arrays["anatomical_domain"]=owner
+                    if "vertex_kind" in arrays:
+                        kind=np.full(len(faces),-1,np.int32)
+                        valid=~structure["invalid_faces"]
+                        kind[valid]=arrays["vertex_kind"][faces[valid]].max(axis=1)
+                        arrays["geometry_provenance"]=kind
+                    if "anatomical_displacement_components" in arrays:
+                        valid=~structure["invalid_faces"]
+                        for axis,name in enumerate(("longitudinal","radial","tangential")):
+                            values=np.full(len(faces),np.nan)
+                            values[valid]=arrays["anatomical_displacement_components"][faces[valid],axis].mean(axis=1)
+                            arrays["age_"+name]=values
             elif "native-vertex-proposal.npz" in result.metadata["artifacts"]:
                 with np.load(verified(result, "native-vertex-proposal.npz"), allow_pickle=False) as data:
                     arrays["native_vertex_ids"] = data["local_mesh_native_vertex_ids"]

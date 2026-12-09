@@ -9,6 +9,8 @@ on:
       - 'tests/test_supermesh_desktop.py'
       - 'tests/test_postxp_blender.py'
       - 'tools/xp/verify_shrinkwrap.py'
+      - 'tools/xp/verify_age.py'
+      - 'tests/test_age.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -63,3 +65,10 @@ jobs:
           if (!$exe) { throw 'Blender executable missing' }
           "BLENDER_EXE=$exe" >> $env:GITHUB_ENV
       - run: python tools/xp/verify_shrinkwrap.py
+      - run: python tools/xp/verify_age.py --output age-fixture-results
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: age-controlled-fixture-geometry
+          path: age-fixture-results/
+          if-no-files-found: warn

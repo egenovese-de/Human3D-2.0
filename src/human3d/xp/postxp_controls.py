@@ -170,7 +170,7 @@ def edit_postxp(parent, settings):
         for value, label in APPLICATION_METHODS.items():
             method.addItem(label, value)
         method.setCurrentIndex(method.findData(getattr(settings, "surface_application_method", CUT_REPLACE)))
-        method.setToolTip("Global application method. Both choices reuse the same photographic reconstruction.")
+        method.setToolTip("Global application method. All methods reuse the same photographic reconstruction.")
         widgets["method"] = method
         form.addRow("Surface application method", method)
         form.addRow("Region", combo)

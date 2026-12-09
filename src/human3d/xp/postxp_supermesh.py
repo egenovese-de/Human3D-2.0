@@ -16,7 +16,7 @@ from .highpoly import HighPolyService
 from .highpoly_mesh import BLOCK, mapped_mesh
 from .highpoly_photo import project, rasterize
 from .postxp import LABELS, PostXPSettings, compact
-from .postxp_application import PostXPConfiguration, CUT_REPLACE, BLENDER_SHRINKWRAP
+from .postxp_application import PostXPConfiguration, CUT_REPLACE, BLENDER_SHRINKWRAP, ANATOMICAL_GUIDANCE
 from .postxp_blender import discover_blender, visible_candidates, run_blender
 from .postxp_displacement import (APPLICATION_REVISION, NativeDisplacement, Proposal,
                                  resolve_observations, deformation_diagnostics)
@@ -91,7 +91,9 @@ class _Attempt:
         self.settings = service.settings
         self.method = getattr(self.settings, "surface_application_method", CUT_REPLACE)
         self.shrinkwrap = self.method == BLENDER_SHRINKWRAP
-        self.method_label = "Blender Shrinkwrap" if self.shrinkwrap else "C"
+        self.age = self.method == ANATOMICAL_GUIDANCE
+        self.age_attempt = None
+        self.method_label = "AGE" if self.age else "Blender Shrinkwrap" if self.shrinkwrap else "C"
         self.directory = self.highpoly.directory / "postxp-cache"
         self.originals = OriginalStore(self.highpoly.directory)
         self.attempt = uuid4().hex
@@ -213,7 +215,7 @@ class _Attempt:
         self.progress(f"Chart {status} · {name} · {view.photo.name}")
         points, triangles = data["vertices"], data["faces"]
         aligned = points if transform is None else transform.inverse(points)
-        details = dict(experimental_method="postXP", architecture="C", region=name,
+        details = dict(experimental_method="postXP", architecture="AGE" if self.age else "C", region=name,
                        source_photo=view.photo.name, source_photo_sha256=view.photo.digest,
                        configuration=source, surface_application_method=self.method,
                        depth_reference_weight=options.weights[0],
@@ -283,6 +285,14 @@ class _Attempt:
 
     def apply_surface(self, chart, candidate, front, behind, camera_vertices, side, *,
                       reference_camera=None, transform=None):
+        if self.age:
+            # AGE is independent: collect evidence, never apply a chart by
+            # cutting or Shrinkwrap. The shared upstream solvers stay intact.
+            view = self.age_view
+            normal = self.working_normal[1][0] if self.working_normal is not None else None
+            self.age_attempt.collect(chart,candidate,front,reference_camera,
+                                     self.raster(view,len(front))[0],normal,transform)
+            return
         if not self.shrinkwrap:
             return self.apply_chart(chart, candidate, front, behind, camera_vertices, side)
         points, aligned, triangles, field, absolute, details, artifact = chart
@@ -479,6 +489,9 @@ class _Attempt:
                 self.vertices = self.faces = None
                 if self.shrinkwrap:
                     self.raw_vertices = None
+                if self.age:
+                    self.age_attempt = None
+                    self.age_view = None
 
     def run_geometry(self, raw, raw_points, raw_faces):
         self.record(raw, {}, RAW, (raw_points, raw_faces))
@@ -516,6 +529,10 @@ class _Attempt:
         overrides = {name: self.settings.for_region(name) for name in self.settings.regional if name in NAMES}
         with TemporaryDirectory(prefix=".postxp-",dir=self.highpoly.results_directory) as work:
             folder = Path(work)
+            if self.age:
+                from .age_pipeline import AGEAttempt
+                self.age_attempt = AGEAttempt(self,raw,raw_points,raw_faces,joints,labels,folder)
+                self.age_view = primary
             atlases = {}
             for name,options in [*overrides.items(), ("Target visible surface",self.settings)]:
                 check_cancel(self.cancel)
@@ -556,6 +573,8 @@ class _Attempt:
                     check_cancel(self.cancel)
                     self.warnings[support.name] = str(error)
                     continue
+                if self.age:
+                    self.age_view = view
                 registered = False
                 raster = {}
                 support_joints = view.joints()
@@ -588,12 +607,14 @@ class _Attempt:
                     if result:
                         result[5]["registration"]["foreground_proxy_overlap_samples"] = int(domain.sum())
                         self.apply_surface(result,candidate,f,np.where(np.isfinite(b),b,f),
-                                           mapped if self.shrinkwrap else transform.apply(self.vertices),"support",
+                                           mapped if self.shrinkwrap or self.age else transform.apply(self.vertices),"support",
                                            reference_camera=mapped,transform=transform)
                 if not registered:
                     self.warnings[support.name] = view.issue or "No observable complementary region with solvable registration."
             if self.shrinkwrap:
                 self.reconcile_surfaces(raw, folder, "support")
+            if self.age:
+                return self.age_attempt.finish()
             if not self.group_info:
                 stage = f"Experimental postXP · SuperMesh {self.method_label} (reference only)" if self.shrinkwrap else "Experimental postXP · SuperMesh (reference only)"
             elif self.warnings:

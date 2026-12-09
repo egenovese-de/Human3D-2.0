@@ -655,6 +655,57 @@ class SuperMeshDesktopTests(unittest.TestCase):
             self.assertGreaterEqual(log.count("Traceback (most recent call last):"), 2)
             window.close()
 
+    def test_age_desktop_method_and_persisted_scaffold(self):
+        from human3d.xp.postxp_application import ANATOMICAL_GUIDANCE
+        with TemporaryDirectory() as work:
+            folder=Path(work)
+            settings=QSettings(str(folder/"fixture.ini"),QSettings.Format.IniFormat)
+            settings.setValue("highpoly/grid",128)
+            settings.setValue("postxp/options",json.dumps({"sources":["S1"],"resolution":32}))
+            provider=Provider()
+            window=EmpiricalWindow({},"fixture",settings=settings,reopen=False,xp_backend=provider)
+            self.addCleanup(window.close)
+            window.attach(folder/"project",create=True)
+            primary=folder/"target.png"
+            Image.new("RGB",(80,80),"#828282").save(primary)
+            window.ingest([primary])
+            def dialog(parent,title,reader,build):
+                widget=QWidget()
+                form=QFormLayout(widget)
+                build(form)
+                selector=widget.findChild(QComboBox,"surface_application_method")
+                selector.setCurrentIndex(selector.findData(ANATOMICAL_GUIDANCE))
+                return reader()
+            try:
+                with patch("human3d.xp.postxp_controls.edit_dialog",side_effect=dialog):
+                    window.configure_postxp()
+                self.assertEqual(window.postxp_configuration().surface_application_method,ANATOMICAL_GUIDANCE)
+                with (patch("human3d.xp.postxp_supermesh.view_evidence",side_effect=views),
+                      patch("human3d.xp.postxp_supermesh.normal_evidence",side_effect=normals),
+                      patch("human3d.xp.postxp_supermesh.clip_and_replace",side_effect=AssertionError("Cut used in AGE")),
+                      patch("human3d.xp.postxp_supermesh.run_blender",side_effect=AssertionError("Blender used in AGE"))):
+                    window.actions["Experimental postXP"].trigger()
+                    self.complete(window,"xp_worker")
+                result=window.active_result
+                details=result.metadata["diagnostics"]
+                self.assertEqual(details["surface_application_method"],ANATOMICAL_GUIDANCE)
+                self.assertGreater(details["age_statistics"]["observed_vertices"],0)
+                self.assertTrue(window.actions["Export 3D"].isEnabled())
+                lookup={r.id:r for r in window.highpoly_service.results()}
+                raw=lookup[details["reference_result"]]
+                np.testing.assert_array_equal(np.load(result.file("faces.npy")),np.load(raw.file("faces.npy")))
+                self.assertFalse(np.array_equal(np.load(result.file("vertices.npy")),np.load(raw.file("vertices.npy"))))
+                stages={window.artifact_stage.itemText(i) for i in range(window.artifact_stage.count())}
+                self.assertTrue({"AGE initial anatomical scaffold","AGE adapted anatomical scaffold",
+                                 "AGE volumetric field surface","Final SuperMesh"}.issubset(stages))
+                for label in ("AGE initial anatomical scaffold","AGE adapted anatomical scaffold","AGE volumetric field surface"):
+                    window.artifact_stage.setCurrentText(label)
+                    self.app.processEvents()
+                    self.assertEqual(window.active_result.metadata["diagnostics"]["processing_stage"],label)
+                self.assertEqual(provider.calls,1)
+            finally:
+                window.close()
+
     def test_unavailable_selected_predictor_never_invokes_native_normals(self):
         with TemporaryDirectory() as work:
             folder = Path(work)
