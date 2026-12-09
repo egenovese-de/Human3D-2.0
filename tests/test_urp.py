@@ -165,6 +165,25 @@ class URPDeviceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             choose_device("GPU", False)
 
+    def test_worker_job_path_is_absolute_even_for_relative_project(self):
+        from unittest.mock import patch
+        from human3d.urp.device import DeviceProvider
+        with TemporaryDirectory(dir=Path.cwd()) as work:
+            folder = Path(work).resolve()
+            job = folder / "project" / "attempt"
+            job.mkdir(parents=True)
+            relative = job.relative_to(Path.cwd())
+            provider = DeviceProvider(folder, Path("python"), "cpu", {})
+            def fake_worker(command, cancel, progress, *, cwd, log):
+                self.assertEqual(Path(command[4]), job)
+                self.assertEqual(cwd, job)
+                self.assertEqual(log, job / "worker.log")
+                (job / "backend.json").write_text(json.dumps({
+                    "effective_device": "cpu", "timings_seconds": {}}), encoding="utf-8")
+            with patch("human3d.urp.device.ASSETS", {}), patch("human3d.urp.device.run_worker", fake_worker):
+                result = provider.reconstruct(relative, Event(), lambda _: None)
+            self.assertEqual(result["effective_device"], "cpu")
+
     def test_initial_batch_does_not_change_requested_grid(self):
         settings = HighPolySettings(grid=1024)
         self.assertEqual(initial_batch(settings, 3 * 2**30), 4096)
