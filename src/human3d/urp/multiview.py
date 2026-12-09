@@ -189,7 +189,7 @@ def constraints(vertices,faces,target,views,cancel,*,normals=None,domains=None):
         # Protect the observed target frontal surface even if the second
         # model guesses a different version of it.
         target_priority=target_front & (normals[:,2]>.30)
-        visible=in_frame & np.isfinite(projected[y,x]) & (abs(projected[y,x]-mapped[:,2])<=4/max(2,e.grid)) & (facing>.15)
+        visible=in_frame & np.isfinite(projected[y,x]) & (abs(projected[y,x]-mapped[:,2])<=4/max(2,min(e.grid,e.size))) & (facing>.15)
         valid_source=np.isfinite(e.front)&e.observed
         if e.foreground is not None:
             valid_source &= e.foreground
@@ -200,6 +200,16 @@ def constraints(vertices,faces,target,views,cancel,*,normals=None,domains=None):
         border=ndimage.distance_transform_edt(valid_source)
         valid_float=valid_source.astype(np.float32)
         finite_depth=np.where(valid_source,e.front,0).astype(np.float32)
+        # Suppress interpolation across a discontinuity/occluding limb.
+        # Use only valid adjacent depths and scale the jump to native units.
+        discontinuity=np.zeros_like(finite_depth)
+        for axis in (0,1):
+            first=[slice(None),slice(None)];second=first.copy()
+            first[axis]=slice(None,-1);second[axis]=slice(1,None)
+            a,b=tuple(first),tuple(second)
+            jump=np.where(valid_source[a]&valid_source[b],abs(finite_depth[a]-finite_depth[b]),0.)
+            np.maximum(discontinuity[a],jump,out=discontinuity[a])
+            np.maximum(discontinuity[b],jump,out=discontinuity[b])
         counts=0;initial_square=0.;sum_w=0.;posterior=0
         for start in range(0,len(ids),32768):
             check_cancel(cancel)
@@ -216,6 +226,7 @@ def constraints(vertices,faces,target,views,cancel,*,normals=None,domains=None):
             rim=sample(border,pos)
             confidence=(coverage>.98)*np.clip(rim/3.,0,1)*np.clip((facing[selected]-.15)/.55,0,1)
             confidence*=view.region_confidence[target_labels]*(target_labels==source_labels)
+            confidence/=1+(sample(discontinuity,pos)/(view.scale*height*.015))**2
             # Suppress gross mismatches due to limb crossings/registration,
             # while retaining actual volume differences at ordinary scale.
             confidence*=1/(1+(delta/(height*.09))**2)

@@ -45,4 +45,4 @@
 | URP-MV-02 | Register source surfaces by subject-relative torso frame and compatible pose domains | IMPLEMENTED; EMPIRICAL PENDING |
 | URP-MV-03 | Direct front-visible support rays in common objective and preserve target front | IMPLEMENTED |
 | URP-MV-04 | Per-photo source and registered geometry provenance and replay | IMPLEMENTED |
-| URP-MV-05 | Demonstrate rear-view contribution against identical native target | CONTROLLED TESTS ADDED; CI/REAL PHOTOS PENDING |
+| URP-MV-05 | Demonstrate rear-view contribution against identical native target | CONTROLLED SOLVER AND ORCHESTRATOR TESTS ADDED; CI/REAL PHOTOS PENDING |

@@ -698,3 +698,69 @@ class URPMultiviewTests(unittest.TestCase):
             self.assertIn("support_"+photos[1].digest[:12],manifest["warnings"])
             service.generate(photos[0],Event(),lambda _:None)
             self.assertEqual(provider.calls,2)
+
+
+    def test_direct_registered_support_is_used_by_production_orchestrator(self):
+        from unittest.mock import patch
+        from scipy.spatial import ConvexHull
+        from human3d.urp.geometry import ObjectiveSettings
+        from human3d.xp.highpoly_photo import rasterize
+        from human3d.xp.postxp_artifacts import entries_for
+        a=np.arange(48)*2*np.pi/48
+        phi=np.linspace(.05,np.pi-.05,24)
+        vertices=np.vstack([np.column_stack((.31*np.sin(h)*np.cos(a),
+                       np.full(len(a),.8*np.cos(h)),.18*np.sin(h)*np.sin(a))) for h in phi])
+        vertices=np.vstack((vertices,[0,.8,0],[0,-.8,0]))
+        faces=ConvexHull(vertices).simplices.copy()
+        tri=vertices[faces]
+        reverse=np.einsum("ij,ij->i",np.cross(tri[:,1]-tri[:,0],tri[:,2]-tri[:,0]),tri.mean(1))<0
+        faces[reverse]=faces[reverse][:,::-1]
+        rotation=np.diag([-1.,1.,-1.])
+        source=vertices@rotation.T
+        source[:,2]+=.055*np.exp(-((source[:,0]/.2)**2+((source[:,1]+.12)/.35)**2))*(source[:,2]>0)
+        joints=np.full((33,3),np.nan)
+        joints[[11,12,23,24]]=[[.18,.38,0],[-.18,.38,0],[.17,-.35,0],[-.17,-.35,0]]
+        cancel=Event()
+        class MeshProvider(Provider):
+            def reconstruct(self,job,cancel,progress):
+                self.calls+=1
+                mesh=vertices if self.calls==1 else source
+                np.save(job/"native-vertices.npy",mesh)
+                np.save(job/"native-faces.npy",faces)
+                mask=np.isfinite(rasterize(mesh,faces,128,cancel))
+                Image.fromarray(mask.astype(np.uint8)*255).save(job/"subject-mask.png")
+                return {"subject_isolation":{"crop_xyxy":[0,0,128,128],
+                    "subject_xyxy":[0,0,128,128],"source_wh":[128,128]}}
+        def pose_record(j):
+            return {"status":"provisional","learned_joints_xyz":[row.tolist() if np.isfinite(row).all() else None for row in j],
+                "observed_native_xy":[row[:2].tolist() if np.isfinite(row).all() else None for row in j],
+                "fit":{"correspondence_ids":[11,12,23,24]}}
+        with TemporaryDirectory() as work:
+            root=Path(work);a=root/"front.png";b=root/"rear.png"
+            Image.new("RGB",(128,128),"white").save(a)
+            Image.new("RGB",(128,128),"black").save(b)
+            project=Session(root/"project",create=True)
+            project.ingest([str(a),str(b)])
+            photos=project.store.load().photos.photos
+            provider=MeshProvider()
+            base=HighPolyService(project.store.directory,provider,"test")
+            service=URPService.from_highpoly(base,grid=128,supporting=(photos[1],),
+                objective=ObjectiveSettings(photo=0,detail=0,outer_iterations=1))
+            # Inject pose observations only; use the actual native cache,
+            # source depth raster, anatomical placement, solver and export.
+            def register(store,views,cancel):
+                j=joints if views[0]["photo_digest"]==photos[0].digest else joints@rotation.T
+                return {"target_pose":pose_record(j),"supporting":[{"photo_digest":v["photo_digest"]} for v in views[1:]],
+                        "geometry_transfer_ready":False}
+            with patch("human3d.urp.pipeline.register_views",side_effect=register):
+                result=service.generate(photos[0],cancel,lambda _:None)
+            manifest=json.loads((base.directory/result.metadata["diagnostics"]["run_manifest"]).read_text())
+            self.assertEqual(provider.calls,2)
+            self.assertEqual(manifest["support_surfaces"][0]["status"],"contributed")
+            self.assertGreater(manifest["support_effect"]["initial_supported_vertices"],50)
+            self.assertGreater(manifest["reconstruction"]["multiview"]["effect"]["changed_vertices"],50)
+            self.assertTrue(manifest["reconstruction"]["protected_vertices_unchanged"])
+            stages={row["stage"] for row,_ in entries_for(base.directory,service.native.results(),result)}
+            self.assertIn("URP Registered Support",stages)
+            self.assertLess(manifest["reconstruction"]["multiview"]["effect"]["fixed_initial_ray_rms_after"],
+                            manifest["reconstruction"]["multiview"]["effect"]["fixed_initial_ray_rms_before"])

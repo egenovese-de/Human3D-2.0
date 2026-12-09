@@ -58,3 +58,7 @@ Controlled priority experiment, Windows run 48364945390 (1d8bbae): U00/U05 IoU .
 
 ## Structural recovery experiment
 Use the same target photo, native grid and immutable PIFuHD checkpoint as the prior user runs. Compare native, previous URP result and URP-AGE-structural-local-v1. Inspect scaffold plus separate structural and muscle atlas references, protected/changed vertex counts, directional support and per-region displacement. Native connectivity and coordinates outside the active correction region must remain unchanged before any strictly structural topology cleanup. No measured full-body ground truth is implied. Do not select a prior winner automatically without comparative evidence.
+
+
+### Direct multiview ablation
+The qualification harness now produces `without_support_full` and U04 with the same target, scaffold and solver settings. Compare them on the posterior and the target-observed front; the actual published U04 is not substituted with a synthetic solve. Manifest reports source-native/registered IDs, per-photo visible and posterior counts, strongest source attribution, changed vertex counts and fixed-initial-ray RMS before/after. The latter is agreement with the second model's photo-conditioned estimate, not proof of anatomical truth.

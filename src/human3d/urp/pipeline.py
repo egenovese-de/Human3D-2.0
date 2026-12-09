@@ -378,6 +378,11 @@ class URPService:
                     record["support_surfaces"].append(row)
                     save()
                 record["registration"]["geometry_transfer_ready"]=bool(registered_support)
+                for row in record["registration"]["supporting"]:
+                    matched=next((s for s in record["support_surfaces"] if s["photo_digest"]==row["photo_digest"]),None)
+                    if matched is not None:
+                        row["direct_surface_registration"]=matched["status"]
+                        row["geometry_transfer_ready"]=matched["status"]=="registered"
                 end(current, tick, "target_and_support_registered" if registered_support else "target_registered")
 
                 current = 5
@@ -461,6 +466,7 @@ class URPService:
                             warnings["support_"+row["photo_digest"][:12]]=row.get("reason","No compatible front-visible support samples.")
                     record["support_effect"]={"initial_supported_vertices":fused.metadata.get("support_vertices",0),
                         "final_supported_vertices":final_evidence.metadata.get("support_vertices",0),
+                        "measured_effect":geometry.diagnostics.get("multiview",{}),
                         "scope":"direct independent photo-native ray constraints; relative depth and compatible pose only"}
                 if fused.metadata["photo"]["status"] != "available":
                     warnings["photographic"] = fused.metadata["photo"]["reason"]

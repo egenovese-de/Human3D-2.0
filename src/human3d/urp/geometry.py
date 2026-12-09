@@ -87,7 +87,7 @@ def fuse(vertices, faces, target, prior, cancel, *, calibration=None, local=Fals
     volume_n=volume_d=volume_w=None
     volume_summary={}
     structural=isinstance(prior,StructuralReference)
-    vn=vertex_normals(vertices,faces) if local or structural else None
+    vn=vertex_normals(vertices,faces) if local or structural or supporting else None
     if structural:
         volume_n,volume_d,volume_w,membership,groups,volume_summary=profile_constraints(
             vertices,prior,photo,photo_weight,normals,normal_weight,cancel,native_normals=vn)
@@ -532,11 +532,29 @@ def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,p
     diagnostics["final_fusion"]=final_evidence.metadata
     if evidence.support_weight is not None:
         ids=evidence.support_weight>1e-5
+        applied=np.linalg.norm(delta,axis=1)
+        initial=np.asarray(evidence.support_constant,dtype=float)
+        remaining=np.maximum(0.,initial+np.einsum("ni,nij,nj->n",delta,evidence.support_matrix,delta)
+            -2*np.einsum("ni,ni->n",delta,evidence.support_rhs))
+        def effect(selected):
+            w=float(evidence.support_weight[selected].sum())
+            return {"supported_vertices":int(selected.sum()),
+                    "changed_vertices":int((selected&(applied>height*1e-7)).sum()),
+                    "rms_displacement":float(np.sqrt(np.mean(applied[selected]**2))) if selected.any() else 0.,
+                    "fixed_initial_ray_rms_before":float(np.sqrt(initial[selected].sum()/w)) if w else None,
+                    "fixed_initial_ray_rms_after":float(np.sqrt(remaining[selected].sum()/w)) if w else None}
+        per_owner=[]
+        for i,row in enumerate(evidence.metadata.get("support_views",[])):
+            per_owner.append({"photo_digest":row["photo_digest"],
+                              **effect(ids&(evidence.support_owner==i)),
+                              "scope":"vertices with this view as strongest contributor; ray residual includes overlapping views"})
         diagnostics["multiview"]={"initial_supported_vertices":int(ids.sum()),
             "final_supported_vertices":int((final_evidence.support_weight>1e-5).sum()) if final_evidence.support_weight is not None else 0,
             "initial_supported_rms_displacement":float(np.sqrt(np.mean(np.sum(delta[ids]**2,axis=1)))) if ids.any() else 0.,
+            "effect":effect(ids),"strongest_source_effect":per_owner,
             "initial_support_views":evidence.metadata.get("support_views",[]),
-            "final_support_views":final_evidence.metadata.get("support_views",[])}
+            "final_support_views":final_evidence.metadata.get("support_views",[]),
+            "scope":"same initial direct source constraints, not ground-truth anatomical accuracy"}
     diagnostics["regions"]={}
     for i,name in enumerate(REGIONS):
         ids=final_evidence.groups==i

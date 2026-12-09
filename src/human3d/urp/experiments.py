@@ -83,12 +83,23 @@ def ablations(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,f
             "U02":(vertices+a.global_delta,faces),"U03":(vertices+a.regional_delta,faces),
             "U04":(r.vertices,faces),"U05":(fv,ff),
             "photo_full":(p.vertices,faces),"photo_anatomy_full":(a.vertices,faces)}
+    support_ablation=None
+    if supporting and target is not None:
+        from .geometry import fuse
+        no_support=replace(settings,multiview=0.)
+        local=evidence.local_active is not None
+        baseline=fuse(vertices,faces,target,prior,cancel,local=local)
+        control,_=reconstruct_iterative(vertices,faces,target,prior,baseline,no_support,cancel,progress)
+        meshes["without_support_full"]=(control.vertices,faces)
+        support_ablation={"control":"without_support_full","treatment":"U04",
+                          "comparison":"identical target, prior and solver settings; only independent source evidence differs",
+                          "rms_geometry_difference":float(np.sqrt(np.mean(np.sum((control.vertices-r.vertices)**2,axis=1))))}
     return meshes,{"U00":"minimal native anchor","U01":"photo global","U02":"photo + anatomy global",
                    "U03":"photo + anatomy regional basis","U04":"full objective with normal detail",
                    "U05":"U04 plus structural topology completion",
                    "matched_DOF_ablation":"photo_full versus photo_anatomy_full versus U04",
                    "ablation_schedule":"same relinearization budget" if target is not None else "single linearized reference; full may be persisted nonlinear result",
-                   "topology":topology,"solver":{"photo":p.diagnostics,"anatomy":a.diagnostics,"detail":r.diagnostics}}
+                   "support_ablation":support_ablation,"topology":topology,"solver":{"photo":p.diagnostics,"anatomy":a.diagnostics,"detail":r.diagnostics}}
 
 
 def load_run(project,run_id):
