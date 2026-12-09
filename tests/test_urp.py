@@ -81,7 +81,9 @@ class URPTests(unittest.TestCase):
             self.assertEqual(record["status"], "partial_native_only")
             self.assertEqual(record["native_result"], first.id)
             self.assertEqual(record["context"]["effective_device"], "cpu")
-            self.assertEqual(record["stages"][1]["status"], "inventory_only")
+            self.assertEqual(record["stages"][1]["status"], "partial_source_observations")
+            self.assertEqual(record["evidence"]["views"][0]["mask"]["status"], "available")
+            self.assertEqual(record["evidence"]["views"][0]["mask"]["foreground_pixels"], 4096)
             self.assertEqual(record["unimplemented"], [4, 5, 6, 7, 8])
 
     def test_explicit_gpu_never_silently_falls_back(self):
@@ -185,3 +187,79 @@ class URPDeviceTests(unittest.TestCase):
             self.assertEqual(set(records), {"front"})
             np.testing.assert_array_equal(np.load(folder / records["front"]["artifact"]), array)
             self.assertEqual(records["front"]["correlation_group"], "PIFuHD target inference")
+
+
+class URPEvidenceTests(unittest.TestCase):
+    def test_mask_contour_and_negative_space_cache(self):
+        from io import BytesIO
+        from human3d.urp.evidence import EvidenceStore
+        with TemporaryDirectory() as work:
+            store = EvidenceStore(Path(work))
+            mask = np.zeros((9, 12), dtype=np.uint8)
+            mask[2:7, 2:4] = 255
+            mask[2:7, 8:10] = 255
+            stream = BytesIO()
+            Image.fromarray(mask).save(stream, format="PNG")
+            first = store.mask_geometry(stream.getvalue(), .5, {"source": "fixture"}, Event())
+            self.assertEqual(first["cache"], "miss")
+            self.assertEqual(first["foreground_pixels"], 20)
+            self.assertEqual(first["negative_space_pixels"], 20)
+            self.assertFalse(first["frame_contact"])
+            path = store.directory / first["geometry_artifact"]
+            with np.load(path, allow_pickle=False) as data:
+                self.assertEqual(data["contour"].shape, (9, 12))
+                self.assertFalse(data["negative_space"][0].any())
+                self.assertTrue(data["negative_space"][3, 5])
+            second = store.mask_geometry(stream.getvalue(), .5, {}, Event())
+            self.assertEqual(second["cache"], "hit")
+            self.assertEqual(first["geometry_sha256"], second["geometry_sha256"])
+            path.write_bytes(b"corrupt")
+            recovered = store.mask_geometry(stream.getvalue(), .5, {}, Event())
+            self.assertEqual(recovered["cache"], "miss")
+            self.assertEqual(recovered["negative_space_pixels"], 20)
+
+    def test_pose_cache_and_provisional_support_association(self):
+        from hashlib import sha256
+        from io import BytesIO
+        from types import SimpleNamespace
+        from human3d.urp.evidence import EvidenceStore, associate_target_pose
+        from human3d.vision import Landmark, SubjectEvidence
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            source = root / "photo.png"
+            Image.new("RGB", (20, 10)).save(source)
+            digest = sha256(source.read_bytes()).hexdigest()
+            photo = SimpleNamespace(id="test", name="photo.png", digest=digest)
+            model = root / "pose.task"
+            model.write_bytes(b"fixture")
+            model_digest = sha256(model.read_bytes()).hexdigest()
+            pose = tuple(Landmark(.3, .4, .9, .8) for _ in range(33))
+            other = tuple(Landmark(.85, .4, .9, .8) for _ in range(33))
+            stream = BytesIO()
+            Image.new("L", (20, 10), 255).save(stream, format="PNG")
+            class Detector:
+                calls = []
+                def __init__(self, path, **options):
+                    self.options = options
+                def detect(self, path, requested):
+                    self.calls.append(self.options)
+                    return SubjectEvidence(digest, model_digest, (20, 10), (pose,),
+                                           (stream.getvalue(),) if self.options["segmentation"] else ())
+            store = EvidenceStore(root)
+            a, detection = store.pose(photo, source, model, True, Event(), lambda _: None, factory=Detector)
+            b, _ = store.pose(photo, source, model, True, Event(), lambda _: None, factory=Detector)
+            self.assertEqual(a["pose"]["cache"], "miss")
+            self.assertEqual(b["pose"]["cache"], "hit")
+            self.assertEqual(len(Detector.calls), 1)
+            support = store.support_mask(a, detection, Event())
+            self.assertEqual(support["candidate"], 0)
+            self.assertIn("unverified", support["association"])
+            c, _ = store.pose(photo, source, model, False, Event(), lambda _: None, factory=Detector)
+            self.assertEqual(c["pose"]["cache"], "miss")
+            self.assertFalse(Detector.calls[-1]["segmentation"])
+            multiple = SubjectEvidence(digest, model_digest, (20, 10), (pose, other))
+            selection = associate_target_pose(multiple, {"subject_xyxy": [0, 0, 10, 10]})
+            self.assertEqual(selection["candidate"], 0)
+            self.assertEqual(store.support_mask(a, multiple, Event())["status"], "unassociated")
+            ambiguous = associate_target_pose(multiple, {"subject_xyxy": [0, 0, 20, 10]})
+            self.assertEqual(ambiguous["status"], "unassociated")
