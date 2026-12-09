@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$WithHistoricalAssets, [switch]$PoseOnly)
+param([switch]$WithHistoricalAssets)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $local = Join-Path $PSScriptRoot 'local-data'
@@ -31,11 +31,9 @@ try {
     $env:OPENBLAS_NUM_THREADS = '1'
     $env:OMP_NUM_THREADS = '1'
     $runtime = Join-Path $local 'm7-runtime'
-    if ($WithHistoricalAssets -and $PoseOnly) { throw "Choose one asset scope." }
     if ($WithHistoricalAssets) {
         & $python tools/provision_m7_assets.py $runtime
     } else {
-        # URP uses bundled AGE references and the photo runtime only.
         & $python tools/provision_m7_assets.py $runtime --pose-only
     }
     Confirm-Exit 'Runtime asset provisioning'

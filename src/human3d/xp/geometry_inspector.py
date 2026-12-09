@@ -351,16 +351,14 @@ def compare_native(before, after, faces, arrays, cancel):
 
 def is_native(result):
     info, d = result.metadata, result.metadata.get("diagnostics", {})
-    return info.get("stage") == "Raw HighPoly" or (d.get("pipeline") == "URP" and
-        info.get("stage") in ("URP Native Geometry","URP Unified Geometry","URP Native Fusion (before regional assembly)")
-        and d.get("native_connectivity_preserved",True)) or (
+    return info.get("stage") == "Raw HighPoly" or (
         d.get("surface_application_method") in ("blender_shrinkwrap","anatomical_guidance") and d.get("processing_stage") in
         ("Final SuperMesh", "AGE volumetric field surface", "Native mesh before surface application", "Native mesh after surface application",
          "Native mesh after transition reconciliation", "Native surface after Shrinkwrap (before transitions)"))
 
 
 def local_native_ids(result):
-    name=next((key for key in result.metadata["artifacts"] if key in ("native-vertex-proposal.npz","native-vertex-provenance-urp.npz")
+    name=next((key for key in result.metadata["artifacts"] if key=="native-vertex-proposal.npz"
                or key.startswith("age-observation-")),None)
     if name is None:
         return None
@@ -372,7 +370,7 @@ def raw_ancestor(result, lookup):
     seen = set()
     while result is not None and result.id not in seen:
         seen.add(result.id)
-        if result.metadata.get("stage") in ("Raw HighPoly","URP Native Geometry"):
+        if result.metadata.get("stage") == "Raw HighPoly":
             return result.id
         d = result.metadata.get("diagnostics", {})
         result = lookup.get(d.get("reference_result") or result.metadata.get("parent"))
@@ -555,8 +553,6 @@ def inspect_artifact(result, reference, results, cancel, progress=lambda _: None
                                  "volumetric_displacement","residual_displacement"):
                         if name in data and len(data[name]) == len(vertices):
                             arrays[name] = data[name]
-                    if "final_face_kind" in data and len(data["final_face_kind"]) == len(faces):
-                        arrays["geometry_provenance"] = data["final_face_kind"]
                     if "final_face_source" in data and len(data["final_face_source"]) == len(faces):
                         arrays["observation_owner"] = data["final_face_source"]
                     elif "vertex_source" in arrays:

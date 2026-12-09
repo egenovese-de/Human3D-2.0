@@ -29,6 +29,3 @@ Choose a new sibling folder name if `Human3D-M7` already exists. For a revision-
 | Target pose unavailable | Inspect or export the canonical body and try a target with visible torso and joints. |
 
 Physical workstation qualification requires the Project Lead to run setup, generate with one and several locally authorized real photos, cancel and retry, reopen the project, and import the posed export into Blender. Capture stage timings and any errors through Export Evidence.
-
-
-On the URP development branch, ordinary setup provisions MediaPipe. The AGE structural atlas is bundled in the source; URP does not need the legacy anatomical template assets. Historical assets remain opt-in with `-WithHistoricalAssets`.
