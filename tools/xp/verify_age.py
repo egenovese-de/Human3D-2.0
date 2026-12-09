@@ -124,7 +124,14 @@ def run(output):
     assert provider.calls==1
     report["raw_provider_calls"]=provider.calls
     report["age_replay"]=replay(session.store.directory,age_result.id,output/"shared-evidence-ablation",cancel,
-                               intersections=True,progress=lambda _:None)["cases"]
+                               intersections=True,progress=lambda _:None,compare_structural=True)["cases"]
+    # The structural-only ablation uses the exact same saved raw and
+    # photographic evidence as the desktop method, including chart pixels.
+    ablation=output/"shared-evidence-ablation"/"without-structural-reference"/"provenance.npz"
+    with np.load(ablation,allow_pickle=False) as data, mapped_mesh(raw) as (rv,rf):
+        control=rv+data["applied_displacement"]
+        report["age_replay"]["without-structural-reference"]["observed_chart_agreement"]=compare_chart(
+            control,rf,chart,config.resolution,cancel,highpoly.directory/"postxp-cache")
     # Independent connected asymmetric torso with known directional observations.
     v,f,j,labels,entries=torso_fixture()
     state=scaffold(v,f,j,labels,cancel)
@@ -152,11 +159,18 @@ def run(output):
                             difference_from_full_rms=rms(legacy-base),
                             transverse_displacement_rms=rms((legacy-v)[:,:2]))
     torso["full"]["self_intersections"]=measure(base,f,cancel,intersections=True)["self_intersections"]
-    from human3d.xp.age_profiles import atlas_reference_mesh
-    for kind in ("structural","soft tissue"):
-        ref=atlas_reference_mesh(state[0],j,kind)
+    from dataclasses import replace
+    no_reference=[replace(s,reference_parts=()) for s in state[0]]
+    (nr,nrdata,nrstats),duration,peak=measured(lambda:solve(v,f,no_reference,*state[1:],entries,cancel))
+    write_obj(folder/"without-structural-reference.obj",nr,f)
+    torso["without-structural-reference"]=dict(**nrstats,**measure(nr,f,cancel,intersections=True),
+                        elapsed_seconds=duration,sampled_peak_process_tree_bytes=peak,
+                        difference_from_full_rms=rms(nr-base),transverse_displacement_rms=rms((nr-v)[:,:2]))
+    from human3d.xp.age_structural import structural_mesh
+    for kind,part_kind in (("structural","bone"),("soft tissue","muscle")):
+        ref=structural_mesh(state[0],part_kind)
         if ref is not None:
-            (av,af),owners=ref
+            (av,af),owners,_=ref
             write_obj(folder/("atlas-"+kind.replace(" ","-")+".obj"),av,af,
                       attribution="BodyParts3D, Copyright (c) The Database Center for Life Science; "
                       "CC BY-SA 2.1 Japan; clustered and subject-relative reference proxy. "

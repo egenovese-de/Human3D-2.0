@@ -690,6 +690,7 @@ class SuperMeshDesktopTests(unittest.TestCase):
                 details=result.metadata["diagnostics"]
                 self.assertEqual(details["surface_application_method"],ANATOMICAL_GUIDANCE)
                 self.assertTrue(details["age_statistics"]["adaptive_profiles"])
+                self.assertGreater(details["age_statistics"]["articulated_reference_parts"],0)
                 self.assertGreater(details["age_statistics"]["observed_vertices"],0)
                 self.assertTrue(window.actions["Export 3D"].isEnabled())
                 lookup={r.id:r for r in window.highpoly_service.results()}
@@ -698,7 +699,8 @@ class SuperMeshDesktopTests(unittest.TestCase):
                 self.assertFalse(np.array_equal(np.load(result.file("vertices.npy")),np.load(raw.file("vertices.npy"))))
                 stages={window.artifact_stage.itemText(i) for i in range(window.artifact_stage.count())}
                 self.assertTrue({"AGE initial anatomical scaffold","AGE adapted anatomical scaffold",
-                                 "AGE volumetric field surface","Final SuperMesh"}.issubset(stages))
+                                 "AGE volumetric field surface","AGE initial structural atlas reference",
+                                 "AGE adapted structural atlas reference","Final SuperMesh"}.issubset(stages))
                 for label in ("AGE initial anatomical scaffold","AGE adapted anatomical scaffold","AGE volumetric field surface"):
                     window.artifact_stage.setCurrentText(label)
                     self.app.processEvents()

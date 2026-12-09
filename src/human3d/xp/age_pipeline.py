@@ -5,6 +5,7 @@ import numpy as np
 from scipy import ndimage
 
 from .age import REVISION, Observation, scaffold, solve, cage_mesh, FEATURE_NAMES, FEATURES, attachments
+from .age_structural import reference_arrays, structural_mesh
 from .age_profiles import (profile_arrays, atlas_reference_mesh, ATLAS_NOTE, SOURCE_REVISION,
                            STRUCTURAL_IDS,TISSUE_IDS)
 from .age_atlas_data import ATLAS
@@ -112,7 +113,7 @@ class AGEAttempt:
                             mobility=np.array([s.mobility for s in self.structures]),
                             anatomical_group=self.group,attachments=np.asarray(attachments(self.structures),dtype=np.int32).reshape(-1,2),
                             feature_names=np.array(FEATURE_NAMES),landmarks=joints,
-                            **profile_arrays(self.structures))
+                            **profile_arrays(self.structures),**reference_arrays(self.structures))
         self.initial=attempt.publish("postXP AGE · Initial anatomical scaffold",cage_mesh(self.structures),
                                      self.metadata(visualization_only=True),raw.id,[data],
                                      processing_stage="AGE initial anatomical scaffold")
@@ -121,21 +122,22 @@ class AGEAttempt:
 
     def publish_atlas(self,coefficients=None):
         stage="Initial" if coefficients is None else "Adapted"
-        for kind,ids in (("structural",STRUCTURAL_IDS),("soft tissue",TISSUE_IDS)):
+        for kind,part_kind in (("structural","bone"),("soft tissue","muscle")):
             check_cancel(self.cancel)
-            reference=atlas_reference_mesh(self.structures,self.joints,kind,coefficients,FEATURES)
+            reference=structural_mesh(self.structures,part_kind,coefficients,FEATURES)
             if reference is None:
                 continue
-            geometry,owners=reference
+            geometry,owners,parts=reference
+            ids=[p.id for p in parts]
             path=self.folder/f"age-atlas-{kind.replace(' ','-')}-{stage.lower()}.npz"
             np.savez_compressed(path,face_fma_id=owners,source_ids=np.array(ids),
-                                source_blob_sha=np.array([ATLAS[id]["sha"] for id in ids]),
-                                source_triangles=np.array([ATLAS[id]["source_triangles"] for id in ids]),
+                                source_blob_sha=np.array([p.source_blob for p in parts]),
+                                source_triangles=np.array([p.source_triangles for p in parts]),
                                 source_revision=np.asarray(SOURCE_REVISION))
             artifact=self.attempt.publish(f"postXP AGE · {stage} {kind} atlas reference",geometry,
                                          self.metadata(visualization_only=True,reference_only=True,
                                                        atlas_reference_kind=kind,atlas_reference_stage=stage,
-                                                       atlas_source_ids=list(ids)),
+                                                       atlas_source_ids=ids),
                                          self.initial.id,[path],
                                          processing_stage=f"AGE {stage.lower()} {kind} atlas reference")
             self.attempt.regional.append(artifact.id)
@@ -148,6 +150,8 @@ class AGEAttempt:
                     anatomical_structures=[s.name for s in self.structures],
                     scaffold_note="Shared asymmetric subject-derived cross-sections. "+ATLAS_NOTE,
                     anatomical_atlas_revision=SOURCE_REVISION,
+                    anatomical_atlas_parts=sum(len(s.reference_parts) for s in self.structures),
+                    structural_reference_note="Inferred bone and muscle proxies posed by subject landmarks; not measured internal anatomy.",
                     anatomical_atlas_license="CC-BY-SA-2.1-JP",
                     anatomical_atlas_attribution="BodyParts3D, © The Database Center for Life Science",
                     **kwargs)

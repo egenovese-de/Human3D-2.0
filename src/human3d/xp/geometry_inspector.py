@@ -17,7 +17,7 @@ from .highpoly_mesh import BLOCK, mapped_mesh
 from .highpoly_photo import project, rasterize
 from .service import verified
 
-REVISION = "geometry-inspector-v1"
+REVISION = "geometry-inspector-v2-age-structural"
 EVENTS = ("invalid_faces", "degenerate", "duplicate", "boundary", "nonmanifold", "winding")
 CONTACT_CODES = {"crossing": 1, "coplanar_overlap": 2, "touching": 3}
 
@@ -550,7 +550,8 @@ def inspect_artifact(result, reference, results, cancel, progress=lambda _: None
                     for name in ("vertex_source", "vertex_kind", "direct_observation_owner", "transition_owner",
                                  "proposed_displacement", "applied_displacement", "application_weights",
                                  "anatomical_group", "observation_weight", "anatomical_displacement_components",
-                                 "volumetric_displacement","residual_displacement"):
+                                 "volumetric_displacement","residual_displacement",
+                                 "anatomical_bone_support","anatomical_muscle_support"):
                         if name in data and len(data[name]) == len(vertices):
                             arrays[name] = data[name]
                     if "final_face_source" in data and len(data["final_face_source"]) == len(faces):
@@ -570,6 +571,12 @@ def inspect_artifact(result, reference, results, cancel, progress=lambda _: None
                         valid=~structure["invalid_faces"]
                         kind[valid]=arrays["vertex_kind"][faces[valid]].max(axis=1)
                         arrays["geometry_provenance"]=kind
+                    for support in ("anatomical_bone_support","anatomical_muscle_support"):
+                        if support in arrays:
+                            valid=~structure["invalid_faces"]
+                            values=np.full(len(faces),np.nan)
+                            values[valid]=arrays[support][faces[valid]].mean(axis=1)
+                            arrays["face_"+support]=values
                     if "anatomical_displacement_components" in arrays:
                         valid=~structure["invalid_faces"]
                         for axis,name in enumerate(("longitudinal","radial","tangential")):

@@ -12,6 +12,7 @@ on:
       - 'tools/xp/verify_age.py'
       - 'tests/test_age.py'
       - 'tests/test_age_solver.py'
+      - 'tests/test_age_structural.py'
       - 'tools/xp/benchmark_age_solver.py'
   workflow_dispatch:
 permissions:

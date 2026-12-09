@@ -34,6 +34,8 @@ MODES = {
     "Camera ray depth difference": ("face_ray_distance", "numeric"),
     "Observation ownership": ("observation_owner", "category"),
     "Anatomical domain (AGE)": ("anatomical_domain", "category"),
+    "Inferred bone support (AGE)": ("face_anatomical_bone_support", "numeric"),
+    "Inferred muscular support (AGE)": ("face_anatomical_muscle_support", "numeric"),
     "AGE longitudinal displacement": ("age_longitudinal", "numeric"),
     "AGE radial displacement": ("age_radial", "numeric"),
     "AGE tangential displacement": ("age_tangential", "numeric"),

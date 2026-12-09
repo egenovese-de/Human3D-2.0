@@ -5,6 +5,8 @@ reference anatomy, not measured skeleton or tissue boundaries. Subject geometry
 determines envelope dimensions. No template replacement or quality gate.
 """
 from dataclasses import dataclass, replace
+from threading import Event
+from .age_structural import ReferencePart, mapped_reference, support_scores
 import numpy as np
 from scipy import sparse
 from scipy.sparse.csgraph import dijkstra
@@ -18,7 +20,8 @@ from .highpoly_mesh import BLOCK
 from .postxp_views import REGIONS, segments
 
 LEGACY_REVISION = "age-anatomical-field-v2"
-REVISION = "age-structural-profile-v3"
+PROFILE_REVISION = "age-structural-profile-v3"
+REVISION = "age-articulated-reference-v3.1"
 TORSO = ("thorax", "abdomen", "pelvis")
 # Relational anatomy: attachments, not prescribed shape or displacement.
 RELATIONS = (("skull","neck"),("neck","thorax"),("thorax","abdomen"),("abdomen","pelvis")) + tuple(
@@ -79,6 +82,7 @@ class Structure:
     mobility: float
     profile: Profile | None = None
     profile_mode: bool = False
+    reference_parts: tuple[ReferencePart,...] = ()
 
     def coordinates(self, points):
         return ((points-self.origin) @ self.axes.T) / self.scales
@@ -145,7 +149,7 @@ def graph_matrix(edges,length,n):
     return sparse.coo_matrix((np.tile(length,2),(np.r_[a,b],np.r_[b,a])),shape=(n,n)).tocsr()
 
 
-def scaffold(vertices,faces,joints,face_labels,cancel,*,adaptive=True):
+def scaffold(vertices,faces,joints,face_labels,cancel,*,adaptive=True,structural=True):
     """Infer pose axes from landmark segments and native cross-section support.
 
     Unlabelled surface samples inherit a reachable labelled anatomical domain
@@ -254,6 +258,8 @@ def scaffold(vertices,faces,joints,face_labels,cancel,*,adaptive=True):
         structures.append(Structure(name,origin,axes,scales,start,end,inferred,mobility))
     if adaptive:
         structures=build_profiles(structures,points,group,joints,floor,cancel)
+        if structural:
+            structures=mapped_reference(structures,joints,cancel)
     return structures,group,edges,lengths,graph
 
 
@@ -364,7 +370,7 @@ def normal_edges(edges,normals,mass):
     return chosen,n,w
 
 
-def anatomical_edge_weights(points,edges,lengths,structures,group,relations):
+def anatomical_edge_weights(points,edges,lengths,structures,group,relations,*,support=None,cancel=None):
     """Native metric and directional tissue weights, independent of photo visibility.
 
     Mobility encourages propagation in soft tissue; inverse mobility expresses
@@ -384,6 +390,11 @@ def anatomical_edge_weights(points,edges,lengths,structures,group,relations):
             for start in range(0,len(ids),BLOCK):
                 selected=ids[start:start+BLOCK]
                 per_vertex[selected]=s.local_mobility(points[selected])
+        if any(s.reference_parts for s in structures):
+            bone,tissue=support if support is not None else support_scores(points,group,structures,cancel or Event())
+            # Soft structural inference; not a hard anatomical constraint or
+            # measured material property. The full displacement remains free.
+            per_vertex*= (1+.25*tissue)/(1+.25*bone)
         local_mobility=(per_vertex[i]+per_vertex[j])/2
     else:
         local_mobility=(mobility[group[i]]+mobility[group[j]])/2
@@ -675,7 +686,8 @@ def solve(vertices,faces,structures,group,edges,lengths,graph,entries,cancel,pro
     B=design(points,structures,influence,cancel)
     mass,delta,normals,owner,precision,force=observations(len(points),entries)
     progress("AGE: fitting volumetric anatomical field")
-    weights=anatomical_edge_weights(points,edges,lengths,structures,group,relations)
+    bone,tissue=support_scores(points,group,structures,cancel)
+    weights=anatomical_edge_weights(points,edges,lengths,structures,group,relations,support=(bone,tissue),cancel=cancel)
     coefficients,base=fit_field(points,B,structures,mass,delta,normals,edges,precision,force,cancel,
                                 normal_term=normal_term,relations=relations,strain=weights[1],group=group)
     del B
@@ -720,7 +732,10 @@ def solve(vertices,faces,structures,group,edges,lengths,graph,entries,cancel,pro
                 source_regions=np.array([e.region for e in entries]))
     if any(s.profile_mode for s in structures):
         arrays.update(profile_arrays(structures))
-        stats.update(anatomical_reference_source="BodyParts3D 3.0",anatomical_reference_revision=SOURCE_REVISION,
+        arrays.update(anatomical_bone_support=bone,anatomical_muscle_support=tissue)
+        stats.update(articulated_reference_parts=sum(len(s.reference_parts) for s in structures),
+                     mean_bone_support=float(bone.mean()),mean_muscle_support=float(tissue.mean()),
+                     anatomical_reference_source="BodyParts3D 3.0",anatomical_reference_revision=SOURCE_REVISION,
                      adaptive_profiles=True,profile_support=[
                          dict(name=s.name,vertices=int((group==k).sum()),
                               angular_sample_fraction=float((s.profile.support>0).mean()) if s.profile is not None else 0.,
