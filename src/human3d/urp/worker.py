@@ -139,7 +139,8 @@ def reconstruct(assets, output, effective):
             reserved = torch.cuda.memory_reserved(0) / mib
             try:
                 utilization = f"{torch.cuda.utilization(0)}%"
-            except (AttributeError, RuntimeError, ImportError, OSError):
+            except Exception:
+                # NVML is optional telemetry, not a reconstruction dependency.
                 utilization = "unavailable"
             status(f"CUDA · GPU {utilization} · PyTorch allocated {allocated:.0f} MiB · reserved {reserved:.0f} MiB · query batch {batch}")
 
