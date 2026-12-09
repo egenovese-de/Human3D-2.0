@@ -13,8 +13,8 @@
 | URP2-02 | Acquire native normals without repeated inference | ACTUAL CPU MODEL PASS |
 | URP3-01 | Coherent camera and articulated registration | IMPLEMENTED; DIRECT MULTIVIEW TRANSFER PENDING |
 | URP3-02 | Visibility, correspondence and controlled registration tests | CONTROLLED PASS |
-| URP4-01 | Evaluate and select independent anatomical prior | IMPLEMENTED; MAKEHUMAN |
-| URP4-02 | Fit prior and demonstrate constructive contribution | CONTROLLED PASS; ACTUAL PRIOR FIT PENDING |
+| URP4-01 | Evaluate and select anatomical reference | SUPERSEDED BY URP-R-01 |
+| URP4-02 | Demonstrate constructive anatomical contribution | SUPERSEDED BY URP-R-02 |
 | URP5-01 | Minimal unified objective and controlled baseline | CONTROLLED PASS |
 | URP5-02 | Photographic and anatomical objective ablations | CONTROLLED PASS |
 | URP5-03 | Regional morphology and surface detail | IMPLEMENTED; CONTROLLED PASS |
@@ -25,7 +25,7 @@
 | URP7-03 | Actual GPU qualification | BLOCKED: NO GPU RUNNER |
 
 | URP-P0-01 | Correct anatomical surface attribution and complete bone mapping | IMPLEMENTED |
-| URP-P0-04 | Extend saturated independent prior morph fitting within verified range | IMPLEMENTED |
+| URP-P0-04 | Extend generic prior morph fitting | REMOVED |
 | URP-P0-02 | Publish independently posed anatomical prior for viewport inspection | IMPLEMENTED |
 | URP-P0-03 | Normalize geometry objective by area and physical length | IMPLEMENTED |
 | URP-P1-01 | Recompute correspondence and visibility in outer reconstruction iterations | IMPLEMENTED |
@@ -33,4 +33,10 @@
 | URP-P1-03 | Introduce independent radial anatomical shape constraints | IMPLEMENTED |
 | URP-P2-01 | Display complete run duration and manifest diagnostics | IMPLEMENTED |
 | URP-P2-02 | Qualify controlled and real-photo regressions | 213 CONTROLLED TESTS PASS; ACTUAL CPU PARTIAL; FINAL CI AND REAL PHOTO PENDING |
-| URP-P2-03 | Provision minimal verified anatomical assets in ordinary URP installation | IMPLEMENTED |
+| URP-P2-03 | Provision legacy anatomical template for URP | REMOVED |
+
+| URP-R-01 | Remove generic skin fitting and its operational assets | IMPLEMENTED |
+| URP-R-02 | Reuse AGE scaffold, directional profiles and 13 atlas parts | IMPLEMENTED |
+| URP-R-03 | Evidence-supported local correction with immutable protected native geometry | IMPLEMENTED |
+| URP-R-04 | Publish separate structural and muscle reference artifacts with attribution | IMPLEMENTED |
+| URP-R-05 | Qualify no-template execution and real-photo quality | AUTOMATED TESTS ADDED; CI AND EMPIRICAL QUALIFICATION PENDING |

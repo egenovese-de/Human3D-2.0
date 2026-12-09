@@ -1,42 +1,20 @@
-# Unified Reconstruction Pipeline — experimental architecture
+# Unified Reconstruction Pipeline — current architecture
+Reference: pre-URP 291fa44ec55d1154668bfc40969d78bba3645da1. Development branch development/urp. Previous URP revisions remain in Git and their results remain readable.
 
-Reference: 291fa44ec55d1154668bfc40969d78bba3645da1.
-Branch: development/urp. XP, postXP, AGE and legacy result stores retain their existing paths.
+## URP-AGE-structural-local-v1
 
-## Sequence
+The previous P0-P2 revision used a population skin prior and degraded the user's real-photo result. It is superseded. No MakeHuman asset, morph fitting, generic rig or generic skin attraction is allowed in the URP execution path. Existing legacy engines remain unchanged. The native PIFuHD cache identity is unchanged.
 
-1. ReconstructionContext — identity, device, units, cancellation and run.
-2. PhotographicEvidence — source-frame observations, confidence, masks, contours, negative space and model correlation. MediaPipe supporting masks reuse pose inference; target mask comes from the native worker.
-3. NativeGeometry — existing PIFuHD raw-only adapter with repair/anatomy/refine disabled. Persist native mesh and both model normal predictions; no repeated model encoding for normals.
-4. RegisteredEvidence — exact native crop projection, front/back depth visibility, provisional learned-pose camera registration.
-5. AnatomicalRepresentation — independently sourced MakeHuman neutral surface, rig and native morph basis. Fit common canonical shape and articulated cameras to photographic observations. Resolve common depth translation from supported native torso intervals; this gauge is not independently measured.
-6. UnifiedEvidenceModel — numerical contour, confidence-weighted anatomical point/normal correspondences, visibility and front-normal observations. Opposing or ambiguous region matches contribute less. Supporting photos adapt the canonical prior; direct articulated surface transfer remains unqualified and disabled.
-7. ReconstructedGeometry — one linearized quadratic displacement objective with native anchor, photographic XY contour, anatomical normal-plane, graph displacement continuity and visible normal tangent constraints. Solve global translation/scale, regional skin basis and full vertex degrees of freedom. Default weights 0.25/1/0.2/0.8/0.35 respectively; relative residual tolerance 1e-6. Preserve finite nonconverged results with a warning.
-8. FinalGeometry — remove exact degenerate and duplicate faces and split disconnected vertex fans. No smoothing, arbitrary bridge deletion, hole filling, component pruning or decimation.
-9. Publication — independent native/final results, shared inspector and full-resolution OBJ/USD/USDZ. Persist numerical checkpoint deltas, per-vertex provenance and atomic run manifests. Export region subsets on demand, not mandatory render grids.
+1. Input / compute: verified original photos; CPU/CUDA native inference, dynamic query batching, explicit device telemetry.
+2. Photo observations: cached MediaPipe pose, subject mask, contour and negative space; single-photo ambiguities retained.
+3. Native surface: immutable full-resolution PIFuHD occupancy extraction and both same-inference normal maps.
+4. Registration: observed crop XY, learned relative depth, common torso interval depth gauge and inferred joint containment. Not metric anatomy; direct supporting surface transfer remains unavailable.
+5. AGE structure: reuse age.scaffold, age_profiles.build_profiles, and atlas_reference_mesh. Native face attribution follows supported articulated segments. Shared 19 x 24 asymmetric trunk profiles and actual BodyParts3D vertebral transition levels and pectoral/gluteal windows guide local corrections. The 9 structural and 4 muscle proxies are inspectable independently, not measured internal tissue or outer-skin targets. Profiles are native-derived correlated observations.
+6. Evidence: directly sampled silhouette/normal constraints; profile radial excess only beyond a local variation band and corroborated by contour or weak normal evidence. Muscle attachment windows protect individual variation. No generic point-to-plane skin attraction.
+7. Local surface correction: initial disagreement seeds, fixed physical graph-neighborhood support; protected native vertices have exactly zero displacement. No global translation/scale or regional template fit. Area/length-normalized positive definite objective, original native anchor, optional relinearization (two outer steps default), local face orientation step damping. Unsupported profile sectors do not generate fabricated radial targets. This is conservative correction, not hidden-surface ground truth.
+8. Topology: structural cleanup only; no mandatory decimation, smoothing, arbitrary bridge deletion or template replacement.
+9. Publication: native mesh, AGE scaffold, structural atlas, soft-tissue atlas, final mesh; immutable evidence, timings, active/protected counts, convergence, orientation-step control and provenance. OBJ/USD/USDZ; atlas artifacts retain attribution.
 
-## Representation and device
+## Limits
 
-The controlled two-component experiment favors the explicit solution over approximate implicit and hybrid extraction: comparable silhouette to hybrid without remeshing or vertex inflation, lower candidate-to-reference sampled RMS. This is a fixture-based default, not a proof of human anatomical fidelity. Implicit/hybrid alternatives remain optional qualification paths.
-
-The native worker probes the actual model interpreter, resolves AUTO to CUDA:0 when available, otherwise CPU. Explicit GPU fails without CUDA; execution failures do not silently fall back. The network and queries share the chosen device. Segmentation, field storage, marching cubes and the SciPy unified solver remain CPU. Existing runtime batching and memory telemetry are retained. GPU hardware execution is not yet qualified. Front/back normals share native PIFuHD provenance; only qualified front-coordinate observations are used in the objective, and backside predictions are retained without direct application.
-
-## Assets and limitations
-
-MakeHuman asset manifest: DOCS/manifests/makehuman-v1.3.0.json (CC0-1.0, pinned upstream 1f508f6083b2f823dab15de924b3bde72e08d77c); reuse existing checked neutral/rig/morph data. PIFuHD uses its existing noncommercial CC BY-NC 4.0 asset terms; redistribution/use must respect the upstream licenses and existing runtime provisioning rules. BodyParts3D (CC BY-SA 2.1 JP) is not incorporated into URP. No additional learned body model or gated SMPL-X assets are introduced.
-
-URP is experimental. It does not infer individualized internal anatomy, measured absolute scale/depth or unseen surface detail. Fixed correspondences, orthographic projection and provisional cross-view association remain limitations. Optional unavailable evidence does not impose an anatomical acceptance gate. Cancellation and technical errors retain the immutable native checkpoint and any persisted numerical checkpoints.
-
-
-## Checkpoint: URP-P0-P1-P2-v2 (after first real-photo run)
-
-The real-photo run 0a7050c5 exposed misassigned regional vertices, saturated half-range canonical controls, weak resolution-dependent normal gradients and static correspondences. The revised path preserves the independent native checkpoint and uses:
-- complete pinned rig semantics and soft posed-skin correspondence in absolute geometric distance;
-- URP-only full signed range of existing morph controls, validated canonical body and inspectable prior artifact;
-- area quadrature and physical characteristic lengths for edge continuity/normal residuals;
-- radial section envelopes from the posed anatomical surface and long-bone axes; not measured internal tissue;
-- outer relinearization with refreshed visibility and correspondence, fixed native anchor, first exact linearized step then damped updates, experimental default four outer steps;
-- front/rear raster/channel hypotheses checked against the initial native surface using distinct spatial samples, fixed convention across outer iterations, inferred rear weight at most 0.25; ambiguous evidence remains unavailable;
-- immutable initial and final evidence, total elapsed time, effective weights, region changes, and fixed-initial-observation angular residuals. All evidence is correlated or inferred from photos; no new final-quality gate.
-
-The explicit native-connectivity solver remains the default. GPU reconstruction optimization and direct articulated multiview surface transfer remain outside qualified scope. The previous URP result remains readable.
+The existing BodyParts3D subset is not a complete skeleton or full muscle system. Its historical STL conversion and derived data retain CC BY-SA 2.1 JP; see AGE_V3.md for source provenance. The native model retains its original license and runtime. No new dataset is required. Additional anatomy references require demonstrated regional gaps and separate validation. Neither frontal silhouette, native-normal compatibility nor convergence proves true 3D anatomy. Private photograph fidelity, direct articulated multiview and actual GPU remain unqualified. Finite results remain publishable; numerical constraints preserve unsupported geometry, not an anatomical acceptance gate.

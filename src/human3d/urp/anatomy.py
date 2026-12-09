@@ -7,9 +7,9 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.spatial import cKDTree
 from ..xp.backend import check_cancel
-from ..xp.age import scaffold,cage_mesh,attachments
+from ..xp.age import scaffold,cage_mesh,attachments,Structure
 from ..xp.age_profiles import (profile_arrays,atlas_reference_mesh,ATLAS_NOTE,
-    SOURCE_REVISION,STRUCTURAL_IDS,TISSUE_IDS,ATLAS,ANGLES,TAU)
+    SOURCE_REVISION,STRUCTURAL_IDS,TISSUE_IDS,ANGLES,TAU,read_profile)
 from ..xp.postxp_views import segments,label_points
 from .visibility import sample
 from ..xp.highpoly_photo import project
@@ -304,8 +304,21 @@ class StructuralReference:
             axes=np.asarray([s.axes for s in self.structures]),
             endpoints=np.asarray([[s.start,s.end] for s in self.structures]),
             scales=np.asarray([s.scales for s in self.structures]),
+            inferred=np.asarray([s.inferred for s in self.structures]),
+            mobility=np.asarray([s.mobility for s in self.structures]),
             attachments=np.asarray(attachments(self.structures),dtype=np.int32).reshape(-1,2),
             **profile_arrays(self.structures))
+
+
+    @classmethod
+    def restore(cls,data,metadata):
+        structures=tuple(Structure(str(name),data["origins"][i],data["axes"][i],
+            data["scales"][i],data["endpoints"][i,0],data["endpoints"][i,1],
+            bool(data["inferred"][i]),float(data["mobility"][i]),
+            read_profile(data,i),bool(data["profile_mode"][i]))
+            for i,name in enumerate(data["names"]))
+        return cls(data["vertices"],data["faces"],structures,data["native_groups"],
+                   data["landmarks"],metadata,{})
 
 
 def fit_prior(vertices,faces,registration,target,cancel,progress):
@@ -351,7 +364,7 @@ def fit_prior(vertices,faces,registration,target,cancel,progress):
     return StructuralReference(*geometry,tuple(structures),groups,joints,info,atlas)
 
 
-def profile_constraints(vertices,prior,photo,photo_weight,normals,normal_weight,cancel):
+def profile_constraints(vertices,prior,photo,photo_weight,normals,normal_weight,cancel,*,native_normals=None):
     """Anatomical envelope regularizer only where evidence indicates a defect.
 
     Preserve the local native radius inside a robust tolerance band. Outside
@@ -417,10 +430,20 @@ def profile_constraints(vertices,prior,photo,photo_weight,normals,normal_weight,
             xy_force=np.einsum("ij,ij->i",world[:,:2],photo[sel])
             agreement=np.sign(excess)*xy_force
             evidence=np.clip(photo_weight[sel]*np.maximum(agreement,0)/(height*.0025),0,1)
+            if native_normals is not None:
+                # A profile outlier with a predicted normal that agrees more
+                # with the local anatomical radial direction than with the
+                # existing surface provides weak interior evidence.
+                # This is not a measured radial displacement.
+                predicted=normals[sel]
+                radial_agreement=np.einsum("ij,ij->i",world,predicted)
+                native_agreement=np.einsum("ij,ij->i",native_normals[sel],predicted)
+                corroboration=np.clip((radial_agreement-native_agreement-.1)/.4,0,1)
+                evidence=np.maximum(evidence,.25*normal_weight[sel]*corroboration)
             confidence*=inside*evidence*(1-.5*protection)
             direction[sel]=world
             offset[sel]=excess
             weight[sel]=confidence*(abs(excess)>0)
             supported+=int((weight[sel]>1e-8).sum())
-        summaries[s.name]={"supported_vertices":supported,"source":"observed AGE radial sectors; contour-consistent excess only"}
+        summaries[s.name]={"supported_vertices":supported,"source":"observed AGE radial sectors; contour or weak normal corroboration"}
     return direction,offset,weight,membership,groups,summaries

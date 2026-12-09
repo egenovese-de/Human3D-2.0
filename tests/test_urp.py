@@ -529,3 +529,92 @@ class URPPriorityRegressionTests(unittest.TestCase):
             self.assertGreaterEqual(manifest["reconstruction"]["outer_iterations"],1)
 
 
+
+
+class URPStructuralRecoveryTests(unittest.TestCase):
+    def test_scaffold_and_real_atlas_from_native_geometry_without_template(self):
+        from human3d.urp.anatomy import fit_prior,StructuralReference
+        from human3d.urp.visibility import TargetEvidence
+        from human3d.xp.highpoly_photo import rasterize
+        # Open torso shell with continuously varying subject radii.
+        # Synthetic geometry, actual bundled structural atlas.
+        a=np.arange(48)*2*np.pi/48
+        y=np.linspace(-.48,.5,32)
+        v=np.vstack([np.column_stack((.26*(1+.1*np.cos(5*h))*np.cos(a),
+                       np.full(len(a),h),.18*np.sin(a))) for h in y])
+        f=[]
+        for k in range(len(y)-1):
+            for i in range(len(a)):
+                u=k*len(a)+i;w=k*len(a)+(i+1)%len(a)
+                f.extend(((u,w,w+len(a)),(u,w+len(a),u+len(a))))
+        f=np.asarray(f)
+        joints=np.full((33,3),np.nan)
+        joints[[11,12,23,24]]=[[.22,.39,0],[-.22,.39,0],[.17,-.28,0],[-.17,-.28,0]]
+        pose={"status":"provisional","learned_joints_xyz":[row.tolist() if np.isfinite(row).all() else None for row in joints],
+              "observed_native_xy":[row[:2].tolist() if np.isfinite(row).all() else None for row in joints],
+              "fit":{"correspondence_ids":[11,12,23,24]}}
+        cancel=Event();size=128
+        front=rasterize(v,f,size,cancel)
+        back=-rasterize(v*[1,1,-1],f,size,cancel)
+        mask=np.isfinite(front)
+        target=TargetEvidence(size,mask.astype(float),np.ones_like(mask),mask,front,back,None,
+                              (0,0,size,size),128)
+        prior=fit_prior(v,f,{"target_pose":pose},target,cancel,lambda _:None)
+        self.assertEqual(set(prior.atlas),{"structural","soft tissue"})
+        self.assertEqual(len(np.unique(prior.atlas["structural"][1])),9)
+        self.assertEqual(len(np.unique(prior.atlas["soft tissue"][1])),4)
+        self.assertTrue(all(any(s.name==name and s.profile is not None for s in prior.structures)
+                            for name in ("thorax","abdomen","pelvis")))
+        with TemporaryDirectory() as work:
+            path=Path(work)/"scaffold.npz"
+            prior.persist(path)
+            with np.load(path,allow_pickle=False) as data:
+                restored=StructuralReference.restore(data,prior.metadata)
+            np.testing.assert_array_equal(restored.native_groups,prior.native_groups)
+            for original,replayed in zip(prior.structures,restored.structures):
+                if original.profile:
+                    np.testing.assert_array_equal(original.profile.radii,replayed.profile.radii)
+
+        from human3d.urp.geometry import fuse
+        evidence=fuse(v,f,target,prior,cancel,local=True)
+        self.assertEqual(evidence.metadata["surface_attraction"],"none")
+        self.assertFalse(evidence.anatomy_weight.any())
+        self.assertIsNotNone(evidence.local_active)
+
+    def test_local_solver_preserves_protected_geometry_exactly(self):
+        from human3d.urp.anatomy import REGIONS
+        from human3d.urp.geometry import ObjectiveSettings, UnifiedEvidenceModel, solve
+        v=np.array([[0.,0.,0.],[1,0,0],[0,1,0],[1,1,0]])
+        f=np.array([[0,1,2],[1,3,2]])
+        m=np.zeros((4,len(REGIONS)),np.float32);m[:,-1]=1
+        active=np.array([True,False,False,False])
+        ev=UnifiedEvidenceModel(np.tile([.1,0.],(4,1)),np.ones(4),
+            v,np.zeros_like(v),np.zeros(4),m,np.full(4,len(REGIONS)-1),
+            np.zeros_like(v),np.zeros(4),np.zeros(4,bool),{},local_active=active)
+        r=solve(v,f,ev,ObjectiveSettings(),Event())
+        np.testing.assert_array_equal(r.vertices[~active],v[~active])
+        self.assertGreater(r.vertices[0,0],0)
+        ev.local_active[:]=False
+        r=solve(v,f,ev,ObjectiveSettings(),Event())
+        np.testing.assert_array_equal(r.vertices,v)
+
+    def test_structural_profile_needs_local_evidence(self):
+        from human3d.urp.anatomy import StructuralReference,profile_constraints
+        from human3d.xp.age import Structure
+        from human3d.xp.age_profiles import Profile,STATIONS,ANGLES
+        stations=np.linspace(-.5,.5,STATIONS)
+        profile=Profile(stations,np.zeros((STATIONS,2)),np.full((STATIONS,ANGLES),.2),
+            np.full((STATIONS,ANGLES),20),np.array([-.5,.5]),np.full((4,2),np.nan))
+        structure=Structure("thorax",np.zeros(3),np.eye(3)[[1,0,2]],
+            np.array([.5,.2,.2]),np.array([0,-.5,0]),np.array([0,.5,0]),False,1.,profile,True)
+        v=np.array([[.2,0,0],[.4,0,0],[.2,.4,0]])
+        prior=StructuralReference(v,np.array([[0,1,2]]),(structure,),np.zeros(3,int),
+                                  np.zeros((33,3)),{}, {})
+        photo=np.array([[0.,0.],[-.1,0.],[0.,0.]])
+        zeros=np.zeros(3)
+        _,_,w,*_=profile_constraints(v,prior,photo,zeros,np.zeros_like(v),zeros,Event())
+        self.assertFalse(w.any())
+        direction,offset,w,*_=profile_constraints(v,prior,photo,np.ones(3),np.zeros_like(v),zeros,Event())
+        self.assertGreater(w[1],0)
+        self.assertLess(offset[1],0)
+        self.assertEqual(w[0],0)

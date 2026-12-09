@@ -13,7 +13,7 @@ from time import perf_counter
 import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"src"))
-from human3d.urp.anatomy import AnatomicalRepresentation, REGIONS
+from human3d.urp.anatomy import AnatomicalRepresentation, StructuralReference, REGIONS
 from human3d.urp.geometry import ObjectiveSettings, fuse
 from human3d.urp.experiments import ablations, metrics, load_run
 from human3d.urp.pipeline import URPService, FINAL_STAGE, write_manifest
@@ -173,9 +173,14 @@ def actual(args):
     reconstructed=ReconstructedGeometry(v+checkpoints["final_delta"],f,
         checkpoints["global_delta"],checkpoints["regional_delta"],checkpoints["final_delta"],
         manifest["reconstruction"])
-    # Replay the persisted initial evidence for component ablations. The
-    # full mesh is the actual production result, not a substitute solve.
-    meshes,config=ablations(v,f,ev,ObjectiveSettings(),cancel,progress,full=reconstructed)
+    prior=None
+    if "anatomical-prior.npz" in manifest["run_artifacts"]:
+        independent=load("anatomical-prior.npz")
+        if "native_groups" in independent:
+            prior=StructuralReference.restore(independent,manifest["anatomy"])
+    settings=ObjectiveSettings(**manifest["reconstruction"]["settings"])
+    meshes,config=ablations(v,f,ev,settings,cancel,progress,full=reconstructed,
+                            target=observation,prior=prior)
     report["ablation"]=config
     for name,(points,triangles) in meshes.items():
         report["cases"][name]=metrics(points,triangles,cancel,target=observation)

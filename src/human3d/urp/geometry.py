@@ -76,9 +76,10 @@ def fuse(vertices, faces, target, prior, cancel, *, calibration=None, local=Fals
     volume_n=volume_d=volume_w=None
     volume_summary={}
     structural=isinstance(prior,StructuralReference)
+    vn=vertex_normals(vertices,faces) if local or structural else None
     if structural:
         volume_n,volume_d,volume_w,membership,groups,volume_summary=profile_constraints(
-            vertices,prior,photo,photo_weight,normals,normal_weight,cancel)
+            vertices,prior,photo,photo_weight,normals,normal_weight,cancel,native_normals=vn)
         # No point-to-plane attraction to a generic or scaffold skin.
         points=np.asarray(vertices,dtype=float).copy()
         directions=np.zeros_like(points)
@@ -107,7 +108,6 @@ def fuse(vertices, faces, target, prior, cancel, *, calibration=None, local=Fals
         pixel=2/target.size
         magnitude=np.linalg.norm(photo,axis=1)
         photo_weight=photo_weight*np.clip((magnitude-pixel)/(2*pixel),0,1)
-        vn=vertex_normals(vertices,faces)
         angle=np.einsum("ij,ij->i",vn,normals)
         # Predictions are correlated with native geometry. Avoid rewriting
         # already consistent detail. Posterior normals stay low-confidence.
@@ -115,13 +115,20 @@ def fuse(vertices, faces, target, prior, cancel, *, calibration=None, local=Fals
         active_mask=(photo_weight>.025)|(normal_weight>.15)
         if volume_w is not None:
             active_mask |= volume_w>.025
-        # Respect topological neighborhoods, including narrow inter-limb gaps.
-        # Two rings provide a local transition; no global rigid body motion.
-        edges=unique_edges(faces)
-        for _ in range(2):
+        # A fixed physical geodesic neighborhood is independent of mesh
+        # density and cannot jump across inter-limb gaps.
+        from scipy.sparse.csgraph import dijkstra
+        from ..xp.age import graph_edges,graph_matrix
+        if active_mask.any() and not active_mask.all():
+            edges=graph_edges(faces,len(vertices))
+            length=np.maximum(np.linalg.norm(vertices[edges[:,1]]-vertices[edges[:,0]],axis=1),1e-12)
+            graph=graph_matrix(edges,length,len(vertices))
+            height=max(float(np.ptp(vertices,axis=0).max()),1e-8)
             check_cancel(cancel)
-            near=active_mask[edges].any(1)
-            active_mask[edges[near].ravel()]=True
+            distance=dijkstra(graph,directed=False,indices=np.flatnonzero(active_mask),
+                              min_only=True,limit=.006*height)
+            active_mask=np.isfinite(distance)
+            check_cancel(cancel)
         # Explicitly zero unsupported forces.
         photo_weight*=active_mask
         normal_weight*=active_mask
@@ -286,14 +293,16 @@ def solve(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,ancho
     zero=np.zeros((n,3))
     center=op.vertices.mean(0)
     centered=op.vertices-center
-    progress("URP unified objective · global structure")
+    if hierarchy:
+        progress("URP unified objective · global structure")
     def expand(c):
         return c[:3]+c[3]*centered
     def restrict(d):
         return np.r_[d.sum(0),np.sum(centered*d)]
     global_delta=reduced_solve(op,zero,expand,restrict,4) if hierarchy else zero.copy()
     check_cancel(cancel)
-    progress("URP unified objective · anatomical regional morphology")
+    if hierarchy:
+        progress("URP unified objective · anatomical regional morphology")
     membership=np.array(evidence.membership[:,:-1],dtype=np.float64,copy=True)
     membership*=np.sqrt(np.clip(evidence.anatomy_weight,0,1))[:,None]
     active=np.flatnonzero(np.any(membership>0,axis=0))
@@ -303,7 +312,8 @@ def solve(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,ancho
         regional=reduced_solve(op,global_delta,lambda c:basis@c.reshape(-1,3),
             lambda d:(basis.T@d).ravel(),3*len(active))
     check_cancel(cancel)
-    progress("URP unified objective · full-resolution surface detail")
+    progress("URP local correction · protected native surface" if local else
+             "URP unified objective · full-resolution surface detail")
     # Exact Dirichlet constraints on protected native vertices. The reduced
     # matrix is still SPD and carries boundary continuity in the same graph.
     free=np.flatnonzero(np.repeat(evidence.local_active,3)) if local else None
@@ -401,10 +411,12 @@ def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,p
         if local:
             # Protect original geometry and constrain local face flips.
             from ..xp.highpoly_mesh import stable_step
-            proposed=current+update
-            candidate, step_report=stable_step(current,faces,proposed,cancel,4)
+            previous=current
+            proposed=previous+update
+            candidate, step_report=stable_step(previous,faces,proposed,cancel,4)
             current=candidate
-            update=current-(proposed-update)
+            current[~initial_active]=anchor[~initial_active]
+            update=current-previous
         else:
             current=current+update
         rms=float(np.sqrt(np.mean(np.sum(update**2,axis=1))))
@@ -414,6 +426,8 @@ def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,p
                 "rms_update":rms,"energies_before":step.diagnostics["energies"]["native"],
                 "energies_linear_optimum":step.diagnostics["energies"]["detail"],
                 "evidence":current_evidence.metadata}
+        if local:
+            record["local_step_control"]=step_report
         history.append(record)
         if rms<=height*settings.outer_tolerance_fraction:
             break
@@ -467,7 +481,8 @@ def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,p
     diagnostics["surface_displacement_percentiles"]={str(k):float(x) for k,x in zip(
         (50,90,95,99,100),np.percentile(np.linalg.norm(delta,axis=1),(50,90,95,99,100)))}
     diagnostics["seconds"]=perf_counter()-started
-    diagnostics["interpretation"]="Recomputed correspondence and visibility; convergence is numerical, not measured anatomical accuracy."
+    diagnostics["interpretation"]=("AGE profile-guided local correction with exact protected native vertices; numerical convergence is not anatomical fidelity."
+        if local else "Recomputed correspondence and visibility; convergence is numerical, not measured anatomical accuracy.")
     diagnostics["converged"]=all(h["linear_converged"] for h in history)
     diagnostics["total_rms_displacement"]=float(np.sqrt(np.mean(np.sum(delta**2,axis=1))))
     if local:
