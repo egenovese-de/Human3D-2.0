@@ -313,6 +313,10 @@ class EmpiricalWindow(QMainWindow):
         self.compare_toggle = QCheckBox("Compare Photo")
         self.compare_toggle.toggled.connect(self.toggle_comparison)
         controls.addWidget(self.compare_toggle)
+        self.geometry_inspector = QPushButton("Geometry Inspector")
+        self.geometry_inspector.setEnabled(False)
+        self.geometry_inspector.clicked.connect(self.open_geometry_inspector)
+        controls.addWidget(self.geometry_inspector)
         controls.addStretch()
         inspect.addLayout(controls)
 
@@ -751,6 +755,7 @@ class EmpiricalWindow(QMainWindow):
         xp_selected = self.active_result is not None and self.active_result.metadata["request"]["engine"] == XP
         highpoly_selected = (self.active_result is not None and
                              self.active_result.metadata["request"]["engine"] == HIGHPOLY)
+        self.geometry_inspector.setEnabled(ready and highpoly_selected)
         if xp_selected or highpoly_selected:
             current = True
         elif self.active_result is not None and self.service is not None:
@@ -1332,6 +1337,16 @@ class EmpiricalWindow(QMainWindow):
                     self.update_photo_state(photo_id, record["status"], record.get("message", ""))
         self.refresh_comparison()
         self.update_actions()
+
+    def open_geometry_inspector(self):
+        if self.active_result is None or self.active_result.metadata["request"]["engine"] != HIGHPOLY:
+            return
+        from .xp.geometry_inspector_dialog import GeometryInspectorDialog
+        selection = self.artifact_stage.currentData() if self.artifact_rows else None
+        stage = selection.split(":",1)[1] if selection else None
+        dialog = GeometryInspectorDialog(self, self.active_result, self.highpoly_service.results(),
+                                         selected_stage=stage)
+        dialog.exec()
 
     def show_highpoly_result(self, result):
         info = result.metadata

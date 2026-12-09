@@ -95,6 +95,7 @@ def edit_postxp(parent, settings):
     defaults = {name: getattr(settings, name) for name in SURFACE_PARAMETERS}
     active = names[0]
     widgets = {}
+    baseline = {}
 
     def capture():
         values = {
@@ -112,9 +113,16 @@ def edit_postxp(parent, settings):
 
     def store():
         if active == names[0]:
-            defaults.update(capture())
+            values = capture()
+            defaults.update({key: value for key,value in values.items()
+                             if value != baseline.get(key)})
         elif widgets["override"].isChecked():
-            stored[active] = capture()
+            values = capture()
+            previous = stored.get(active, {})
+            # Visiting a partial override must not freeze inherited controls.
+            # Only retain explicitly stored or actually edited values.
+            stored[active] = {key: previous[key] if key in previous and value == baseline.get(key) else value
+                              for key, value in values.items() if key in previous or value != baseline.get(key)}
         else:
             stored.pop(active, None)
 
@@ -136,6 +144,8 @@ def edit_postxp(parent, settings):
         policy.setCheckState(Qt.CheckState.PartiallyChecked if inherited else
                              Qt.CheckState.Checked if values[CONNECTIVITY] else Qt.CheckState.Unchecked)
         policy.setEnabled(active == names[0] or use_override)
+        baseline.clear()
+        baseline.update(capture())
 
     def change(index):
         nonlocal active

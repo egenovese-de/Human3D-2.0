@@ -60,8 +60,12 @@ def draw_snapshot(state, width, height, scale):
         if wireframe:
             draw.line(corners + [corners[0]], fill="#647685", width=max(1, round(scale)))
         else:
-            shade = shading[index]
-            draw.polygon(corners, fill=(int(177 * shade), int(203 * shade), int(216 * shade)))
+            colors = getattr(state, "diagnostic_colors", None)
+            if colors is not None:
+                draw.polygon(corners, fill=tuple(map(int, colors[index])))
+            else:
+                shade = shading[index]
+                draw.polygon(corners, fill=(int(177 * shade), int(203 * shade), int(216 * shade)))
     return image, perf_counter() - started
 
 
@@ -75,6 +79,7 @@ class HighPolyCanvas(MeshCanvas):
         self.pending = None
         self._geometry = ExitStack()
         self.snapshot = None
+        self.diagnostic_colors = None
         self.request_key = None
         self.shown_key = None
         self.poll = QTimer(self)
@@ -86,11 +91,12 @@ class HighPolyCanvas(MeshCanvas):
         width, height, scale = self.width(), self.height(), self.devicePixelRatioF()
         points = self.vertices[0]
         key = (width, height, scale, self.angle, self.elevation, self.zoom, self.pan.x(), self.pan.y(),
-               self.mode, id(points), id(self.faces))
+               self.mode, id(points), id(self.faces), id(self.diagnostic_colors))
         if self.pending is None and key != self.shown_key and not self._stop.is_set():
             state = SimpleNamespace(
                 points=points, faces=self.faces, angle=self.angle, elevation=self.elevation,
                 zoom=self.zoom, pan=(self.pan.x(), self.pan.y()), mode=self.mode, stop=self._stop,
+                diagnostic_colors=self.diagnostic_colors,
             )
             self.request_key = key
             self.pending = _render_pool.submit(draw_snapshot, state, width, height, scale)
@@ -149,9 +155,16 @@ class HighPolyCanvas(MeshCanvas):
         self._geometry = ownership
         self.vertices = (vertices, vertices)
         self.faces = faces
+        self.diagnostic_colors = None
         self.snapshot = None
         self.request_key = self.shown_key = None
         self._stop = Event()
+        self.update()
+
+    def set_diagnostic_colors(self, colors):
+        if colors is not None and colors.shape != (len(self.faces), 3):
+            raise ValueError("Diagnostic colors must match displayed native face indices.")
+        self.diagnostic_colors = colors
         self.update()
 
     def stop_render(self):
@@ -160,8 +173,10 @@ class HighPolyCanvas(MeshCanvas):
         finally:
             self._geometry.close()
             # No queued snapshot can read the released mappings after the join.
-            self.vertices = (self.bootstrap, self.bootstrap)
+            self.vertices = (np.empty((0,3)), np.empty((0,3)))
+            self.bootstrap = self.vertices[0]
             self.faces = None
+            self.diagnostic_colors = None
             self.snapshot = None
 
     def closeEvent(self, event):

@@ -365,6 +365,25 @@ class SuperMeshDesktopTests(unittest.TestCase):
         self.assertFalse(result.for_region("chest").native_depth_interval_connectivity)
         self.assertTrue(result.for_region("neck").native_depth_interval_connectivity)
 
+    def test_regional_settings_noop_does_not_freeze_inherited_values(self):
+        from human3d.xp.postxp_application import PostXPConfiguration
+        from human3d.xp.postxp_controls import edit_postxp
+        initial = PostXPConfiguration(sources=("S1","S2"), weights=(400.,800.),
+                                     regional={"chest":{"resolution":32}})
+        def dialog(parent,title,reader,build):
+            widget=QWidget()
+            form=QFormLayout(widget)
+            build(form)
+            region=widget.findChild(QComboBox,"postxp-region")
+            region.setCurrentText("chest")
+            region.setCurrentText("Global defaults")
+            return reader()
+        with patch("human3d.xp.postxp_controls.edit_dialog",side_effect=dialog):
+            result=edit_postxp(None,initial)
+        self.assertEqual(result.regional,initial.regional)
+        self.assertEqual(result.sources,initial.sources)
+        self.assertEqual(result.weights,initial.weights)
+
     def test_application_method_switch_reuses_chart_and_preserves_native_connectivity(self):
         with TemporaryDirectory() as work:
             folder = Path(work)

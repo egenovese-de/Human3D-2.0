@@ -144,7 +144,7 @@ class _Attempt:
         existing = self.catalog.find(mesh)
         if (existing is not None and self.catalog.contains(existing)
                 and all(existing.metadata["diagnostics"].get(key) == details.get(key)
-                        for key in ("source_photo_sha256", "region", "native_depth_interval_connectivity"))
+                        for key in ("source_photo_sha256", "region", "native_depth_interval_connectivity", "geometry_frame"))
                 and existing.metadata["diagnostics"].get("surface_application_method") == self.method):
             self.record(existing, details, stage)
             return
@@ -229,7 +229,8 @@ class _Attempt:
                            "translation": transform.offset.tolist(), "landmark_rms": transform.rms,
                            "correspondences": transform.count, "camera": "crop-relative orthographic"})
         if transform is not None:
-            self.debug(INDEPENDENT, points, triangles, details, parent, compact_mesh=False)
+            self.debug(INDEPENDENT, points, triangles, {**details, "geometry_frame": "source camera"}, parent, compact_mesh=False)
+        details["geometry_frame"] = "target camera"
         result = self.publish(f"postXP {self.method_label} · {name} · {LABELS[source]}", (aligned, triangles), details, parent)
         if transform is None:
             self.record(result, details, INDEPENDENT)
