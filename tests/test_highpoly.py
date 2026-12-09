@@ -204,9 +204,8 @@ class HighPolyStartupTests(unittest.TestCase):
                 Image.new("RGB", (64, 64)).save(source)
                 window.ingest([str(source)])
                 self.assertNotIn("Generate 3D", window.actions)
-                from dataclasses import replace
-                self.assertTrue(window.actions["Experimental postXP_MU"].isEnabled())
-                window.start_xp_worker(replace(window.highpoly_service, settings=window.highpoly_configuration()))
+                self.assertTrue(window.actions["Generate HighPoly"].isEnabled())
+                window.actions["Generate HighPoly"].trigger()
                 wait_until(lambda: window.xp_worker is None)
                 self.assertIsNotNone(window.runtime_worker)
                 self.assertEqual(window.active_result.metadata["stage"], RAW)

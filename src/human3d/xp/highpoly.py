@@ -150,16 +150,35 @@ class HighPolyService:
                 return result
         return None
 
-    def publish(self, target, attempt, stage, mesh, details, files, parent, key, started, cancel):
+    def publish(self, target, attempt, stage, mesh, details, files, parent, key, started, cancel, *, reuse=None):
         vertices, faces = mesh
         identity = uuid4().hex
         with TemporaryDirectory(prefix=".publish-", dir=self.results_directory) as work:
             folder = Path(work) / "stage"
             folder.mkdir()
-            np.save(folder / "vertices.npy", vertices)
-            np.save(folder / "faces.npy", faces)
-            points, triangles = preview(vertices, faces)
-            np.savez(folder / "preview.npz", vertices=points, faces=triangles)
+            # Identical immutable geometry can share its existing disk storage while
+            # each publication retains independent source and attempt metadata.
+            names = ("vertices.npy", "faces.npy", "preview.npz")
+            if reuse is not None:
+                try:
+                    for name in names:
+                        source = verified(reuse, name)
+                        try:
+                            os.link(source, folder / name)
+                        except OSError:
+                            shutil.copyfile(source, folder / name)
+                    counts = reuse.metadata["diagnostics"]
+                    preview_vertices, preview_triangles = counts["preview_vertices"], counts["preview_triangles"]
+                except (OSError, ValueError, KeyError):
+                    for name in names:
+                        (folder / name).unlink(missing_ok=True)
+                    reuse = None
+            if reuse is None:
+                np.save(folder / "vertices.npy", vertices)
+                np.save(folder / "faces.npy", faces)
+                points, triangles = preview(vertices, faces)
+                np.savez(folder / "preview.npz", vertices=points, faces=triangles)
+                preview_vertices, preview_triangles = len(points), len(triangles)
             for path in files:
                 check_cancel(cancel)
                 shutil.copyfile(path, folder / path.name)
@@ -176,7 +195,7 @@ class HighPolyService:
                 "stage": stage, "attempt": attempt, "parent": parent,
                 "raw_cache_key": key, "artifacts": artifacts, "settings": asdict(self.settings),
                 "diagnostics": {**details, "vertices": len(vertices), "triangles": len(faces),
-                                "preview_vertices": len(points), "preview_triangles": len(triangles)},
+                                "preview_vertices": preview_vertices, "preview_triangles": preview_triangles},
             }
             write_json(folder / "result.json", metadata)
             sync_directory(folder)

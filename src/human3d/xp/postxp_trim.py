@@ -427,7 +427,8 @@ class Replacement:
     unmatched: int
 
 
-def clip_and_replace(points, faces, camera, patch, chart_camera, chart_faces, eligible, front, behind, cancel):
+def clip_and_replace(points, faces, camera, patch, chart_camera, chart_faces, eligible, front, behind, cancel,
+                     *, artifact=None):
     size = len(front)
     native_xy = project(camera, size)
     chart_xy = np.rint(project(chart_camera, size))
@@ -436,6 +437,12 @@ def clip_and_replace(points, faces, camera, patch, chart_camera, chart_faces, el
     vertices = Vertices(np.concatenate((points, patch)), np.concatenate((native_xy, chart_xy)))
     removed, mixed = cut_faces(vertices, faces, camera, front, behind, eligible, domain, chart_xy[chart_edges], cancel)
     retained, discarded, owners, edited, changed = native_fragments(vertices, faces, removed, mixed, cancel)
+    if artifact is not None:
+        xyz = np.asarray(vertices.xyz)
+        artifact("Retained native geometry", xyz, retained)
+        artifact("Removed native geometry", xyz, discarded)
+        artifact("Clipped native fragments", xyz, retained[changed[owners]])
+        del xyz
     if not len(discarded):
         return None
     cut = native_cut(retained, discarded)
@@ -444,6 +451,8 @@ def clip_and_replace(points, faces, camera, patch, chart_camera, chart_faces, el
     # New seam subdivisions operate on the already clipped boundary edges.
     vertices.splits.clear()
     seam, weld, native_used, chart_used = attach(cut, chart_boundary, vertices, size, cancel)
+    if artifact is not None:
+        artifact("Transition and stitching geometry", np.asarray(vertices.xyz), seam)
     kept, ancestry, seam_split = subdivide(retained, vertices, np.arange(len(retained)), cancel)
     inserted, _, _ = subdivide(added, vertices, np.arange(len(added)), cancel)
     clipped = changed[owners[ancestry]] | seam_split
@@ -462,5 +471,10 @@ def clip_and_replace(points, faces, camera, patch, chart_camera, chart_faces, el
         for a, b in weld.items():
             remap[a] = b
         inserted = remap[inserted]
+    if artifact is not None:
+        xyz = np.asarray(vertices.xyz)
+        artifact("Stitched photographic surface", xyz, inserted)
+        artifact("Clipped and seam-subdivided native fragments", xyz, kept[clipped])
+        del xyz
     return Replacement(np.asarray(vertices.xyz), np.concatenate((kept, inserted, seam)),
                        owners[ancestry], clipped, removed | edited, removed, len(inserted), len(seam), unmatched)

@@ -4,6 +4,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
+from threading import Event
 from uuid import uuid4
 
 import numpy as np
@@ -18,6 +19,7 @@ from .postxp_evidence import cached, normal_evidence
 from .postxp_fusion import observe, pixel_depth_range
 from .postxp_replace import layers, solve_chart
 from .postxp_trim import clip_and_replace
+from .postxp_artifacts import ArtifactCatalog, RAW, INDEPENDENT, REGISTERED, FINAL, FULL, subset
 from .postxp_views import REGIONS, UNASSIGNED, label_points, register, segments, view_evidence, view_identity
 from .service import verified
 
@@ -84,6 +86,7 @@ class _Attempt:
         self.directory = self.highpoly.directory / "postxp-cache"
         self.originals = OriginalStore(self.highpoly.directory)
         self.attempt = uuid4().hex
+        self.catalog = ArtifactCatalog(self.highpoly.directory, self.attempt, self.highpoly.results())
         self.started = perf_counter()
         self.solver_revision = [sha(Path(__file__).with_name(module))
                                 for module in ("postxp.py", "postxp_fusion.py", "postxp_replace.py")]
@@ -105,11 +108,34 @@ class _Attempt:
             self.projected_evidence[key] = view.raster(size)
         return self.projected_evidence[key]
 
-    def publish(self, stage, mesh, details, parent=None, files=()):
+    def record(self, result, details, stage, mesh=None):
+        region = details.get("region", FULL)
+        self.catalog.record(result, details.get("source_photo_sha256", self.target.digest),
+                            details.get("source_photo", self.target.name),
+                            FULL if region == "Target visible surface" else region, stage, mesh)
+
+    def publish(self, stage, mesh, details, parent=None, files=(), *, processing_stage=REGISTERED):
+        details = {**details, "processing_stage": processing_stage}
+        # Persist an already completed surface even if cancellation has just been requested.
+        reuse = self.catalog.find(mesh)
         result = self.highpoly.publish(self.target, self.attempt, stage, mesh, details, files,
-                                       parent, None, self.started, self.cancel)
+                                       parent, None, self.started, Event(),
+                                       **({"reuse": reuse} if reuse is not None else {}))
+        self.record(result, details, processing_stage, mesh)
         self.progress(result)
         return result
+
+    def debug(self, stage, vertices, faces, details, parent, *, compact_mesh=True):
+        if not len(faces):
+            return
+        mesh = subset(vertices, faces) if compact_mesh else (vertices, faces)
+        existing = self.catalog.find(mesh)
+        if existing is not None and self.catalog.contains(existing):
+            self.record(existing, details, stage)
+            return
+        metadata = {**details, "debug_artifact": True}
+        self.publish(f"postXP C · {details['region']} · {stage}", mesh, metadata, parent,
+                     processing_stage=stage)
 
     def normal(self, view, name, job):
         key = view.photo.digest, name
@@ -176,7 +202,11 @@ class _Attempt:
                            "rotation": transform.rotation.tolist(), "scale": transform.scale,
                            "translation": transform.offset.tolist(), "landmark_rms": transform.rms,
                            "correspondences": transform.count, "camera": "crop-relative orthographic"})
+        if transform is not None:
+            self.debug(INDEPENDENT, points, triangles, details, parent, compact_mesh=False)
         result = self.publish(f"postXP C · {name} · {LABELS[source]}", (aligned, triangles), details, parent)
+        if transform is None:
+            self.record(result, details, INDEPENDENT)
         self.regional.append(result.id)
         return points, aligned, triangles, data["field"], data["absolute"], details, result.id
 
@@ -187,12 +217,18 @@ class _Attempt:
         use = placed[triangles].all(axis=1)
         if not use.any():
             return
+        self.debug("Native geometry before trimming", self.vertices, self.faces[candidate], details, artifact)
+        self.debug("Clipped photographic surface", aligned, triangles[use], details, artifact)
+        check_cancel(self.cancel)
         self.progress(f"Clipping and joining native shell · {details['region']} · {details['source_photo']}")
         result = clip_and_replace(self.vertices, self.faces, camera_vertices, aligned, points,
-                                  triangles[use], candidate, front, behind, self.cancel)
+                                  triangles[use], candidate, front, behind, self.cancel,
+                                  artifact=lambda stage, vertices, faces: self.debug(
+                                      stage, vertices, faces, details, artifact))
         if result is None:
             self.warnings[artifact] = "Independent chart retained separately. No corresponding visible shell cut."
             return
+        self.debug("Regional replacement result", result.vertices, result.faces, details, artifact)
         group = len(self.group_info)
         native_ids = self.native_ids[result.affected]
         self.groups[native_ids] = group
@@ -224,14 +260,12 @@ class _Attempt:
                          lambda: dict(zip(("front","behind"), layers(vertices,faces,size,self.cancel))), self.cancel)
         return data["front"],data["behind"]
 
-    def support_registration(self, region, target, support):
-        return register(region, target, support)
-
     def run(self):
         self.highpoly.results_directory.mkdir(exist_ok=True)
         self.progress(f"Resolving Raw HighPoly · {self.target.name}")
         raw = self.highpoly.generate(self.target, self.cancel, self.progress, raw_only=True)
         raw_points, raw_faces = self.highpoly.mesh(raw)
+        self.record(raw, {}, RAW, (raw_points, raw_faces))
         self.vertices,self.faces = raw_points,raw_faces
         self.native_ids = np.arange(len(raw_faces))
         self.face_sources = np.full(len(raw_faces),-1)
@@ -269,8 +303,6 @@ class _Attempt:
                     continue
                 result = self.chart(primary,name,domain,f,b,options,folder,raw.id)
                 if result:
-                    self.apply_chart(result,self.native_ids>=0,f,np.where(np.isfinite(b),b,f),
-                                     self.vertices,"target")
                     if name == "Target visible surface":
                         points, _, triangles, _, _, details, artifact = result
                         cols, rows = np.rint(project(points[triangles].mean(axis=1), n)).astype(int).T
@@ -278,11 +310,13 @@ class _Attempt:
                         for index, region_name in enumerate(REGIONS):
                             selected = triangles[owners == index]
                             if len(selected):
-                                check_cancel(self.cancel)
                                 region = self.publish(f"postXP C · {region_name}", compact(points, selected),
                                                       {**details, "region": region_name, "chart_artifact": artifact},
-                                                      artifact)
+                                                      artifact, processing_stage="Individual anatomical region")
                                 self.regional.append(region.id)
+                    check_cancel(self.cancel)
+                    self.apply_chart(result,self.native_ids>=0,f,np.where(np.isfinite(b),b,f),
+                                     self.vertices,"target")
             for photo in dict.fromkeys(p.digest for p in self.service.supporting if p.digest != self.target.digest):
                 support = next(p for p in self.service.supporting if p.digest == photo)
                 self.progress(f"Acquiring complementary evidence · {support.name}")
@@ -301,7 +335,7 @@ class _Attempt:
                     candidate[retained] = (observation[self.native_ids[retained]] < 2) & (labels[self.native_ids[retained]] == index)
                     if not candidate.any():
                         continue
-                    transform = self.support_registration(name, joints, support_joints)
+                    transform = register(name,joints,support_joints)
                     if transform is None or view.mask is None:
                         continue
                     registered = True
@@ -327,28 +361,25 @@ class _Attempt:
                                          transform.apply(self.vertices),"support")
                 if not registered:
                     self.warnings[support.name] = view.issue or "No observable complementary region with solvable registration."
-            return self.finish(raw, raw_points, raw_faces, primary, joints, labels, observation, folder)
-
-    def finish(self, raw, raw_points, raw_faces, primary, joints, labels, observation, folder):
-        if not self.group_info:
-            stage = "Experimental postXP · SuperMesh (reference only)"
-        elif self.warnings:
-            stage = "Experimental postXP · SuperMesh C (partial)"
-        else:
-            stage = "Experimental postXP · SuperMesh C"
-        provenance = folder / "postxp-face-provenance.npz"
-        np.savez_compressed(provenance,native_region=labels,native_observation=observation,
-                            replacement_source=self.groups,final_face_source=self.face_sources,
-                            final_native_face=self.native_ids, final_face_kind=self.face_kind.astype(np.uint8),
-                            final_face_edit_source=self.face_edit_source,
-                            final_face_kind_labels=np.array(["native", "clipped_native", "independent", "transition"]))
-        used, reindex = np.unique(self.faces,return_inverse=True)
-        mesh = self.vertices[used], reindex.reshape(self.faces.shape)
-        return self.publish(stage,mesh,dict(experimental_method="postXP",architecture="C",
-                            surface_resolution=self.settings.resolution,reference_result=raw.id, target_frame=self.target.digest,
-                            regional_results=self.regional,replacement_counts=self.reference_use,
-                            replacement_sources=self.group_info,warnings=self.warnings,
-                            requested_normal_sources=list(self.settings.sources),
-                            supporting_photos=[photo.digest for photo in self.service.supporting],
-                            outcome="partial" if self.warnings or not self.group_info else "complete"),
-                            raw.id,[provenance])
+            if not self.group_info:
+                stage = "Experimental postXP · SuperMesh (reference only)"
+            elif self.warnings:
+                stage = "Experimental postXP · SuperMesh C (partial)"
+            else:
+                stage = "Experimental postXP · SuperMesh C"
+            provenance = folder / "postxp-face-provenance.npz"
+            np.savez_compressed(provenance,native_region=labels,native_observation=observation,
+                                replacement_source=self.groups,final_face_source=self.face_sources,
+                                final_native_face=self.native_ids, final_face_kind=self.face_kind.astype(np.uint8),
+                                final_face_edit_source=self.face_edit_source,
+                                final_face_kind_labels=np.array(["native", "clipped_native", "independent", "transition"]))
+            used, reindex = np.unique(self.faces,return_inverse=True)
+            mesh = self.vertices[used], reindex.reshape(self.faces.shape)
+            return self.publish(stage,mesh,dict(experimental_method="postXP",architecture="C",
+                                surface_resolution=size,reference_result=raw.id, target_frame=self.target.digest,
+                                regional_results=self.regional,replacement_counts=self.reference_use,
+                                replacement_sources=self.group_info,warnings=self.warnings,
+                                requested_normal_sources=list(self.settings.sources),
+                                supporting_photos=[photo.digest for photo in self.service.supporting],
+                                outcome="partial" if self.warnings or not self.group_info else "complete"),
+                                raw.id,[provenance], processing_stage=FINAL)

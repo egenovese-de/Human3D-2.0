@@ -1,16 +1,14 @@
-# Experimental postXP_MU
+# Experimental postXP · Hybrid Regional Surface Replacement
 
-Import photographs, select the target and click **Experimental postXP_MU**. The app uses the verified MakeHuman runtime from desktop setup and retrieves or generates Raw HighPoly automatically. Raw HighPoly, independent charts, regional excerpts and the transferred mesh are inspectable results. OBJ and USD export use the complete selected geometry.
-
-The selected photograph sets the substrate pose. MakeHuman's internal weights articulate its closed body mesh, and conforming edge subdivisions follow the selected photographic sampling density. Visible vertices attach directly to independently reconstructed chart triangles. Complementary views may fill surfaces outside target observations. Transition displacements extend along the substrate graph with the observed positions held fixed. The resulting mesh includes inferred geometry wherever a chart lacks usable correspondence. Inspect the result diagnostics for per-photo contributions and missing observations.
-
-## Shared photographic workflow
+Import photographs, select the target and click **Experimental postXP**. The target sets pose, orientation and coordinate frame. Other imported photographs can contribute visible complementary surfaces. Select **Generate HighPoly** for the native reference and the existing HighPoly stages.
 
 **Diagnostics & Settings** provides HighPoly controls and postXP global and regional controls. The default native field is 1024 with initial grid 64, tolerance 0.05, margin 0.05 and isovalue 0.5. The initial chart settings retain S1, raster 512, depth weight 400 and filter scale 0.015 XP units from the measured single-photo profile. These are configurable. The revised solver uses a layer-aware soft positional reference. Its output is distinct from the original profile with a fixed native attachment. Higher raster sizes interpolate existing predictor evidence. Each configuration specifies one source and one weight. Legacy lists use the first saved entry and report that interpretation. An unavailable source produces a diagnostic and no implicit predictor substitution.
 
-The chart domain comes from the photo foreground and valid physical normals. Pixels with native depth provide a soft reference while neighboring foreground can extend beyond projected native coverage. Solver graph edges respect separated native depth intervals and triangles honor the graph. Normal-only components without a depth anchor remain relative and separately inspectable. Filtering uses the configured XP scale on the evidence-supported parts of each connected layer, and the soft prior retains their mean depth.
+The result list retains Raw HighPoly, independent charts, regional excerpts and the SuperMesh. OBJ and USD export use the complete selected asset. The viewport can use a labeled display proxy.
 
-## Historical Architecture C
+## Geometry
+
+The chart domain comes from the photo foreground and valid physical normals. Pixels with native depth provide a soft reference while neighboring foreground can extend beyond projected native coverage. Solver graph edges respect separated native depth intervals and triangles honor the graph. Normal-only components without a depth anchor remain relative and separately inspectable. Filtering uses the configured XP scale on the evidence-supported parts of each connected layer, and the soft prior retains their mean depth.
 
 Single-view, configured regional and complementary-view charts use the same cut-and-stitch operation. It removes superseded native faces, keeps the independent chart triangles and adds boundary strips between mutually matched loops. Native geometry outside the cut remains unchanged. Charts and final faces carry source and replacement provenance. Unpaired boundaries remain open and are reported. This operation does not guarantee watertightness or absence of intersections.
 
@@ -31,3 +29,11 @@ Shoulder, elbow, wrist and ankle labels supplement the pose-based regions. Regio
 | C-23 | Delivered on the existing test branch. |
 
 For runtime setup and optional models, see [XP setup](M7_XP_SETUP.md).
+
+## Persistent regional inspection
+
+Architecture C remains the active Experimental postXP implementation. The result selector identifies an existing execution; Source photograph, Anatomical region and Processing stage then select its available artifacts. Raw HighPoly is linked to each attempt without regenerating or copying it. Independent and registered surfaces share a reference when their coordinates coincide. Identical published meshes reuse existing geometry files through hard links where the filesystem supports them (copy fallback). Other available snapshots retain the original geometric resolution; isolated face subsets reindex their used vertices without resampling. Empty stages are not listed.
+
+The project-local `postxp-artifacts/<attempt>.json` records source photograph, region, stage and immutable HighPoly result ID as each surface becomes available. Already published surfaces survive failure or cancellation. The existing display proxy, native detail and OBJ/USD export paths load only the selected surface. The source photograph selector controls Compare Photo. Legacy C results remain available, but intermediate geometry not persisted by older builds cannot be recovered without reconstruction.
+
+Trimming callbacks observe the existing geometry; they do not alter integration, placement, clipping or stitching. The default target-visible chart is one broad processing domain; individual excerpts are available where the original pipeline creates them. Retained working geometry may include previously replaced surfaces. Geometry persistence adds disk usage and publication overhead. No diagnostic renders or quality gates are introduced.

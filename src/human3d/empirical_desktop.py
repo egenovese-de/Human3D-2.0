@@ -37,14 +37,14 @@ from .regional_xp.desktop_engine import ENGINE_ID as REGIONAL_XP
 from .regional_xp.xp_asset_engine import ENGINE_ID as EXPERIMENTAL_XP, LEGACY_STAGE_NAMES as XP_ASSET_LEGACY_STAGES
 from .thumbnails import thumbnail
 from .xp.backend import LocalPIFuHD
-from .xp.highpoly import ENGINE_ID as HIGHPOLY, HighPolyService
+from .xp.highpoly import ENGINE_ID as HIGHPOLY, RAW as RAW_HIGHPOLY, HighPolyService
 from .xp.highpoly_canvas import HighPolyCanvas
 from .xp.highpoly_mesh import export as export_highpoly
 from .xp.highpoly_settings import GRIDS, HighPolySettings
 from .xp.postxp import PostXPSettings
 from .xp.postxp_controls import edit_highpoly, edit_postxp
 from .xp.postxp_supermesh import PostXPService
-from .xp.postxp_mu import ACTION as POSTXP_MU, PostXPMUService
+from .xp.postxp_artifacts import entries_for
 from .xp.service import ENGINE_ID as XP, XPService, export_obj, verified as verified_xp
 
 
@@ -210,7 +210,7 @@ class EmpiricalWindow(QMainWindow):
         actions = [
             ("New Project", self.new_project), ("Open Project", self.open_project),
             ("Import Photos", self.import_dialog),
-            (POSTXP_MU, self.generate_postxp_mu),
+            ("Generate HighPoly", self.generate_highpoly), ("Experimental postXP", self.generate_postxp),
             ("Cancel", self.cancel), ("Export 3D", self.export_dialog),
         ]
         self.actions = {}
@@ -218,7 +218,8 @@ class EmpiricalWindow(QMainWindow):
             "New Project": QStyle.StandardPixmap.SP_FileIcon,
             "Open Project": QStyle.StandardPixmap.SP_DialogOpenButton,
             "Import Photos": QStyle.StandardPixmap.SP_FileDialogDetailedView,
-            POSTXP_MU: QStyle.StandardPixmap.SP_MediaPlay,
+            "Generate HighPoly": QStyle.StandardPixmap.SP_MediaPlay,
+            "Experimental postXP": QStyle.StandardPixmap.SP_MediaPlay,
             "Cancel": QStyle.StandardPixmap.SP_MediaStop,
             "Export 3D": QStyle.StandardPixmap.SP_DialogSaveButton,
         }
@@ -227,7 +228,7 @@ class EmpiricalWindow(QMainWindow):
             action = toolbar.addAction(self.style().standardIcon(icons[text]), text)
             action.triggered.connect(handler)
             self.actions[text] = action
-        primary = toolbar.widgetForAction(self.actions[POSTXP_MU])
+        primary = toolbar.widgetForAction(self.actions["Experimental postXP"])
         primary.setObjectName("generatePostXP")
         primary.setStyleSheet(
             "QToolButton#generatePostXP:enabled {background:#1769ad;color:white;padding:6px 9px;border-radius:3px;}"
@@ -256,6 +257,22 @@ class EmpiricalWindow(QMainWindow):
         self.results = QComboBox()
         self.results.currentIndexChanged.connect(self.show_result)
         inspect.addWidget(self.results)
+        self.artifact_panel = QWidget()
+        artifact_layout = QGridLayout(self.artifact_panel)
+        artifact_layout.setContentsMargins(0, 0, 0, 0)
+        self.artifact_photo, self.artifact_region, self.artifact_stage = (QComboBox() for _ in range(3))
+        self.artifact_rows = []
+        for column, (name, combo) in enumerate((
+                ("Source photograph", self.artifact_photo), ("Anatomical region", self.artifact_region),
+                ("Processing stage", self.artifact_stage))):
+            combo.setAccessibleName(name)
+            artifact_layout.addWidget(QLabel(name), 0, column)
+            artifact_layout.addWidget(combo, 1, column)
+        self.artifact_photo.currentIndexChanged.connect(lambda _: self.artifact_changed(0))
+        self.artifact_region.currentIndexChanged.connect(lambda _: self.artifact_changed(1))
+        self.artifact_stage.currentIndexChanged.connect(lambda _: self.artifact_changed(2))
+        inspect.addWidget(self.artifact_panel)
+        self.artifact_panel.hide()
         self.result_label = QLabel("No reconstruction selected")
         self.result_label.setWordWrap(True)
         self.result_label.setStyleSheet("font-weight:600")
@@ -668,7 +685,7 @@ class EmpiricalWindow(QMainWindow):
         photo_id = current.data(Qt.ItemDataRole.UserRole)
         self.guard(lambda: self.service.session.select_target(photo_id))
         self.refresh_photos()
-        self.status.setText("Target selected. Choose Experimental postXP_MU.")
+        self.status.setText("Target selected. Choose HighPoly or Experimental postXP.")
 
     def remove_photo(self):
         item = self.photos.currentItem()
@@ -712,10 +729,17 @@ class EmpiricalWindow(QMainWindow):
             self.actions[text].setEnabled(ready)
         self.xp_label.setText(f"XP · {self.xp_backend.label}" + (" · Setup required" if xp_issue else " · Ready"))
         self.xp_label.setToolTip(xp_issue or "HighPoly uses the selected photograph. postXP can use supporting photos.")
-        postxp = self.actions[POSTXP_MU]
+        xp_asset = self.actions["Generate HighPoly"]
+        xp_asset.setEnabled(ready and writable and self.highpoly_service is not None
+                            and self.photos.currentItem() is not None
+                            and (xp_issue is None or any(result.metadata["stage"] == RAW_HIGHPOLY
+                                                         for result in self.highpoly_service.results())))
+        xp_asset.setToolTip("Generate staged HighPoly geometry from the selected photograph."
+                            if xp_asset.isEnabled() else "Requires a selected photograph and the local XP runtime.")
+        postxp = self.actions["Experimental postXP"]
         postxp.setEnabled(ready and writable and self.highpoly_service is not None
                           and self.photos.currentItem() is not None)
-        postxp.setToolTip("Transfer photographic surfaces to a continuous anatomical mesh in the target pose.")
+        postxp.setToolTip("Reconstruct and fuse regional surfaces in the selected target pose.")
         self.postxp_options.setEnabled(ready)
         self.highpoly_grid.setEnabled(ready)
         self.highpoly_options.setEnabled(ready)
@@ -774,13 +798,12 @@ class EmpiricalWindow(QMainWindow):
             return
         self.execution_label.clear()
         postxp = isinstance(service, PostXPService)
-        name = POSTXP_MU if isinstance(service, PostXPMUService) else "Experimental postXP"
         if postxp:
             service = replace(service, supporting=tuple(photo for photo in photos.photos if photo.id != target.id))
         self.xp_started = monotonic()
         self.xp_steps.clear()
         self.resource_sampler.reset()
-        self.progress_heading.setText(name if postxp else "XP reconstruction progress")
+        self.progress_heading.setText("Experimental postXP" if postxp else "XP reconstruction progress")
         self.progress_detail.setText(f"Preparing {target.name}")
         self.overall_progress.setRange(0, 0)
         self.stage_progress.hide()
@@ -793,7 +816,7 @@ class EmpiricalWindow(QMainWindow):
         self.xp_worker.successful.connect(self.xp_success)
         self.xp_worker.unsuccessful.connect(self.xp_failure)
         self.xp_worker.finished.connect(self.xp_finished)
-        self.status.setText(f"Running {name}…" if postxp else f"Running XP · {self.xp_backend.label}…")
+        self.status.setText("Running Experimental postXP…" if postxp else f"Running XP · {self.xp_backend.label}…")
         self.state_label.setText(self.state.value)
         self.update_actions()
         self.xp_worker.start()
@@ -802,7 +825,8 @@ class EmpiricalWindow(QMainWindow):
         if not isinstance(stage, str):
             # Keep completed stages selectable without replacing the viewport
             # every time another region finishes.
-            inspected = self.active_result.id if self.active_result is not None else stage.id
+            anchor = self.results.currentData()
+            inspected = anchor.id if anchor is not None and self.active_result is not None else stage.id
             self.refresh_results(inspected, keep_view=self.active_result is not None)
             entry = f"{stage.metadata['stage']} available"
         elif self.xp_worker is not None and not self.xp_worker.cancel.is_set():
@@ -838,9 +862,7 @@ class EmpiricalWindow(QMainWindow):
         kind, message, traceback = failure
         cancelled = kind == "Cancelled"
         self.state = State.CANCELLED if cancelled else State.FAILED
-        service = self.xp_worker.service
-        name = POSTXP_MU if isinstance(service, PostXPMUService) else (
-            "Experimental postXP" if isinstance(service, PostXPService) else "XP")
+        name = "Experimental postXP" if isinstance(self.xp_worker.service, PostXPService) else "XP"
         summary = (message.splitlines() or [kind])[0]
         self.status.setText(f"{name} cancelled." if cancelled else f"{name} failed. {summary[:240]}")
         self.diagnostics.appendPlainText(traceback)
@@ -879,13 +901,19 @@ class EmpiricalWindow(QMainWindow):
                 self.settings.setValue("postxp/options", json.dumps(asdict(options)))
         self.guard(configure)
 
-    def generate_postxp_mu(self):
-        if self.actions[POSTXP_MU].isEnabled():
+    def generate_postxp(self):
+        if self.actions["Experimental postXP"].isEnabled():
             def start():
                 options = self.postxp_configuration()
                 highpoly = replace(self.highpoly_service, settings=self.highpoly_configuration())
-                assets = self.runtime_assets or (Path(self.runtime_root or Path.cwd()) / "local-data" / "m7-runtime")
-                self.start_xp_worker(PostXPMUService(highpoly, options, makehuman=assets / "makehuman"))
+                self.start_xp_worker(PostXPService(highpoly, options))
+            self.guard(start)
+
+    def generate_highpoly(self):
+        if self.actions["Generate HighPoly"].isEnabled():
+            def start():
+                options = self.highpoly_configuration()
+                self.start_xp_worker(replace(self.highpoly_service, settings=options))
             self.guard(start)
 
     def highpoly_configuration(self, text=None):
@@ -1156,10 +1184,79 @@ class EmpiricalWindow(QMainWindow):
         if not keep_view:
             self.show_result()
         else:
+            self.configure_artifacts(self.results.currentData(), preserve=True)
             self.update_actions()
 
-    def show_result(self, *_):
-        selected = self.results.currentData()
+    @staticmethod
+    def fill_artifact_combo(combo, choices, preferred=None):
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            for label, value in choices:
+                combo.addItem(label, value)
+            index = combo.findData(preferred)
+            combo.setCurrentIndex(index if index >= 0 else 0)
+        finally:
+            combo.blockSignals(False)
+
+    def configure_artifacts(self, anchor, *, preserve=False):
+        if anchor is None or anchor.metadata["request"]["engine"] != HIGHPOLY or self.highpoly_service is None:
+            self.artifact_rows = []
+            self.artifact_panel.hide()
+            return
+        prior = (self.artifact_photo.currentData(), self.artifact_region.currentData(),
+                 self.artifact_stage.currentData()) if preserve else (None, None, None)
+        self.artifact_rows = entries_for(self.highpoly_service.directory,
+                                         self.highpoly_service.results(), anchor)
+        preferred = next((row for row, result in self.artifact_rows
+                          if result.id == anchor.id and row["stage"] ==
+                          anchor.metadata.get("diagnostics", {}).get("processing_stage")), None)
+        if preferred is None:
+            preferred = next((row for row, result in self.artifact_rows if result.id == anchor.id), {})
+        self.artifact_panel.setVisible(bool(self.artifact_rows))
+        photos = dict((row["photo_digest"], row["photo_name"]) for row, _ in self.artifact_rows)
+        self.fill_artifact_combo(self.artifact_photo, [(name, digest) for digest, name in photos.items()],
+                                 prior[0] or preferred.get("photo_digest"))
+        self.fill_artifact_regions(prior[1] or preferred.get("region"))
+        self.fill_artifact_stages(prior[2] or self.artifact_key(preferred.get("stage"), anchor.id))
+
+    def fill_artifact_regions(self, preferred=None):
+        digest = self.artifact_photo.currentData()
+        regions = dict.fromkeys(row["region"] for row, _ in self.artifact_rows if row["photo_digest"] == digest)
+        self.fill_artifact_combo(self.artifact_region, [(name, name) for name in regions], preferred)
+
+    @staticmethod
+    def artifact_key(stage, result_id):
+        return result_id + ":" + (stage or "")
+
+    def fill_artifact_stages(self, preferred=None):
+        digest, region = self.artifact_photo.currentData(), self.artifact_region.currentData()
+        choices = [(row["stage"], self.artifact_key(row["stage"], result.id)) for row, result in self.artifact_rows
+                   if row["photo_digest"] == digest and row["region"] == region]
+        # Distinguish repeated stages without loading their meshes.
+        counts = {name: sum(other == name for other, _ in choices) for name, _ in choices}
+        self.fill_artifact_combo(self.artifact_stage,
+                                 [(name if counts[name] == 1 else f"{name} · {key[:8]}", key)
+                                  for name, key in choices], preferred)
+
+    def artifact_changed(self, level):
+        if level == 0:
+            self.fill_artifact_regions()
+        if level < 2:
+            self.fill_artifact_stages()
+        key = self.artifact_stage.currentData()
+        if key is not None:
+            result = next((result for row, result in self.artifact_rows
+                           if self.artifact_key(row["stage"], result.id) == key and
+                           row["photo_digest"] == self.artifact_photo.currentData() and
+                           row["region"] == self.artifact_region.currentData()), None)
+            if result is not None:
+                self.show_result(artifact=result)
+
+    def show_result(self, *_, artifact=None):
+        selected = artifact if artifact is not None else self.results.currentData()
+        if artifact is None:
+            self.configure_artifacts(selected)
         self.hybrid_stages = {}
         self.hybrid_normal = None
         self.xp_rig_segments = None
@@ -1167,7 +1264,7 @@ class EmpiricalWindow(QMainWindow):
         self.retire_canvas()
         self.placeholder.setText("No reconstruction selected.")
         self.result_label.setText("No valid reconstruction selected")
-        self.summary_label.setText("Import a photo and select Experimental postXP_MU.")
+        self.summary_label.setText("Import a photo and select HighPoly or Experimental postXP.")
         self.placeholder.show()
         self.pose.clear()
         self.layers.hide()
@@ -1236,7 +1333,9 @@ class EmpiricalWindow(QMainWindow):
         info = result.metadata
         metrics = info["diagnostics"]
         self.diagnostics.setPlainText(json.dumps(info, indent=2, ensure_ascii=False))
-        self.result_label.setText(f"{info['stage']} · {result.id[:12]}")
+        selection = self.artifact_stage.currentData() if self.artifact_rows else None
+        stage = selection.split(":", 1)[1] if selection and selection.startswith(result.id + ":") else info["stage"]
+        self.result_label.setText(f"{stage} · {result.id[:12]}")
         grid = (f"Surface grid {metrics['surface_resolution']} · reference grid {info['settings']['grid']}"
                 if metrics.get("experimental_method") == "postXP" else f"Grid {info['settings']['grid']}")
         self.summary_label.setText(f"{metrics['vertices']:,} vertices · {metrics['triangles']:,} triangles · "
@@ -1392,6 +1491,10 @@ class EmpiricalWindow(QMainWindow):
                 info = self.active_result.metadata
                 photos = info["request"]["photos"]
                 target = next(photo for photo in photos["photos"] if photo["id"] == photos["target"])
+                if info["request"]["engine"] == HIGHPOLY and self.artifact_rows:
+                    digest = self.artifact_photo.currentData()
+                    if digest:
+                        target = {**target, "digest": digest, "name": self.artifact_photo.currentText()}
                 originals = OriginalStore(self.service.session.store.directory)
                 with Image.open(originals.verify(target["digest"])) as img:
                     frame = ImageOps.exif_transpose(img).convert("RGBA")
@@ -1415,8 +1518,10 @@ class EmpiricalWindow(QMainWindow):
         if result is not None and result.metadata["request"]["engine"] == HIGHPOLY:
             if not self.actions["Export 3D"].isEnabled():
                 return
+            selection = self.artifact_stage.currentData() if self.artifact_rows else None
+            stage = selection.split(":", 1)[1] if selection and selection.startswith(result.id + ":") else result.metadata["stage"]
             destination, selected_format = QFileDialog.getSaveFileName(
-                self, "Export selected surface", result.metadata["stage"].lower().replace(" ", "-") + ".obj",
+                self, "Export selected surface", stage.lower().replace(" ", "-").replace("/", "-") + ".obj",
                 "Wavefront OBJ (*.obj);;OpenUSD (*.usd)")
             if destination:
                 path = Path(destination)

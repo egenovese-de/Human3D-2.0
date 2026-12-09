@@ -22,8 +22,6 @@ from human3d.xp.backend import LocalPIFuHD
 from human3d.xp.highpoly import HighPolyService, PRE_ISOVALUE_SAMPLER, PRE_RUNTIME_FIX_HASHES
 from human3d.xp.highpoly_field import evaluate
 from human3d.xp.pifuhd import timed
-from human3d.xp.postxp_mu import ACTION as POSTXP_MU
-from human3d.xp.postxp_supermesh import PostXPService
 from human3d.xp.postxp_replace import boundary_edges, stitch_boundaries
 from human3d.xp.postxp_trim import Vertices, clip_and_replace, split_triangle
 from human3d.xp.postxp_views import AXES, View
@@ -94,21 +92,6 @@ def normals(directory, source, photo, isolation, mask, job, name, highpoly, canc
     return array, {"cache_asset": path.name}
 
 
-def neutral_fixture(_):
-    from human3d.alignment import TORSO
-
-    vertices = [[x, y, z] for z in (.22, -.22) for x, y in
-                ((-.66, -.66), (.66, -.66), (.66, .66), (-.66, .66))]
-    quads = [[0, 1, 2, 3], [4, 7, 6, 5], [1, 5, 6, 2],
-             [4, 0, 3, 7], [3, 2, 6, 7], [4, 5, 1, 0]]
-    markers = dict(zip(TORSO.values(), [[-.44, .54, 0], [.44, .54, 0],
-                                      [-.4, -.50, 0], [.4, -.50, 0]]))
-    return {"mesh": {"vertices": vertices, "faces": [
-        {"group": "body", "corners": [(idx, 0) for idx in row]} for row in quads]},
-        "rig": {"skin": [{} for _ in vertices], "joints": markers,
-                "bones": {name: {"parent": None, "head": name, "tail": name} for name in markers}}}
-
-
 class SuperMeshDesktopTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -120,10 +103,6 @@ class SuperMeshDesktopTests(unittest.TestCase):
             self.app.processEvents()
             sleep(.01)
         self.assertIsNone(getattr(window, worker), window.status.text())
-
-    def start_architecture_c(self, window):
-        highpoly = replace(window.highpoly_service, settings=window.highpoly_configuration())
-        window.start_xp_worker(PostXPService(highpoly, window.postxp_configuration()))
 
     def exercise(self, multi, *, cached=False):
         with TemporaryDirectory() as work:
@@ -154,7 +133,7 @@ class SuperMeshDesktopTests(unittest.TestCase):
             with (patch("human3d.xp.postxp_supermesh.view_evidence", side_effect=views),
                   patch("human3d.xp.postxp_supermesh.normal_evidence", side_effect=normals),
                   patch("human3d.empirical_desktop.QFileDialog.getOpenFileName", side_effect=AssertionError)):
-                self.start_architecture_c(window)
+                window.actions["Experimental postXP"].trigger()
                 self.complete(window, "xp_worker")
             self.assertEqual(provider.calls, 1)
             self.assertIn("SuperMesh", window.active_result.metadata["stage"], window.status.text())
@@ -178,6 +157,26 @@ class SuperMeshDesktopTests(unittest.TestCase):
                 counts.update(tuple(sorted(edge)) for edge in ((a, b), (b, c), (c, a)))
             self.assertLessEqual(max(counts.values()), 2)
             self.assertTrue(any(g["independent_faces"] > 0 for g in details["replacement_sources"]))
+            self.assertEqual(window.artifact_stage.currentText(), "Final SuperMesh")
+            attempts = list((folder / "project" / "postxp-artifacts").glob("*.json"))
+            self.assertEqual(len(attempts), 1)
+            catalog = json.loads(attempts[0].read_text())
+            stages = {row["stage"] for row in catalog["artifacts"]}
+            self.assertTrue({"Raw HighPoly reference", "Independent photographic surface",
+                             "Registered surface", "Native geometry before trimming",
+                             "Retained native geometry", "Removed native geometry",
+                             "Regional replacement result", "Final SuperMesh"} <= stages)
+            self.assertEqual(len({row["photo_digest"] for row in catalog["artifacts"]}), 2 if multi else 1)
+            original = result.id
+            raw_row = next(row for row in catalog["artifacts"] if row["stage"] == "Raw HighPoly reference")
+            window.artifact_photo.setCurrentIndex(window.artifact_photo.findData(raw_row["photo_digest"]))
+            window.artifact_region.setCurrentIndex(window.artifact_region.findData(raw_row["region"]))
+            window.artifact_stage.setCurrentIndex(window.artifact_stage.findData(
+                window.artifact_key(raw_row["stage"], raw_row["result"])))
+            self.assertEqual(window.active_result.id, raw_row["result"])
+            self.assertEqual(provider.calls, 1)
+            window.refresh_results(original)
+            self.assertEqual(window.active_result.id, original)
             region = next(i for i in range(window.results.count())
                           if (item := window.results.itemData(i)) is not None and item.id == details["regional_results"][0])
             window.results.setCurrentIndex(region)
@@ -192,6 +191,40 @@ class SuperMeshDesktopTests(unittest.TestCase):
                 self.assertEqual(sum(row.startswith("f ") for row in destination.read_text().splitlines()),
                                  selected.metadata["diagnostics"]["triangles"])
             window.close()
+            reopened = EmpiricalWindow({}, "fixture", settings=settings, reopen=False, xp_backend=provider)
+            self.addCleanup(reopened.close)
+            reopened.attach(folder / "project")
+            reopened.refresh_results(original)
+            self.assertEqual(reopened.artifact_stage.currentText(), "Final SuperMesh")
+            self.assertEqual(reopened.active_result.id, original)
+            self.assertEqual(provider.calls, 1)
+            if not multi and not cached:
+                from human3d.xp.backend import check_cancel
+
+                def interrupt(*args, artifact):
+                    def capture(stage, vertices, faces):
+                        artifact(stage, vertices, faces)
+                        if stage == "Retained native geometry":
+                            args[-1].set()
+                            check_cancel(args[-1])
+                    return clip_and_replace(*args, artifact=capture)
+
+                with (patch("human3d.xp.postxp_supermesh.view_evidence", side_effect=views),
+                      patch("human3d.xp.postxp_supermesh.normal_evidence", side_effect=normals),
+                      patch("human3d.xp.postxp_supermesh.clip_and_replace", side_effect=interrupt)):
+                    reopened.actions["Experimental postXP"].trigger()
+                    self.complete(reopened, "xp_worker")
+                self.assertIn("cancelled", reopened.status.text())
+                self.assertEqual(provider.calls, 1)
+                partial = next(json.loads(path.read_text()) for path in
+                               (folder / "project" / "postxp-artifacts").glob("*.json")
+                               if path != attempts[0])
+                partial_stages = {row["stage"] for row in partial["artifacts"]}
+                self.assertIn("Retained native geometry", partial_stages)
+                self.assertNotIn("Final SuperMesh", partial_stages)
+                self.assertEqual(next(row["result"] for row in partial["artifacts"]
+                                      if row["stage"] == "Raw HighPoly reference"), raw_row["result"])
+            reopened.close()
 
     def test_single_photo_replaces_native_geometry(self):
         self.exercise(False)
@@ -270,84 +303,6 @@ class SuperMeshDesktopTests(unittest.TestCase):
         self.assertTrue((areas[:, 2] > 0).all())
         np.testing.assert_allclose(areas.sum(axis=0), np.cross(points[1], points[2]))
 
-    def test_postxp_mu_desktop_transfers_a_target_and_complementary_chart(self):
-        with TemporaryDirectory() as work:
-            folder = Path(work)
-            settings = QSettings(str(folder / "fixture.ini"), QSettings.Format.IniFormat)
-            settings.setValue("highpoly/grid", 128)
-            settings.setValue("postxp/options", json.dumps({"sources": ["S1"], "resolution": 32}))
-            provider = Provider()
-            window = EmpiricalWindow({}, "fixture", settings=settings, reopen=False, xp_backend=provider)
-            self.addCleanup(window.close)
-            window.attach(folder / "project", create=True)
-            primary, secondary = folder / "target.png", folder / "partial-rear.png"
-            Image.new("RGB", (80, 80), "#828282").save(primary)
-            Image.new("RGB", (80, 80), "#848484").save(secondary)
-            window.ingest([secondary, primary])
-            window.photos.setCurrentRow(1)
-            self.assertNotIn("Generate HighPoly", window.actions)
-            self.assertNotIn("Experimental postXP", window.actions)
-            with (patch("human3d.xp.postxp_mu.load_neutral", side_effect=neutral_fixture),
-                  patch("human3d.xp.postxp_supermesh.view_evidence", side_effect=views),
-                  patch("human3d.xp.postxp_supermesh.normal_evidence", side_effect=normals)):
-                window.actions[POSTXP_MU].trigger()
-                self.complete(window, "xp_worker")
-            self.assertEqual(provider.calls, 1)
-            final = window.active_result.metadata
-            self.assertEqual(final["stage"], POSTXP_MU, window.status.text())
-            stats = final["diagnostics"]["geometry"]
-            self.assertEqual(stats["components"], 1)
-            self.assertGreater(stats["working_vertices"], stats["makehuman_body_vertices"])
-            self.assertGreater(stats["direct_displacement_rms"], 0)
-            self.assertGreater(stats["target_vertices"], 0)
-            self.assertGreater(stats["support_vertices"], 0)
-            with np.load(window.active_result.file("postxp-mu-provenance.npz")) as provenance:
-                self.assertEqual(int((provenance["vertex_kind"] == 0).sum()), stats["target_vertices"])
-                self.assertEqual(int((provenance["vertex_kind"] == 1).sum()), stats["support_vertices"])
-            mesh = np.load(window.active_result.file("faces.npy"))
-            self.assertFalse(len(boundary_edges(mesh)))
-            self.assertTrue(window.actions["Export 3D"].isEnabled())
-            destination = folder / "postxp-mu.obj"
-            with patch("human3d.empirical_desktop.QFileDialog.getSaveFileName",
-                       return_value=(str(destination), "Wavefront OBJ")):
-                window.actions["Export 3D"].trigger()
-                self.complete(window, "export_worker")
-            self.assertEqual(sum(row.startswith("f ") for row in destination.read_text().splitlines()),
-                             final["diagnostics"]["triangles"])
-            self.assertTrue(any("continuous transitions" in message for message in window.xp_steps))
-            original = window.active_result.id
-            from human3d.xp.backend import check_cancel
-            ready = Event()
-
-            def interrupted_setup(_):
-                ready.set()
-                window.xp_worker.cancel.wait(3)
-                check_cancel(window.xp_worker.cancel)
-                return neutral_fixture(None)
-
-            with (patch("human3d.xp.postxp_mu.load_neutral", side_effect=interrupted_setup),
-                  patch("human3d.xp.postxp_supermesh.view_evidence", side_effect=views),
-                  patch("human3d.xp.postxp_supermesh.normal_evidence", side_effect=normals)):
-                window.actions[POSTXP_MU].trigger()
-                self.assertTrue(ready.wait(3))
-                window.actions["Cancel"].trigger()
-                self.complete(window, "xp_worker")
-            self.assertIn("cancelled", window.status.text())
-            self.assertTrue(any(row.id == original for row in window.highpoly_service.results()))
-            window.close()
-
-    def test_observed_positions_lie_on_actual_chart_triangles(self):
-        from human3d.xp.postxp_mu_mesh import ChartSurface
-
-        chart = np.array([[-.125, .125, 0.], [.125, .125, .1],
-                          [-.125, -.125, 0.], [.125, -.125, .1]])
-        surface = ChartSurface(chart, np.array([[0, 2, 3], [0, 3, 1]]), 8)
-        points = np.array([[0, -.05, 0.], [1., 1., 0.]])
-        indices, matches = surface.correspond(points, np.array([[-.2, 0, 1], [0, 0, 1]]))
-        np.testing.assert_array_equal(indices, [0])
-        self.assertNotEqual(matches[0, 0], points[0, 0])
-        self.assertAlmostEqual(matches[0, 2], .4 * (matches[0, 0] + .125))
-
     def test_native_sampling_timing_forwards_configured_isovalue(self):
         def query(points):
             return np.where(points[0] < -0.5, 0.18, 0.22).astype(np.float32)
@@ -412,7 +367,7 @@ class SuperMeshDesktopTests(unittest.TestCase):
             with (patch("human3d.xp.backend.ASSETS", {}),
                   patch("human3d.xp.postxp_supermesh.view_evidence") as view_evidence,
                   redirect_stderr(StringIO()) as stderr):
-                self.start_architecture_c(window)
+                window.actions["Experimental postXP"].trigger()
                 self.complete(window, "xp_worker")
             view_evidence.assert_not_called()
             self.assertIn("JSONDecodeError", window.status.text())
@@ -437,7 +392,7 @@ class SuperMeshDesktopTests(unittest.TestCase):
             window.ingest([primary])
             with (patch("human3d.xp.postxp_supermesh.view_evidence", side_effect=views),
                   patch("human3d.xp.postxp_supermesh.normal_evidence", side_effect=normals) as prediction):
-                self.start_architecture_c(window)
+                window.actions["Experimental postXP"].trigger()
                 self.complete(window, "xp_worker")
             self.assertEqual([call.args[6] for call in prediction.call_args_list], ["S3"])
             result = window.active_result.metadata
