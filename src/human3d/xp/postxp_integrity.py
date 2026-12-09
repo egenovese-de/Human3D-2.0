@@ -4,6 +4,7 @@ Uses production integration and triangulation primitives; never calls inference,
 registration, trimming, stitching, or the production reconstruction entry point.
 """
 import argparse
+from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -14,7 +15,7 @@ from uuid import uuid4
 
 import numpy as np
 from PIL import Image, ImageOps
-from scipy import ndimage, sparse
+from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 
 from ..originals import OriginalStore
@@ -23,30 +24,21 @@ from ..reconstruction import write_json
 from .backend import check_cancel, sha
 from .highpoly import HighPolyService, RAW as RAW_STAGE
 from .highpoly_mesh import mapped_mesh
-from .highpoly_photo import project, resized
+from .highpoly_photo import project
 from .highpoly_settings import HighPolySettings
-from .postxp import PostXPSettings, integrate, normal_system, registered_normals, triangulate
+from .postxp import PostXPSettings
 from .postxp_artifacts import ArtifactCatalog, FULL, RAW
 from .postxp_evidence import CACHE_VERSION
-from .postxp_fusion import low_frequency
-from .postxp_replace import layers
+from .postxp_replace import layers, normal_domain, solve_chart
 from .service import verified
 
-A_STAGE = "Integrity audit A - current connectivity"
+A_STAGE = "Integrity audit A - legacy interval connectivity"
 B_STAGE = "Integrity audit B - interval restriction disabled"
 # Rejection codes are independent of the explanatory depth flags.
 EDGE_CODES = {"outside_domain": 1, "invalid_normal": 2, "interval_disjoint": 4,
               "zero_coupling": 8, "missing_front": 16, "missing_secondary": 32,
               "nonfinite_comparison": 64, "reversed_interval": 128, "degenerate_interval": 256}
 TRIANGLE_CODES = {"missing_corner": 1, "rejected_cardinal_edge": 2}
-
-
-def normal_domain(normals, size):
-    length = np.linalg.norm(normals, axis=2)
-    normals = normals.copy()
-    normals[~(np.isfinite(length) & (length > 0))] = 0
-    normals = resized(normals, size)
-    return normals, np.linalg.norm(normals, axis=2) > 0
 
 
 def edge_maps(matrix, ids, domain, valid, front, rear, observed, use_intervals):
@@ -120,48 +112,18 @@ def mesh_components(vertices, faces):
 
 
 def solve_diagnostic(front, rear, domain, normals, options, cancel, *, use_intervals):
-    """Mirror solve_chart's orchestration; A/B differ only at normal_system."""
-    normals, valid = normal_domain(normals, options.resolution)
-    active = domain & valid
-    vectors = registered_normals(normals, active)
-    observed = active & np.isfinite(front)
-    filled = np.zeros_like(front)
-    if observed.any():
-        nearest = ndimage.distance_transform_edt(~observed, return_distances=False, return_indices=True)
-        filled[:] = front[tuple(nearest)]
-        del nearest
-    interval = (np.where(observed, front, np.inf), np.where(observed, rear, -np.inf))
-    matrix, rhs, ids = normal_system(vectors, active, filled, cancel,
-                                    depth_interval=interval if use_intervals else None,
-                                    prior_compatibility=False)
-    del vectors, filled, interval, normals
-    maps = edge_maps(matrix, ids, domain, valid, front, rear, observed, use_intervals)
-    _, groups = connected_components(matrix, directed=False)
-    labels = np.full(active.shape, -1, np.int32)
-    labels[active] = groups
-    prior = np.zeros_like(front)
-    absolute = np.zeros_like(active)
-    for group, box in enumerate(ndimage.find_objects(labels + 1)):
-        check_cancel(cancel)
-        if box is None:
-            continue
-        members = labels[box] == group
-        known = members & observed[box]
-        if not known.any():
-            continue
-        absolute[box] |= members
-        depths = front[box]
-        filtered = low_frequency(depths, known, options.depth_filter, raster_size=options.resolution)
-        usable = known & np.isfinite(filtered)
-        filtered[usable] += np.mean(depths[usable] - filtered[usable])
-        prior[box][usable] = filtered[usable]
-    confidence = observed[active].astype(float)
-    depth = integrate(matrix, rhs, prior[active], options.weights[0], options.resolution, cancel,
-                      reference_weight=confidence)
-    vertices, faces = triangulate(ids, depth, adjacency=matrix)
-    del matrix, rhs
-    field = np.full(front.shape, np.nan, np.float32)
-    field[active] = depth
+    """Run the same production chart solver with an explicit A or B policy."""
+    options = replace(options, native_depth_interval_connectivity=use_intervals)
+    captured = {}
+
+    def trace(*, matrix, ids, active, valid, observed, **state):
+        captured.update(ids=ids, active=active, valid=valid, observed=observed, **state)
+        captured["maps"] = edge_maps(matrix, ids, domain, valid, front, rear, observed, use_intervals)
+
+    vertices, faces, field, absolute = solve_chart(front, rear, domain, normals, options, cancel, trace=trace)
+    ids, active, valid, observed, groups, labels, prior, confidence, depth, maps = (
+        captured[key] for key in ("ids", "active", "valid", "observed", "groups", "labels", "prior",
+                                  "confidence", "depth", "maps"))
     triangle_reasons, alternate = triangle_maps(ids, maps["horizontal_eligible"], maps["vertical_eligible"])
     mesh_labels, mesh_stats, mesh_sizes = mesh_components(vertices, faces)
     cols, rows = np.rint(project(vertices, len(front))).astype(int).T
@@ -304,6 +266,7 @@ def run_project(directory, photo, result_id=None, vertices=None, triangles=None,
                   foreground_samples=int(foreground.sum()), normal_invalid_foreground=int((foreground & ~valid).sum()),
                   excluded_valid_foreground=int((foreground & valid & ~active).sum()),
                   edge_codes=EDGE_CODES, triangle_codes=TRIANGLE_CODES)
+    original_restricted = info.get("native_depth_interval_connectivity", True)
     a_labels = None
     a_edges = {}
     a_depth = {}
@@ -315,7 +278,7 @@ def run_project(directory, photo, result_id=None, vertices=None, triangles=None,
             progress(f"Integrating diagnostic surface {tag} at {options.resolution}")
             mesh, maps, stats = solve_diagnostic(front, rear, domain, normals, options, cancel,
                                                  use_intervals=restricted)
-            if restricted:
+            if restricted == original_restricted:
                 with mapped_mesh(original) as baseline:
                     identical = all(np.array_equal(x, y) for x, y in zip(mesh, baseline))
                     same_faces = np.array_equal(mesh[1], baseline[1])
@@ -343,6 +306,11 @@ def run_project(directory, photo, result_id=None, vertices=None, triangles=None,
                                          identical_absolute=bool(np.array_equal(maps["absolute"], original_absolute)),
                                          maximum_depth_delta=float(np.max(np.abs(maps["integrated_depth"][active] -
                                                                                 original_field[active]))))
+                maps.update(original_proxy_vertex_labels=proxy_labels, original_mesh_labels=native_raster,
+                            original_proxy_native_labels=proxy_native)
+            else:
+                identical = False
+            if restricted:
                 a_labels = maps["graph_labels"]
                 a_edges = {d: maps[d + "_eligible"] for d in ("horizontal", "vertical")}
                 a_depth = {d: maps[d + "_depth_jump"] for d in ("horizontal", "vertical")}
@@ -350,10 +318,8 @@ def run_project(directory, photo, result_id=None, vertices=None, triangles=None,
                             foreground_invalid_normals=foreground & ~valid,
                             foreground_excluded_valid=foreground & valid & ~active,
                             domain_unknown=foreground & ~valid & (not full_domain),
-                            native_front=front, native_secondary=rear, original_proxy_vertex_labels=proxy_labels,
-                            original_mesh_labels=native_raster, original_proxy_native_labels=proxy_native)
+                            native_front=front, native_secondary=rear)
             else:
-                identical = False
                 stats["new_connections"] = {}
                 for d, l, r in (("horizontal", np.s_[:, :-1], np.s_[:, 1:]),
                                 ("vertical", np.s_[:-1, :], np.s_[1:, :])):
@@ -371,7 +337,8 @@ def run_project(directory, photo, result_id=None, vertices=None, triangles=None,
             report_path = work / f"integrity-{tag}.json"
             np.savez_compressed(map_path, **maps)
             details = {**common, "processing_stage": stage, "audit_variant": tag,
-                       "native_interval_overlap_enabled": restricted, "integrity_statistics": stats}
+                       "native_interval_overlap_enabled": restricted, "native_depth_interval_connectivity": restricted,
+                       "integrity_statistics": stats}
             write_json(report_path, details)
             result = service.publish(target, attempt, stage, mesh, details, [map_path, report_path],
                                      original.id, None, started, cancel, reuse=original if identical else None)

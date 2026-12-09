@@ -1,5 +1,6 @@
 """CPU diagnostic fixtures, not reconstruction quality gates."""
 from threading import Event
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -30,7 +31,10 @@ class IndependentSurfaceIntegrityTests(unittest.TestCase):
         normals = np.zeros((size, size, 3), np.float32)
         normals[..., 2] = 1
         cancel = Event()
-        original = solve_chart(front, rear, foreground, normals, options, cancel)
+        legacy = replace(options, native_depth_interval_connectivity=True)
+        stats_legacy, stats_default = {}, {}
+        original = solve_chart(front, rear, foreground, normals, legacy, cancel, diagnostics=stats_legacy)
+        corrected = solve_chart(front, rear, foreground, normals, options, cancel, diagnostics=stats_default)
         a, maps_a, stats_a = solve_diagnostic(front, rear, foreground, normals, options, cancel,
                                               use_intervals=True)
         b, maps_b, stats_b = solve_diagnostic(front, rear, foreground, normals, options, cancel,
@@ -39,6 +43,19 @@ class IndependentSurfaceIntegrityTests(unittest.TestCase):
         np.testing.assert_array_equal(a[1], original[1])
         np.testing.assert_array_equal(maps_a["integrated_depth"], original[2])
         np.testing.assert_array_equal(maps_a["absolute"], original[3])
+        np.testing.assert_array_equal(b[0], corrected[0])
+        np.testing.assert_array_equal(b[1], corrected[1])
+        np.testing.assert_array_equal(maps_b["integrated_depth"], corrected[2])
+        np.testing.assert_array_equal(maps_b["absolute"], corrected[3])
+        self.assertEqual(stats_legacy["native_interval_rejections"], {"horizontal": size, "vertical": 0})
+        self.assertIsNone(stats_default["native_interval_rejections"])
+        self.assertEqual(stats_legacy["integration_graph_components"], 2)
+        self.assertEqual(stats_default["integration_graph_components"], 1)
+        self.assertGreater(stats_legacy["triangles_rejected_cardinal"], 0)
+        self.assertEqual(stats_default["triangles_rejected_cardinal"], 0)
+        # Native depth remains a positional reference, not a zero-weight solve.
+        zero = solve_chart(front, rear, foreground, normals, replace(options, weights=(0.,)), cancel)
+        self.assertFalse(np.array_equal(corrected[2], zero[2]))
         self.assertEqual(stats_a["graph"]["count"], 2)
         self.assertEqual(stats_b["graph"]["count"], 1)
         self.assertEqual(stats_a["mesh"]["count"], 2)
@@ -77,7 +94,8 @@ class IndependentSurfaceIntegrityTests(unittest.TestCase):
         rear = front - .01
         normals = np.zeros((size, size, 3), np.float32)
         normals[..., 2] = 1
-        verts, faces, field, absolute = solve_chart(front, rear, fg, normals, options, cancel)
+        verts, faces, field, absolute = solve_chart(front, rear, fg, normals,
+                                                   replace(options, native_depth_interval_connectivity=True), cancel)
         with TemporaryDirectory() as work:
             folder = Path(work)
             source = folder / "source.png"
@@ -113,3 +131,15 @@ class IndependentSurfaceIntegrityTests(unittest.TestCase):
             self.assertEqual(report["B"]["statistics"]["graph"]["count"], 1)
             self.assertEqual(report["A"]["statistics"]["graph"]["count"], 2)
             self.assertTrue(selected.file("integrity-A.npz").is_file())
+
+    def test_settings_default_and_explicit_regional_policy(self):
+        default = PostXPSettings(**{"resolution": 8})
+        self.assertFalse(default.native_depth_interval_connectivity)
+        settings = PostXPSettings(native_depth_interval_connectivity=True,
+                                  regional={"chest": {"resolution": 16},
+                                            "neck": {"native_depth_interval_connectivity": False}})
+        self.assertTrue(settings.for_region("chest").native_depth_interval_connectivity)
+        self.assertFalse(settings.for_region("neck").native_depth_interval_connectivity)
+        self.assertTrue(settings.for_region("pelvis/gluteal").native_depth_interval_connectivity)
+        with self.assertRaises(ValueError):
+            PostXPSettings(native_depth_interval_connectivity="false")

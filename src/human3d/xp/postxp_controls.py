@@ -1,6 +1,8 @@
 """Desktop controls for native HighPoly and regional surface parameters."""
 from dataclasses import asdict, fields
 
+from PySide6.QtCore import Qt
+
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QMessageBox, QScrollArea, QVBoxLayout, QWidget,
@@ -10,7 +12,8 @@ from .highpoly_settings import HighPolySettings
 from .postxp import LABELS, PostXPSettings
 from .postxp_views import REGIONS, UNASSIGNED
 
-SURFACE_PARAMETERS = ("sources", "weights", "resolution", "depth_filter")
+CONNECTIVITY = "native_depth_interval_connectivity"
+SURFACE_PARAMETERS = ("sources", "weights", "resolution", "depth_filter", CONNECTIVITY)
 
 
 def edit_dialog(parent, title, reader, build):
@@ -99,6 +102,10 @@ def edit_postxp(parent, settings):
             "resolution": int(widgets["resolution"].text()),
             "depth_filter": float(widgets["depth_filter"].text()),
         }
+        state = widgets[CONNECTIVITY].checkState()
+        # A partial regional checkbox means inherit the global policy, not False.
+        if state != Qt.CheckState.PartiallyChecked:
+            values[CONNECTIVITY] = state == Qt.CheckState.Checked
         PostXPSettings(**values)
         return values
 
@@ -118,10 +125,16 @@ def edit_postxp(parent, settings):
         override.setChecked(use_override)
         widgets["sources"].setCurrentIndex(widgets["sources"].findData(values["sources"][0]))
         widgets["sources"].setEnabled(active == names[0] or use_override)
-        for name in SURFACE_PARAMETERS[1:]:
+        for name in ("weights", "resolution", "depth_filter"):
             value = values[name]
             widgets[name].setText(str(value[0] if name == "weights" else value))
             widgets[name].setEnabled(active == names[0] or use_override)
+        policy = widgets[CONNECTIVITY]
+        policy.setTristate(active != names[0])
+        inherited = active != names[0] and CONNECTIVITY not in stored.get(active, {})
+        policy.setCheckState(Qt.CheckState.PartiallyChecked if inherited else
+                             Qt.CheckState.Checked if values[CONNECTIVITY] else Qt.CheckState.Unchecked)
+        policy.setEnabled(active == names[0] or use_override)
 
     def change(index):
         nonlocal active
@@ -140,6 +153,7 @@ def edit_postxp(parent, settings):
     def build(form):
         combo = QComboBox()
         combo.addItems(names)
+        combo.setObjectName("postxp-region")
         form.addRow("Region", combo)
         widgets["section"] = combo
         override = QCheckBox("Override global defaults for this region")
@@ -154,6 +168,15 @@ def edit_postxp(parent, settings):
                             ("depth_filter", "Depth filter scale (XP units)")):
             widgets[name] = QLineEdit()
             form.addRow(label, widgets[name])
+
+        policy = QCheckBox()
+        policy.setObjectName(CONNECTIVITY)
+        policy.setToolTip("When enabled, neighboring photographic samples are disconnected if their native "
+                          "PIFuHD depth intervals do not overlap. When disabled, the photographic integration "
+                          "graph does not use this restriction. A partially checked regional setting inherits "
+                          "the global policy. Native depth remains positional evidence in both modes.")
+        widgets[CONNECTIVITY] = policy
+        form.addRow("Native depth interval connectivity", policy)
 
         def enable_override(enabled):
             for widget in (widgets[key] for key in SURFACE_PARAMETERS):

@@ -14,15 +14,18 @@ from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
-from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QFormLayout, QWidget
 
 from human3d.empirical_desktop import EmpiricalWindow
 from human3d.xp.backend import LocalPIFuHD
 from human3d.xp.highpoly import HighPolyService, PRE_ISOVALUE_SAMPLER, PRE_RUNTIME_FIX_HASHES
 from human3d.xp.highpoly_field import evaluate
 from human3d.xp.pifuhd import timed
-from human3d.xp.postxp_replace import boundary_edges, stitch_boundaries
+from human3d.xp.postxp_replace import boundary_edges, stitch_boundaries, solve_chart, layers
+from human3d.xp.postxp_evidence import cached
+from human3d.xp.postxp_artifacts import INDEPENDENT
+from human3d.xp.highpoly_photo import project
 from human3d.xp.postxp_trim import Vertices, clip_and_replace, split_triangle
 from human3d.xp.postxp_views import AXES, View
 
@@ -142,6 +145,10 @@ class SuperMeshDesktopTests(unittest.TestCase):
             self.assertEqual(result.metadata["request"]["photos"]["photos"][0]["name"], primary.name)
             self.assertTrue(details["regional_results"])
             self.assertEqual(details["architecture"], "C")
+            self.assertFalse(details["native_depth_interval_connectivity"])
+            self.assertFalse(details["postxp_settings"]["native_depth_interval_connectivity"])
+            self.assertTrue(all(not entry["native_depth_interval_connectivity"]
+                                for entry in details["replacement_sources"]))
             self.assertGreater(details["replacement_counts"]["target"], 0)
             if multi:
                 self.assertGreater(details["replacement_counts"]["support"], 0)
@@ -167,6 +174,15 @@ class SuperMeshDesktopTests(unittest.TestCase):
                              "Retained native geometry", "Removed native geometry",
                              "Regional replacement result", "Final SuperMesh"} <= stages)
             self.assertEqual(len({row["photo_digest"] for row in catalog["artifacts"]}), 2 if multi else 1)
+            by_id = {r.id: r for r in window.highpoly_service.results()}
+            independent = [by_id[row["result"]] for row in catalog["artifacts"]
+                           if row["stage"] == "Independent photographic surface"]
+            self.assertTrue(independent)
+            self.assertTrue(all(r.metadata["diagnostics"]["native_depth_interval_connectivity"] is False
+                                and r.metadata["diagnostics"]["chart_statistics"]["native_interval_rejections"] is None
+                                for r in independent))
+            self.assertEqual(len({r.metadata["diagnostics"]["source_photo_sha256"] for r in independent}),
+                             2 if multi else 1)
             original = result.id
             raw_row = next(row for row in catalog["artifacts"] if row["stage"] == "Raw HighPoly reference")
             window.artifact_photo.setCurrentIndex(window.artifact_photo.findData(raw_row["photo_digest"]))
@@ -225,11 +241,128 @@ class SuperMeshDesktopTests(unittest.TestCase):
                                (folder / "project" / "postxp-artifacts").glob("*.json")
                                if path != attempts[0])
                 partial_stages = {row["stage"] for row in partial["artifacts"]}
+                self.assertIn("Independent photographic surface", partial_stages)
                 self.assertIn("Retained native geometry", partial_stages)
                 self.assertNotIn("Final SuperMesh", partial_stages)
                 self.assertEqual(next(row["result"] for row in partial["artifacts"]
                                       if row["stage"] == "Raw HighPoly reference"), raw_row["result"])
             reopened.close()
+
+    def test_connectivity_checkbox_and_cache_switch_reach_replacement(self):
+        with TemporaryDirectory() as work:
+            folder = Path(work)
+            settings = QSettings(str(folder / "fixture.ini"), QSettings.Format.IniFormat)
+            settings.setValue("highpoly/grid", 128)
+            settings.setValue("postxp/options", json.dumps({"sources": ["S1"], "resolution": 32}))
+            provider = Provider()
+            window = EmpiricalWindow({}, "fixture", settings=settings, reopen=False, xp_backend=provider)
+            self.addCleanup(window.close)
+            window.attach(folder / "project", create=True)
+            primary = folder / "target.png"
+            Image.new("RGB", (80, 80)).save(primary)
+            window.ingest([primary])
+            self.assertFalse(window.postxp_configuration().native_depth_interval_connectivity)
+            normal_builds = []
+
+            def cached_normals(directory, source, photo, isolation, mask, job, name, highpoly, cancel, progress):
+                def build():
+                    normal_builds.append(photo.digest)
+                    array, _ = normals(directory, source, photo, isolation, mask, job, name, highpoly, cancel, progress)
+                    return {"normals": array}
+                path, data = cached(directory, "fixture-normal", [photo.digest, name], ("normals",), build, cancel)
+                return data["normals"], {"cache_asset": path.name}
+
+            def toggle_policy(enabled):
+                def dialog(parent, title, reader, build):
+                    widget = QWidget()
+                    form = QFormLayout(widget)
+                    build(form)
+                    check = widget.findChild(QCheckBox, "native_depth_interval_connectivity")
+                    self.assertIsNotNone(check)
+                    self.assertEqual(check.isChecked(), not enabled)
+                    check.setChecked(enabled)
+                    return reader()
+                with patch("human3d.xp.postxp_controls.edit_dialog", side_effect=dialog):
+                    window.configure_postxp()
+                self.assertEqual(window.postxp_configuration().native_depth_interval_connectivity, enabled)
+                settings.sync()
+
+            def run():
+                window.actions["Experimental postXP"].trigger()
+                self.complete(window, "xp_worker")
+                final = window.active_result.metadata["diagnostics"]
+                self.assertTrue(final["replacement_sources"])
+                target_chart = next(e for e in final["replacement_sources"] if e["region"] == "Target visible surface")
+                result = next(r for r in window.highpoly_service.results() if r.id == target_chart["surface_artifact"])
+                return final, result, target_chart
+
+            try:
+                with (patch("human3d.xp.postxp_supermesh.view_evidence", side_effect=views),
+                      patch("human3d.xp.postxp_supermesh.normal_evidence", side_effect=cached_normals),
+                      patch("human3d.xp.postxp_supermesh.layers", wraps=layers) as raster,
+                      patch("human3d.xp.postxp_supermesh.solve_chart", wraps=solve_chart) as solve,
+                      patch("human3d.xp.postxp_supermesh.clip_and_replace", wraps=clip_and_replace) as clip):
+                    first, chart_b, info_b = run()
+                    self.assertFalse(info_b["native_depth_interval_connectivity"])
+                    self.assertEqual(info_b["chart_cache"], "miss")
+                    # The exact corrected chart is what the downstream clipping call receives.
+                    args = clip.call_args.args
+                    np.testing.assert_array_equal(args[3], np.load(chart_b.file("vertices.npy")))
+                    np.testing.assert_array_equal(args[4], args[3])
+                    with np.load(folder / "project" / "postxp-cache" / info_b["evidence_cache"]) as data:
+                        xy = np.rint(project(args[4], len(data["absolute"]))).astype(int)
+                        keep = data["absolute"][xy[:, 1], xy[:, 0]][data["faces"]].all(axis=1)
+                        np.testing.assert_array_equal(args[5], data["faces"][keep])
+                    toggle_policy(True)
+                    second, chart_a, info_a = run()
+                    self.assertTrue(info_a["native_depth_interval_connectivity"])
+                    self.assertEqual(info_a["chart_cache"], "miss")
+                    self.assertIsNotNone(info_a["chart_statistics"]["native_interval_rejections"])
+                    self.assertNotEqual(info_a["evidence_cache"], info_b["evidence_cache"])
+                    toggle_policy(False)
+                    third, chart_again, info_again = run()
+                    self.assertEqual(info_again["chart_cache"], "hit")
+                    self.assertEqual(info_again["evidence_cache"], info_b["evidence_cache"])
+                    self.assertEqual(solve.call_count, 2)
+                    self.assertEqual(raster.call_count, 1)
+                    self.assertEqual(len(normal_builds), 1)
+                    self.assertEqual(provider.calls, 1)
+                    self.assertEqual(first["reference_result"], second["reference_result"])
+                    self.assertEqual(first["reference_result"], third["reference_result"])
+                    self.assertEqual(info_a["normal_prediction"]["cache_asset"],
+                                     info_b["normal_prediction"]["cache_asset"])
+                    for name in ("vertices.npy", "faces.npy"):
+                        np.testing.assert_array_equal(np.load(chart_b.file(name)), np.load(chart_again.file(name)))
+                    window.refresh_results(chart_again.id)
+                    self.assertTrue(window.actions["Export 3D"].isEnabled())
+                    self.assertIn(INDEPENDENT, [window.artifact_stage.itemText(i)
+                                                for i in range(window.artifact_stage.count())])
+            finally:
+                window.close()
+
+    def test_regional_connectivity_checkbox_preserves_inheritance(self):
+        from human3d.xp.postxp import PostXPSettings
+        from human3d.xp.postxp_controls import edit_postxp
+        initial = PostXPSettings(native_depth_interval_connectivity=True,
+                                 regional={"chest": {"resolution": 32}})
+
+        def dialog(parent, title, reader, build):
+            widget = QWidget()
+            form = QFormLayout(widget)
+            build(form)
+            policy = widget.findChild(QCheckBox, "native_depth_interval_connectivity")
+            region = widget.findChild(QComboBox, "postxp-region")
+            self.assertEqual(policy.checkState(), Qt.CheckState.Checked)
+            region.setCurrentText("chest")
+            self.assertEqual(policy.checkState(), Qt.CheckState.PartiallyChecked)
+            policy.setCheckState(Qt.CheckState.Unchecked)
+            return reader()
+
+        with patch("human3d.xp.postxp_controls.edit_dialog", side_effect=dialog):
+            result = edit_postxp(None, initial)
+        self.assertTrue(result.native_depth_interval_connectivity)
+        self.assertFalse(result.for_region("chest").native_depth_interval_connectivity)
+        self.assertTrue(result.for_region("neck").native_depth_interval_connectivity)
 
     def test_single_photo_replaces_native_geometry(self):
         self.exercise(False)

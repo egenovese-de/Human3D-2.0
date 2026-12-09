@@ -23,6 +23,7 @@ class PostXPSettings:
     resolution: int = 512
     depth_filter: float = .015
     regional: dict = field(default_factory=dict)
+    native_depth_interval_connectivity: bool = False
 
     def __post_init__(self):
         if not self.sources or any(source not in ("S1", "S2", "S3") for source in self.sources):
@@ -33,8 +34,11 @@ class PostXPSettings:
             raise ValueError("Use an integer surface resolution of at least two.")
         if not np.isfinite(self.depth_filter) or self.depth_filter < 0:
             raise ValueError("Use a finite, non-negative depth-reference filter scale.")
+        if type(self.native_depth_interval_connectivity) is not bool:
+            raise ValueError("Native depth interval connectivity must be a boolean.")
         for options in self.regional.values():
-            if not isinstance(options, dict) or set(options) - {"sources", "weights", "resolution", "depth_filter"}:
+            if not isinstance(options, dict) or set(options) - {
+                    "sources", "weights", "resolution", "depth_filter", "native_depth_interval_connectivity"}:
                 raise ValueError("Unknown postXP regional surface parameter.")
             replace(self, regional={}, **options)
 
@@ -63,7 +67,7 @@ def registered_normals(normals, active):
     return vectors
 
 
-def normal_system(normals, active, low, cancel, *, depth_interval=None, prior_compatibility=True):
+def normal_system(normals, active, low, cancel, *, depth_interval=None, prior_compatibility=True, diagnostics=None):
     """Assemble two one-sided tangency observations per grid edge."""
     size = len(active)
     step = 2 / size
@@ -75,14 +79,19 @@ def normal_system(normals, active, low, cancel, *, depth_interval=None, prior_co
              (np.s_[:-1, :], np.s_[1:, :], 1, -step)]
     rhs = np.zeros(count)
     row_indices, column_indices, coefficients = [], [], []
+    if diagnostics is not None:
+        diagnostics["native_interval_rejections"] = None if depth_interval is None else {}
     for left, right, axis, distance in edges:
         check_cancel(cancel)
         eligible = active[left] & active[right]
         if depth_interval is not None:
             front, rear = depth_interval
-            # A disjoint native interval identifies separate depth layers at
-            # touching image contours, so gradients cannot bridge the gap.
+            # Optional legacy hard restriction; native second intersections
+            # need not describe the opposite anatomical surface.
+            before = int(eligible.sum()) if diagnostics is not None else None
             eligible &= (front[left] >= rear[right]) & (front[right] >= rear[left])
+            if diagnostics is not None:
+                diagnostics["native_interval_rejections"][("horizontal", "vertical")[axis]] = before - int(eligible.sum())
         first, second = ids[left][eligible], ids[right][eligible]
         reference_slope = (low[right][eligible] - low[left][eligible]) / distance
         a, b = normals[left][eligible], normals[right][eligible]
@@ -157,7 +166,7 @@ def integrate(matrix, rhs, low, weight, size, cancel, *, seam=None, reference_we
     return values
 
 
-def triangulate(ids, depth, *, adjacency=None):
+def triangulate(ids, depth, *, adjacency=None, diagnostics=None):
     size = len(ids)
     rows, cols = np.where(ids >= 0)
     vertices = np.column_stack(((cols + .5) * (2 / size) - 1,
@@ -170,6 +179,7 @@ def triangulate(ids, depth, *, adjacency=None):
     second = np.stack([np.where(alternate, ne, nw), np.where(alternate, sw, se),
                        np.where(alternate, se, ne)], axis=-1).reshape(-1, 3)
     faces = np.concatenate((first[(first >= 0).all(axis=1)], second[(second >= 0).all(axis=1)]))
+    candidates = len(faces)
     if adjacency is not None and len(faces):
         # The right-angle corner of each grid triangle must be connected to
         # both axis-aligned neighbors in the integration graph.
@@ -179,6 +189,8 @@ def triangulate(ids, depth, *, adjacency=None):
             cardinal = (grid_rows[:,a] == grid_rows[:,b]) | (grid_cols[:,a] == grid_cols[:,b])
             allowed[cardinal] &= np.asarray(adjacency[faces[cardinal,a],faces[cardinal,b]]).ravel() < 0
         faces = faces[allowed]
+    if diagnostics is not None:
+        diagnostics["triangles_rejected_cardinal"] = candidates - len(faces)
     if not len(faces):
         raise ValueError("The selected surface domain contains no triangle cells.")
     return compact(vertices.astype(np.float32), faces)

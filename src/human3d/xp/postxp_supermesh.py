@@ -1,6 +1,7 @@
 """Automatic target-frame postXP workflow and publication."""
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -130,7 +131,9 @@ class _Attempt:
             return
         mesh = subset(vertices, faces) if compact_mesh else (vertices, faces)
         existing = self.catalog.find(mesh)
-        if existing is not None and self.catalog.contains(existing):
+        if (existing is not None and self.catalog.contains(existing)
+                and all(existing.metadata["diagnostics"].get(key) == details.get(key)
+                        for key in ("source_photo_sha256", "region", "native_depth_interval_connectivity"))):
             self.record(existing, details, stage)
             return
         metadata = {**details, "debug_artifact": True}
@@ -175,14 +178,20 @@ class _Attempt:
             nonlocal status
             status = "miss"
             self.progress(f"Integrating {name} · {view.photo.name} · {LABELS[source]}")
-            points, triangles, field, absolute = solve_chart(front, behind, domain, vectors, options, self.cancel)
-            return dict(vertices=points, faces=triangles, field=field, absolute=absolute)
+            statistics = {}
+            points, triangles, field, absolute = solve_chart(front, behind, domain, vectors, options, self.cancel,
+                                                            diagnostics=statistics)
+            return dict(vertices=points, faces=triangles, field=field, absolute=absolute,
+                        statistics=np.asarray(json.dumps(statistics)))
 
         try:
-            identity = [self.solver_revision, view_identity(view), provenance["cache_asset"], asdict(options),
+            # The effective per-chart policy is part of the geometry key; upstream
+            # view, layer, normal and raw-reference cache identities are unchanged.
+            identity = [self.solver_revision, view_identity(view), provenance["cache_asset"],
+                        asdict(replace(options, regional={})),
                         sha256(domain.tobytes() + front.tobytes() + behind.tobytes()).hexdigest()]
             asset, data = cached(self.directory, "replacement-chart", identity,
-                                 ("vertices", "faces", "field", "absolute"), build, self.cancel)
+                                 ("vertices", "faces", "field", "absolute", "statistics"), build, self.cancel)
         except (ValueError, ArithmeticError, RuntimeError, OSError) as error:
             check_cancel(self.cancel)
             self.warnings[f"{view.photo.name} · {name}"] = str(error)
@@ -194,6 +203,8 @@ class _Attempt:
                        source_photo=view.photo.name, source_photo_sha256=view.photo.digest,
                        configuration=source, depth_reference_weight=options.weights[0],
                        depth_filter=options.depth_filter, surface_resolution=options.resolution,
+                       native_depth_interval_connectivity=options.native_depth_interval_connectivity,
+                       chart_statistics=json.loads(data["statistics"].item()),
                        normal_prediction={**provenance, "output_dimensions": list(vectors.shape)},
                        evidence_cache=asset.name, chart_cache=status, absolute_samples=int(data["absolute"].sum()),
                        relative_only_samples=int(np.isfinite(data["field"]).sum()-data["absolute"].sum()),
@@ -387,6 +398,8 @@ class _Attempt:
                                 regional_results=self.regional,replacement_counts=self.reference_use,
                                 replacement_sources=self.group_info,warnings=self.warnings,
                                 requested_normal_sources=list(self.settings.sources),
+                                native_depth_interval_connectivity=self.settings.native_depth_interval_connectivity,
+                                postxp_settings=asdict(self.settings),
                                 supporting_photos=[photo.digest for photo in self.service.supporting],
                                 outcome="partial" if self.warnings or not self.group_info else "complete"),
                                 raw.id,[provenance], processing_stage=FINAL)

@@ -1,4 +1,6 @@
 """Surface chart integration and local boundary replacement."""
+from time import perf_counter
+
 import numpy as np
 from scipy import ndimage, sparse
 from scipy.sparse.csgraph import connected_components
@@ -17,31 +19,46 @@ def layers(vertices, faces, size, cancel):
     return front, behind
 
 
-def solve_chart(front, behind, foreground, normals, options, cancel):
+def normal_domain(normals, size):
     length = np.linalg.norm(normals, axis=2)
     normals = normals.copy()
     normals[~(np.isfinite(length) & (length > 0))] = 0
-    size = options.resolution
     # Resample separately from validation so invalid pixels remain inspectable
     # as missing evidence instead of invalidating an otherwise useful chart.
     from .highpoly_photo import resized
     normals = resized(normals, size)
-    active = foreground & (np.linalg.norm(normals, axis=2) > 0)
+    return normals, np.linalg.norm(normals, axis=2) > 0
+
+
+def solve_chart(front, behind, foreground, normals, options, cancel, *, diagnostics=None, trace=None):
+    """Integrate one independent chart; optional trace is reserved for the integrity audit."""
+    started = perf_counter()
+    size = options.resolution
+    normals, valid = normal_domain(normals, size)
+    active = foreground & valid
     if not active.any():
         raise ValueError("No valid normal observations in this chart.")
     vectors = registered_normals(normals, active)
     observed = active & np.isfinite(front)
-    # Label supported foreground with the same depth-edge rule used by integration.
-    # Filtering is done within chart components, with native depth as soft data.
+    # The native depth reference remains soft positional evidence in both modes.
+    # Recompute components and their local reference filtering from the selected graph.
     filled = np.zeros_like(front)
     if observed.any():
         nearest = ndimage.distance_transform_edt(~observed, return_distances=False, return_indices=True)
         filled[:] = front[tuple(nearest)]
-    first = np.where(observed, front, np.inf)
-    second = np.where(observed, behind, -np.inf)
-    matrix, rhs, ids = normal_system(vectors, active, filled, cancel, depth_interval=(first, second),
-                                     prior_compatibility=False)
-    _, groups = connected_components(matrix, directed=False)
+        del nearest
+    interval = None
+    if options.native_depth_interval_connectivity:
+        interval = (np.where(observed, front, np.inf), np.where(observed, behind, -np.inf))
+    matrix, rhs, ids = normal_system(vectors, active, filled, cancel, depth_interval=interval,
+                                     prior_compatibility=False, diagnostics=diagnostics)
+    del vectors, filled, interval, normals
+    count, groups = connected_components(matrix, directed=False)
+    if diagnostics is not None:
+        sizes = np.bincount(groups)
+        diagnostics.update(active_samples=int(active.sum()), integration_graph_components=int(count),
+                           largest_integration_component_sizes=np.sort(sizes)[-20:][::-1].tolist(),
+                           native_depth_interval_connectivity=options.native_depth_interval_connectivity)
     labels = np.full(active.shape, -1, np.int32)
     labels[active] = groups
     prior = np.zeros_like(front)
@@ -65,9 +82,15 @@ def solve_chart(front, behind, foreground, normals, options, cancel):
     confidence = observed[active].astype(float)
     depth = integrate(matrix, rhs, prior[active], options.weights[0], size, cancel,
                       reference_weight=confidence)
-    vertices, faces = triangulate(ids, depth, adjacency=matrix)
+    vertices, faces = triangulate(ids, depth, adjacency=matrix, diagnostics=diagnostics)
     field = np.full(front.shape, np.nan, np.float32)
     field[active] = depth
+    if diagnostics is not None:
+        diagnostics.update(discarded_samples=int(active.sum()) - len(vertices),
+                           surface_processing_seconds=perf_counter() - started)
+    if trace is not None:
+        trace(matrix=matrix, ids=ids, active=active, valid=valid, observed=observed,
+              groups=groups, labels=labels, prior=prior, confidence=confidence, depth=depth)
     return vertices, faces, field, absolute
 
 
