@@ -22,11 +22,20 @@ class TargetEvidence:
     crop: tuple
     grid: int
 
+    back_normals: np.ndarray | None = None
+
+    def reproject(self,vertices,faces,cancel):
+        from dataclasses import replace
+        check_cancel(cancel)
+        return replace(self,front=rasterize(vertices,faces,self.size,cancel),
+                       back=-rasterize(vertices*[1,1,-1],faces,self.size,cancel))
+
     def summary(self):
         return {"raster_size": self.size, "observed_pixels": int(self.observed.sum()),
                 "mask_available": self.foreground is not None,
                 "projected_pixels": int(np.isfinite(self.front).sum()),
                 "front_normal_available": self.normals is not None,
+                "back_normal_available": self.back_normals is not None,
                 "visibility_source": "native triangle z-buffer, positive Z toward camera",
                 "normal_source": "PIFuHD front prediction; correlated with native initialization",
                 "support_geometry_transfer": "not enabled"}
@@ -37,6 +46,10 @@ class TargetEvidence:
         if self.probability is not None:
             arrays["subject_probability"] = self.probability
             arrays["foreground"] = self.foreground
+        if self.normals is not None:
+            arrays["front_normals"]=self.normals
+        if self.back_normals is not None:
+            arrays["back_normals"]=self.back_normals
         np.savez_compressed(path, **arrays)
 
 
@@ -70,15 +83,18 @@ def build_target(raw, vertices, faces, grid, cancel):
     check_cancel(cancel)
     front = rasterize(vertices, faces, size, cancel)
     back = -rasterize(vertices * [1, 1, -1], faces, size, cancel)
-    normals = None
-    name = backend.get("native_normals", {}).get("front", {}).get("artifact")
-    if name and name in raw.metadata["artifacts"]:
-        array = np.load(verified(raw, name), allow_pickle=False)
-        if array.ndim == 4 and array.shape[:2] == (1, 3):
-            array = np.moveaxis(array[0], 0, -1)
-        if array.ndim == 3 and array.shape[2] == 3 and np.isfinite(array).all():
-            normals = array
-    return TargetEvidence(size, probability, observed, foreground, front, back, normals, tuple(crop), grid)
+    def load_normal(side):
+        name=backend.get("native_normals",{}).get(side,{}).get("artifact")
+        if not name or name not in raw.metadata["artifacts"]:
+            return None
+        array=np.load(verified(raw,name),allow_pickle=False)
+        if array.ndim==4 and array.shape[:2]==(1,3):
+            array=np.moveaxis(array[0],0,-1)
+        if array.ndim==3 and array.shape[2]==3 and np.isfinite(array).all():
+            return array
+        return None
+    return TargetEvidence(size,probability,observed,foreground,front,back,
+                          load_normal("front"),tuple(crop),grid,load_normal("back"))
 
 
 def sample(array, xy, *, order=1, cval=0):
@@ -149,3 +165,86 @@ def normal_observations(vertices, evidence):
     vectors[~good] = 0
     weight[good] = 1.
     return vectors, weight
+
+
+def calibrated_normals(vertices,faces,evidence,cancel):
+    """Choose rear raster/channel convention by held-out orientation agreement.
+
+    Source predicts a rear image aligned to the input; training-camera
+    convention is not established by the public inference implementation.
+    Test horizontal raster reflection and sign conventions against native
+    outward normals, using only clearly facing, interior samples.
+    Compatibility is not independent photographic validation.
+    """
+    from .anatomy import vertex_normals
+    vn=vertex_normals(vertices,faces)
+    xy,valid,front,back=vertex_visibility(vertices,evidence)
+    n=len(vertices)
+    vectors=np.zeros((n,3))
+    weight=np.zeros(n)
+    side_ids=np.zeros(n,np.int8)
+    records={}
+    if evidence.foreground is None:
+        return vectors,weight,side_ids,{"status":"mask unavailable"}
+    interior=sample(evidence.foreground.astype(np.float32),xy)>.9
+    for side,array,visible,sign,prior_weight,side_id in (
+            ("front",evidence.normals,front,1,1.,1),
+            ("back",evidence.back_normals,back,-1,.25,2)):
+        check_cancel(cancel)
+        if array is None:
+            records[side]={"status":"unavailable"}
+            continue
+        ids=np.flatnonzero(valid&visible&interior&(vn[:,2]*sign>.45))
+        if len(ids)<32:
+            records[side]={"status":"insufficient_facing_samples","count":len(ids)}
+            continue
+        # Deterministic disjoint fit/validation partitions. Cap calibration
+        # samples only, never the geometry or the constraint population.
+        ids=ids[::max(1,len(ids)//24000)]
+        train,test=ids[::2],ids[1::2]
+        h,w=array.shape[:2]
+        def prediction(indices,flip,axes):
+            q=(xy[indices]+.5)*[w/evidence.size,h/evidence.size]-.5
+            if flip:
+                q[:,0]=w-1-q[:,0]
+            m=np.column_stack([sample(array[:,:,i],q) for i in range(3)])*axes
+            length=np.linalg.norm(m,axis=1)
+            return m/np.maximum(length[:,None],1e-12),length>1e-5
+        choices=[]
+        for flip in (False,True):
+            for sx in (-1,1):
+                for sy in (-1,1):
+                    for sz in (-1,1):
+                        axes=(sx,sy,sz)
+                        m,good=prediction(train,flip,axes)
+                        score=float(np.sum(np.einsum("ij,ij->i",m,vn[train])*good)/len(train))
+                        choices.append((score,flip,axes))
+        choices.sort(reverse=True)
+        score,flip,axes=choices[0]
+        m,good=prediction(test,flip,axes)
+        held=float(np.sum(np.einsum("ij,ij->i",m,vn[test])*good)/len(test))
+        margin=score-choices[1][0]
+        record={"status":"compatible" if held>.35 and margin>.005 else "ambiguous",
+                "fit_cosine":score,"heldout_cosine":held,"margin":margin,"fit_samples":len(train),
+                "heldout_samples":len(test),"raster_horizontal_flip":bool(flip),"channel_signs":list(axes),
+                "candidates":[{"cosine":float(s),"flip":bool(f),"signs":list(a)} for s,f,a in choices],
+                "source":"native compatibility, not measured backside"}
+        records[side]=record
+        if record["status"]!="compatible":
+            continue
+        select=np.flatnonzero(valid&visible&interior&(vn[:,2]*sign>.08))
+        for start in range(0,len(select),65536):
+            check_cancel(cancel)
+            sel=select[start:start+65536]
+            m,good=prediction(sel,flip,axes)
+            # Do not impose opposite vectors or compare front/back across an
+            # occlusion boundary. Back predictions remain low-confidence.
+            dot=np.einsum("ij,ij->i",m,vn[sel])
+            confidence=prior_weight*np.clip((dot+.1)/1.1,0,1)*good
+            take=confidence>weight[sel]
+            chosen=sel[take]
+            vectors[chosen]=m[take]
+            weight[chosen]=confidence[take]
+            side_ids[chosen]=side_id
+        record["supported_vertices"]=int((side_ids==side_id).sum())
+    return vectors,weight,side_ids,records

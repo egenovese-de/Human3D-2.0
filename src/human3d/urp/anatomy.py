@@ -31,27 +31,33 @@ REGIONS = ("head/face", "neck", "thorax", "abdomen", "pelvis",
 
 
 def bone_region(name):
+    """Complete semantic mapping for the pinned default MakeHuman rig.
+
+    Facial auxiliaries, metacarpals and breast attachments must not silently
+    fall into torso or unassigned domains. Clavicles belong to thorax.
+    """
     key = name.lower().split(".")[0]
     side = "left" if name.endswith(".L") else "right" if name.endswith(".R") else None
-    if any(s in key for s in ("head", "jaw", "eye", "tongue", "face")):
+    if key.startswith(("head","jaw","eye","tongue","face","levator","oculi",
+                       "orbicularis","oris","risorius","special","temporalis")):
         return "head/face"
-    if "neck" in key:
+    if key.startswith("neck"):
         return "neck"
-    if side:
-        if key.startswith(("upperarm", "clavicle", "shoulder")):
-            return side + " upper arm"
-        if key.startswith(("lowerarm", "wrist", "finger", "hand")):
-            return side + " forearm/hand"
-        if key.startswith("upperleg"):
-            return side + " thigh"
-        if key.startswith(("lowerleg", "foot", "toe")):
-            return side + " calf/foot"
-    if key.startswith(("spine01", "breast", "chest", "rib")):
+    if key.startswith(("spine01","spine02","breast","chest","rib","clavicle")):
         return "thorax"
-    if key.startswith(("spine02", "spine03")):
+    if key.startswith("spine03"):
         return "abdomen"
-    if key.startswith(("spine04", "spine05", "root", "pelvis", "hip")):
+    if key.startswith(("spine04","spine05","root","pelvis","hip")):
         return "pelvis"
+    if side:
+        if key.startswith(("upperarm","shoulder")):
+            return side+" upper arm"
+        if key.startswith(("lowerarm","wrist","finger","hand","metacarpal")):
+            return side+" forearm/hand"
+        if key.startswith("upperleg"):
+            return side+" thigh"
+        if key.startswith(("lowerleg","foot","toe")):
+            return side+" calf/foot"
     return "unassigned"
 
 
@@ -88,7 +94,9 @@ class AnatomicalRepresentation:
     metadata: dict
 
     def persist(self, path):
-        np.savez_compressed(path, vertices=self.vertices, faces=self.faces, membership=self.membership)
+        np.savez_compressed(path, vertices=self.vertices, faces=self.faces, membership=self.membership,
+                            segment_groups=np.asarray([g for g,_ in self.segments],dtype=np.int16),
+                            segments=np.asarray([s for _,s in self.segments],dtype=float).reshape(-1,2,3))
 
 
 def make_views(store, views, raw, cancel):
@@ -198,6 +206,8 @@ def fit_prior(assets, store, views, raw, evidence, cancel, progress):
         {"status": "available", "source": "verified MakeHuman neutral mesh, rig and native morph basis",
          "frozen_body_digest": digest, "source_asset_digests": body["source_asset_digests"],
          "controls": controls, "canonical_fit_scores": scores, "articulated_cameras": cameras,
+         "unmapped_bones": sorted(name for name in rig["bones"] if bone_region(name)=="unassigned"),
+         "prior_region_vertices": {name:int((membership.argmax(1)==i).sum()) for i,name in enumerate(REGIONS)},
          "target_camera": {"rotation": rot.tolist(), "scale": scale, "translation": (shift+[0,0,z]).tolist()},
          "depth_gauge": {"method": "median native torso interval midpoint minus independent prior joint",
                          "translation": z, "samples": samples},
@@ -205,70 +215,141 @@ def fit_prior(assets, store, views, raw, evidence, cancel, progress):
          "fallback": note, "unobserved_internal_anatomy": "not reconstructed"})
 
 
-def correspondence(vertices, faces, prior, cancel):
-    """Match within anatomically plausible regions with orientation support.
+def surface_samples(prior):
+    """Use actual posed skin surface, not region-normalized skeleton distance."""
+    v,f=prior.vertices,prior.faces
+    n=vertex_normals(v,f)
+    a,b,c=v[f].transpose(1,0,2)
+    cross=np.cross(b-a,c-a)
+    lengths=np.linalg.norm(cross,axis=1)
+    good=lengths>1e-12
+    # Centroids and edge midpoints reduce tessellation-density bias.
+    face=f[good]
+    edge=np.unique(np.sort(np.concatenate((face[:,[0,1]],face[:,[1,2]],face[:,[2,0]])),axis=1),axis=0)
+    points=np.vstack((v,v[face].mean(1),v[edge].mean(1)))
+    normals=np.vstack((n,cross[good]/lengths[good,None],n[edge].mean(1)))
+    normals/=np.maximum(np.linalg.norm(normals,axis=1)[:,None],1e-12)
+    weights=np.vstack((prior.membership,prior.membership[face].mean(1),prior.membership[edge].mean(1)))
+    return points,normals,weights
 
-    Region attribution uses fitted rig segment distance, normalized by the
-    prior region's skin-surface radius; no independent region transform.
-    Ambiguous or opposing surfaces have continuously reduced influence.
+
+def correspondence(vertices, faces, prior, cancel):
+    """Soft semantic transfer from one globally posed anatomical surface.
+
+    Candidate selection uses absolute physical distance on the surface.
+    Orientation only ranks nearby samples; it cannot attract a hand into
+    a large, distant torso region. Labels are continuous skin memberships.
     """
-    normals = vertex_normals(vertices, faces)
-    pn = vertex_normals(prior.vertices, prior.faces)
-    n = len(vertices)
-    best = np.full(n, np.inf)
-    second = np.full(n, np.inf)
-    groups = np.full(n, len(REGIONS)-1, dtype=np.int16)
-    dominant = prior.membership.argmax(1)
-    segment_groups = sorted({group for group, _ in prior.segments})
-    def distance(points, pair):
-        a,b = pair
-        axis = b-a
-        d = points-a
-        fraction = np.clip(d @ axis / max(axis@axis, 1e-15), 0, 1)
-        return np.linalg.norm(d-fraction[:,None]*axis, axis=1)
-    for group in segment_groups:
+    normals=vertex_normals(vertices,faces)
+    p,pn,pm=surface_samples(prior)
+    tree=cKDTree(p)
+    height=max(float(np.ptp(prior.vertices,axis=0).max()),1e-8)
+    n=len(vertices)
+    points=np.empty_like(vertices,dtype=float)
+    directions=np.empty_like(vertices,dtype=float)
+    confidence=np.zeros(n)
+    membership=np.zeros((n,len(REGIONS)),np.float32)
+    k=min(12,len(p))
+    for start in range(0,n,32768):
         check_cancel(cancel)
-        segments = [pair for index,pair in prior.segments if index==group]
-        samples = prior.vertices[dominant==group]
-        if len(samples) < 3:
+        sl=slice(start,min(start+32768,n))
+        q=vertices[sl]
+        distance,ids=tree.query(q,k=k)
+        distance=distance.reshape(len(q),k)
+        ids=ids.reshape(len(q),k)
+        alignment=np.clip(np.einsum("ijk,ik->ij",pn[ids],normals[sl]),-1,1)
+        # Softmin in physical units: distance dominates; orientation resolves
+        # nearby facing surfaces without allowing distant semantic matches.
+        scale=np.maximum(distance[:,0],height*.006)
+        cost=(distance-distance[:,0,None])/scale[:,None]+.6*(1-alignment)
+        w=np.exp(-3*(cost-cost.min(1)[:,None]))
+        w/=w.sum(1)[:,None]
+        mix=np.einsum("ij,ijk->ik",w,pm[ids])
+        group=mix.argmax(1)
+        # Geometry attraction comes from a single coherent region (with
+        # overlapping soft skin weights), not an average of opposing limbs.
+        gw=w*pm[ids,group[:,None]]
+        gw=np.where(gw.sum(1)[:,None]>1e-12,gw,w)
+        gw/=gw.sum(1)[:,None]
+        points[sl]=np.einsum("ij,ijk->ik",gw,p[ids])
+        direction=np.einsum("ij,ijk->ik",gw,pn[ids])
+        norm=np.linalg.norm(direction,axis=1)
+        directions[sl]=direction/np.maximum(norm[:,None],1e-12)
+        membership[sl]=mix
+        top=np.sort(mix,axis=1)
+        ambiguity=top[:,-1]-top[:,-2]
+        gap=np.linalg.norm(points[sl]-q,axis=1)
+        facing=np.clip(np.einsum("ij,ij->i",normals[sl],directions[sl]),0,1)
+        confidence[sl]=facing**2*(.25+.75*ambiguity)*np.exp(-.5*(gap/(height*.045))**2)
+    groups=membership.argmax(1).astype(np.int16)
+    return points,directions,confidence,membership,groups
+
+
+def volumetric_constraints(vertices,prior,groups,cancel):
+    """Independent posed prior's radial section envelopes.
+
+    Each major region uses a continuous principal skeleton/surface axis
+    and a local angular/axial radial neighborhood. These are constructive
+    radial distance targets, not claims about measured internal tissue.
+    Limbs, thorax, abdomen and pelvis only: hands/head/neck need a different
+    representation. No independent mesh or region stitching.
+    """
+    n=len(vertices)
+    directions=np.zeros((n,3))
+    offsets=np.zeros(n)
+    weights=np.zeros(n)
+    summaries={}
+    height=max(float(np.ptp(prior.vertices,axis=0).max()),1e-8)
+    for group,name in enumerate(REGIONS):
+        if name in ("head/face","neck","unassigned") or "hand" in name or "foot" in name:
             continue
-        scale = np.median(np.minimum.reduce([distance(samples,p) for p in segments]))
-        scale = max(float(scale), 1e-4)
-        scores = np.full(n,np.inf)
-        for pair in segments:
-            scores = np.minimum(scores, distance(vertices,pair)/scale)
-        better = scores < best
-        second = np.where(better,best,np.minimum(second,scores))
-        best = np.minimum(best,scores)
-        groups[better] = group
-    points = vertices.copy()
-    directions = np.zeros_like(vertices)
-    confidence = np.zeros(n)
-    membership = np.zeros((n,len(REGIONS)),np.float32)
-    membership[:,-1]=1.
-    for group in segment_groups:
         check_cancel(cancel)
-        ids = np.flatnonzero(groups==group)
-        candidates = np.flatnonzero(prior.membership[:,group] > .25)
-        if not len(ids) or not len(candidates):
+        ids=np.flatnonzero(groups==group)
+        p=prior.vertices[prior.membership[:,group]>.5]
+        pairs=[pair for g,pair in prior.segments if g==group]
+        if len(p)<12 or not len(ids) or not pairs:
             continue
-        # The orientation feature distinguishes facing surfaces, e.g. front
-        # vs posterior and contacting limbs; a spatial nearest point alone is insufficient.
-        extent = max(float(np.ptp(prior.vertices[candidates],axis=0).max()),1e-6)
-        orient_scale = extent*.15
-        tree = cKDTree(np.column_stack((prior.vertices[candidates], pn[candidates]*orient_scale)))
-        for start in range(0,len(ids),65536):
+        skeleton=np.asarray(pairs).reshape(-1,3)
+        center=skeleton.mean(0)
+        if name in ("thorax","abdomen","pelvis"):
+            axis=np.array([0.,1.,0.])
+        else:
+            _,_,vt=np.linalg.svd(skeleton-center,full_matrices=False)
+            axis=vt[0]
+        u=np.cross(axis,np.eye(3)[np.argmin(np.abs(axis))])
+        u/=np.linalg.norm(u)
+        w=np.cross(axis,u)
+        def local(q):
+            q=q-center
+            t=q@axis
+            radial=q-t[:,None]*axis
+            radius=np.linalg.norm(radial,axis=1)
+            angle=np.column_stack((radial@u,radial@w))/np.maximum(radius[:,None],1e-12)
+            return t,radial,radius,angle
+        t,_,r,angle=local(p)
+        radius=max(float(np.median(r)),height*.005)
+        # Same physical axial and angular distances. Match radial envelope
+        # independently of the current native radius.
+        tree=cKDTree(np.column_stack((t,angle*radius)))
+        count=0
+        for start in range(0,len(ids),32768):
             check_cancel(cancel)
-            select = ids[start:start+65536]
-            _, which = tree.query(np.column_stack((vertices[select],normals[select]*orient_scale)))
-            match = candidates[which]
-            points[select], directions[select] = prior.vertices[match], pn[match]
-            gap = np.linalg.norm(points[select]-vertices[select],axis=1)
-            facing = np.clip(np.sum(normals[select]*directions[select],axis=1),0,1)
-            margin = np.ones(len(select))
-            finite = np.isfinite(second[select])
-            margin[finite] = np.clip((second[select][finite]-best[select][finite]) /
-                                     np.maximum(second[select][finite],1e-8),0,1)
-            confidence[select] = facing**2 * margin * np.exp(-.5*(gap/max(extent*.2,1e-6))**2)
-            membership[select] = prior.membership[match]
-    return points, directions, confidence, membership, groups
+            select=ids[start:start+32768]
+            qt,rad,qr,qa=local(vertices[select])
+            distance,which=tree.query(np.column_stack((qt,qa*radius)),k=min(8,len(p)))
+            distance=distance.reshape(len(select),-1)
+            which=which.reshape(len(select),-1)
+            bandwidth=max(height*.012,radius*.18)
+            kernel=np.exp(-.5*(distance/bandwidth)**2)
+            total=kernel.sum(1)
+            target=np.divide((kernel*r[which]).sum(1),total,out=qr.copy(),where=total>1e-12)
+            error=target-qr
+            valid=(qr>height*1e-5)&(qt>=t.min()-bandwidth)&(qt<=t.max()+bandwidth)
+            confidence=valid*np.exp(-.5*(distance[:,0]/bandwidth)**2)
+            directions[select]=rad/np.maximum(qr[:,None],1e-12)
+            offsets[select]=error
+            weights[select]=confidence
+            count+=int((confidence>.05).sum())
+        summaries[name]={"supported_vertices":count,"prior_radius":radius,
+                         "axial_extent":float(np.ptp(t))}
+    return directions,offsets,weights,summaries
