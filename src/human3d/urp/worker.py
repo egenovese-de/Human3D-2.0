@@ -92,7 +92,7 @@ def reconstruct(assets, output, effective):
     if shutil.disk_usage(output).free < grid ** 3 * 4:
         raise OSError("Insufficient temporary disk space for the requested native occupancy field.")
     if ram is not None and ram < max(3 * gib, grid ** 3 + 2 * gib):
-        raise MemoryError("Insufficient host memory for requested native field and model initialization.")
+        status("Low available host RAM; proceeding with memory-mapped occupancy field and adaptive batches")
     timings = {}
     gpu = effective.startswith("cuda")
 
@@ -126,6 +126,24 @@ def reconstruct(assets, output, effective):
         batch = initial_batch(settings, ram, free_vram)
         start_batch = batch
         retries = 0
+        last_telemetry = -float("inf")
+
+        def telemetry():
+            nonlocal last_telemetry
+            now = perf_counter()
+            if not gpu or now - last_telemetry < 5:
+                return
+            last_telemetry = now
+            mib = 2 ** 20
+            allocated = torch.cuda.memory_allocated(0) / mib
+            reserved = torch.cuda.memory_reserved(0) / mib
+            try:
+                utilization = f"{torch.cuda.utilization(0)}%"
+            except (AttributeError, RuntimeError, ImportError, OSError):
+                utilization = "unavailable"
+            status(f"CUDA · GPU {utilization} · PyTorch allocated {allocated:.0f} MiB · reserved {reserved:.0f} MiB · query batch {batch}")
+
+        telemetry()
         calibration = torch.eye(4, device=device)[None]
         calibration[0, 1, 1] = -1
 
@@ -139,6 +157,7 @@ def reconstruct(assets, output, effective):
                         samples = torch.from_numpy(points)[None].to(device)
                         model.net.query(samples, calibration)
                         parts.append(model.net.get_preds()[0][0].detach().cpu().numpy())
+                    telemetry()
                     return np.concatenate(parts) if len(parts) > 1 else parts[0]
                 except (MemoryError, RuntimeError) as error:
                     oom = isinstance(error, (MemoryError, torch.cuda.OutOfMemoryError)) or any(
