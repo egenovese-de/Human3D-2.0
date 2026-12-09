@@ -25,10 +25,11 @@
 | URP7-03 | Actual GPU qualification | BLOCKED: NO GPU RUNNER |
 
 | URP-P0-01 | Correct anatomical surface attribution and complete bone mapping | IMPLEMENTED |
+| URP-P0-04 | Extend saturated independent prior morph fitting within verified range | IMPLEMENTED |
 | URP-P0-02 | Publish independently posed anatomical prior for viewport inspection | IMPLEMENTED |
 | URP-P0-03 | Normalize geometry objective by area and physical length | IMPLEMENTED |
 | URP-P1-01 | Recompute correspondence and visibility in outer reconstruction iterations | IMPLEMENTED |
 | URP-P1-02 | Calibrate front/rear normal coordinate hypotheses and weight inferred rear evidence | IMPLEMENTED; MODEL VALIDATION PENDING |
 | URP-P1-03 | Introduce independent radial anatomical shape constraints | IMPLEMENTED |
 | URP-P2-01 | Display complete run duration and manifest diagnostics | IMPLEMENTED |
-| URP-P2-02 | Qualify controlled and real-photo regressions | TESTS PENDING |
+| URP-P2-02 | Qualify controlled and real-photo regressions | AUTOMATED TESTS ADDED; CI AND REAL PHOTO PENDING |

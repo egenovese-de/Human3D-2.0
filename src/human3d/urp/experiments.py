@@ -64,8 +64,14 @@ def metrics(vertices,faces,cancel,*,target=None,truth=None):
 
 def ablations(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,full=None,target=None,prior=None):
     """Nested DOF checkpoints plus matched-full-DOF component ablations."""
-    p=solve(vertices,faces,evidence,replace(settings,anatomy=0,detail=0,volume=0),cancel,progress)
-    a=solve(vertices,faces,evidence,replace(settings,detail=0),cancel,progress)
+    photo_settings=replace(settings,anatomy=0,detail=0,volume=0)
+    anatomy_settings=replace(settings,detail=0)
+    if target is not None:
+        p,_=reconstruct_iterative(vertices,faces,target,prior,evidence,photo_settings,cancel,progress)
+        a,_=reconstruct_iterative(vertices,faces,target,prior,evidence,anatomy_settings,cancel,progress)
+    else:
+        p=solve(vertices,faces,evidence,photo_settings,cancel,progress)
+        a=solve(vertices,faces,evidence,anatomy_settings,cancel,progress)
     if full is not None:
         r=full
     elif target is not None:
@@ -81,6 +87,7 @@ def ablations(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,f
                    "U03":"photo + anatomy regional basis","U04":"full objective with normal detail",
                    "U05":"U04 plus structural topology completion",
                    "matched_DOF_ablation":"photo_full versus photo_anatomy_full versus U04",
+                   "ablation_schedule":"same relinearization budget" if target is not None else "single linearized reference; full may be persisted nonlinear result",
                    "topology":topology,"solver":{"photo":p.diagnostics,"anatomy":a.diagnostics,"detail":r.diagnostics}}
 
 

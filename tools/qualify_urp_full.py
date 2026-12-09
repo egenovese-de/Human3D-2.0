@@ -174,7 +174,15 @@ def actual(args):
     reconstructed=ReconstructedGeometry(v+checkpoints["final_delta"],f,
         checkpoints["global_delta"],checkpoints["regional_delta"],checkpoints["final_delta"],
         manifest["reconstruction"])
-    meshes,config=ablations(v,f,ev,ObjectiveSettings(),cancel,progress,full=reconstructed)
+    prior=None
+    if "anatomical-prior.npz" in manifest["run_artifacts"]:
+        independent=load("anatomical-prior.npz")
+        if "segments" in independent:
+            prior=AnatomicalRepresentation(independent["vertices"],independent["faces"],
+                independent["membership"],tuple(zip(independent["segment_groups"],independent["segments"])),
+                manifest["anatomy"])
+    meshes,config=ablations(v,f,ev,ObjectiveSettings(),cancel,progress,full=reconstructed,
+                            target=observation,prior=prior)
     report["ablation"]=config
     for name,(points,triangles) in meshes.items():
         report["cases"][name]=metrics(points,triangles,cancel,target=observation)

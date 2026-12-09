@@ -1442,7 +1442,8 @@ class EmpiricalWindow(QMainWindow):
         selection = self.artifact_stage.currentData() if self.artifact_rows else None
         stage = selection.split(":", 1)[1] if selection and selection.startswith(result.id + ":") else info["stage"]
         self.result_label.setText(f"{stage} · {result.id[:12]}")
-        grid = (f"Surface grid {metrics['surface_resolution']} · reference grid {info['settings']['grid']}"
+        grid = ("Independent MakeHuman source topology" if info["stage"]=="URP Anatomical Prior" else
+                f"Surface grid {metrics['surface_resolution']} · reference grid {info['settings']['grid']}"
                 if metrics.get("experimental_method") == "postXP" else f"Grid {info['settings']['grid']}")
         self.summary_label.setText(f"{metrics['vertices']:,} vertices · {metrics['triangles']:,} triangles · "
                                    f"{grid} · native pose · unknown absolute scale")

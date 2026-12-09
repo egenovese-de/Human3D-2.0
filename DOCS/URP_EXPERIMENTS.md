@@ -47,3 +47,8 @@ A badly registered prior can nearly eliminate the geometric benefit even as silh
 ## Windows integration retest
 
 Run 48359627467 completed controlled explicit/implicit/hybrid comparisons successfully, matching the local numerical results. Actual-model step stopped at native worker launch: a relative job directory was interpreted twice after changing the child process working directory. Fixed in f615a80 (resolve job directory and harness output root), with a dedicated locally passing regression in 7f4f247. Corrected lab run 48360783588 started. No final actual-model geometry score from this failed run.
+
+
+## P0-P2 real-photo regression reference
+
+Run 0a7050c5 (application revision 5e161ceb, single target, grid 1024) is the user-supplied pre-revision reference. Native/final silhouette IoU 0.8896063791 / 0.9554281782, unchanged vertex/face counts 756438 / 1512872. Re-run the same target with URP-P0-P1-P2-v2; use the manifest's initial/final region counts, per-area objective diagnostics, prior mesh, fixed initial-observation normal angle metrics and outer residuals. Do not equate silhouette fit or inferred normal compatibility with individual 3D anatomy. Ground truth was not supplied. Preserve earlier artifacts and compare the same viewport detail mode.

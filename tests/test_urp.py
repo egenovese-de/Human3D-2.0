@@ -172,7 +172,7 @@ class URPDeviceTests(unittest.TestCase):
             folder = Path(work).resolve()
             job = folder / "project" / "attempt"
             job.mkdir(parents=True)
-            relative = job.relative_to(Path.cwd())
+            relative = job.relative_to(Path.cwd().resolve())
             provider = DeviceProvider(folder, Path("python"), "cpu", {})
             def fake_worker(command, cancel, progress, *, cwd, log):
                 self.assertEqual(Path(command[4]), job)
@@ -552,3 +552,16 @@ class URPPriorityRegressionTests(unittest.TestCase):
             self.assertEqual(manifest["algorithm_revision"],"URP-P0-P1-P2-v2")
             self.assertIn("final-fused-evidence.npz",manifest["run_artifacts"])
             self.assertGreaterEqual(manifest["reconstruction"]["outer_iterations"],1)
+
+
+    def test_expanded_prior_morph_range_is_opt_in(self):
+        from unittest.mock import patch
+        from human3d.fitting import _optimize
+        def deform(_body,controls):
+            return controls.get("bust",0.)
+        score=lambda v:{"target":1.-(v-.875)**2}
+        with patch("human3d.fitting.deform_vertices",side_effect=deform),patch("human3d.fitting.validate_rebind"):
+            legacy,_=_optimize({},score,{},("bust",),(.25,.25,.25,.125))
+            urp,_=_optimize({},score,{},("bust",),(.25,.25,.25,.125),control_limit=1.)
+        self.assertEqual(legacy["bust"],.5)
+        self.assertEqual(urp["bust"],.875)

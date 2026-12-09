@@ -26,3 +26,17 @@ The native worker probes the actual model interpreter, resolves AUTO to CUDA:0 w
 MakeHuman asset manifest: DOCS/manifests/makehuman-v1.3.0.json (CC0-1.0, pinned upstream 1f508f6083b2f823dab15de924b3bde72e08d77c); reuse existing checked neutral/rig/morph data. PIFuHD uses its existing noncommercial CC BY-NC 4.0 asset terms; redistribution/use must respect the upstream licenses and existing runtime provisioning rules. BodyParts3D (CC BY-SA 2.1 JP) is not incorporated into URP. No additional learned body model or gated SMPL-X assets are introduced.
 
 URP is experimental. It does not infer individualized internal anatomy, measured absolute scale/depth or unseen surface detail. Fixed correspondences, orthographic projection and provisional cross-view association remain limitations. Optional unavailable evidence does not impose an anatomical acceptance gate. Cancellation and technical errors retain the immutable native checkpoint and any persisted numerical checkpoints.
+
+
+## Checkpoint: URP-P0-P1-P2-v2 (after first real-photo run)
+
+The real-photo run 0a7050c5 exposed misassigned regional vertices, saturated half-range canonical controls, weak resolution-dependent normal gradients and static correspondences. The revised path preserves the independent native checkpoint and uses:
+- complete pinned rig semantics and soft posed-skin correspondence in absolute geometric distance;
+- URP-only full signed range of existing morph controls, validated canonical body and inspectable prior artifact;
+- area quadrature and physical characteristic lengths for edge continuity/normal residuals;
+- radial section envelopes from the posed anatomical surface and long-bone axes; not measured internal tissue;
+- outer relinearization with refreshed visibility and correspondence, fixed native anchor, first exact linearized step then damped updates, experimental default four outer steps;
+- front/rear raster/channel hypotheses checked against the initial native surface using distinct spatial samples, fixed convention across outer iterations, inferred rear weight at most 0.25; ambiguous evidence remains unavailable;
+- immutable initial and final evidence, total elapsed time, effective weights, region changes, and fixed-initial-observation angular residuals. All evidence is correlated or inferred from photos; no new final-quality gate.
+
+The explicit native-connectivity solver remains the default. GPU reconstruction optimization and direct articulated multiview surface transfer remain outside qualified scope. The previous URP result remains readable.

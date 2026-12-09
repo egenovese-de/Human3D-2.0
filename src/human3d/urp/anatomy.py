@@ -144,10 +144,13 @@ def fit_prior(assets, store, views, raw, evidence, cancel, progress):
     check = lambda: check_cancel(cancel)
     controls, scores, alignments = {}, {}, {}
     note = None
+    fit_scores={}
     try:
         progress("Adapting independent canonical body to available photographs")
-        fitted = fit_shared(body, SharedEvidence(digest, tuple(usable), ()), checkpoint=check)
+        fitted = fit_shared(body, SharedEvidence(digest, tuple(usable), ()), checkpoint=check,
+                            control_limit=1.)
         controls, scores, alignments = fitted.fit.controls, fitted.scores, fitted.alignments
+        fit_scores={"bootstrap_iou":fitted.fit.bootstrap_iou,"fitted_iou":fitted.fit.fitted_iou}
     except (ValueError, RuntimeError, OSError, np.linalg.LinAlgError) as error:
         check_cancel(cancel)
         note = str(error)
@@ -206,6 +209,9 @@ def fit_prior(assets, store, views, raw, evidence, cancel, progress):
         {"status": "available", "source": "verified MakeHuman neutral mesh, rig and native morph basis",
          "frozen_body_digest": digest, "source_asset_digests": body["source_asset_digests"],
          "controls": controls, "canonical_fit_scores": scores, "articulated_cameras": cameras,
+         "fit_summary":fit_scores,"control_limit":1.,
+         "saturated_controls":[name for name,value in controls.items() if abs(value)>=.999],
+         "controls_beyond_legacy_limit":[name for name,value in controls.items() if abs(value)>.5],
          "unmapped_bones": sorted(name for name in rig["bones"] if bone_region(name)=="unassigned"),
          "prior_region_vertices": {name:int((membership.argmax(1)==i).sum()) for i,name in enumerate(REGIONS)},
          "target_camera": {"rotation": rot.tolist(), "scale": scale, "translation": (shift+[0,0,z]).tolist()},

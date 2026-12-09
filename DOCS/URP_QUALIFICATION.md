@@ -25,3 +25,8 @@ Desktop: use Generate Unified 3D with target and selected supporting views, AUTO
 ## Remaining limits
 
 Real-photo anatomical quality, high-resolution runtime/memory performance, actual articulated support-to-native geometry transfer, backside normal use and GPU hardware remain unqualified. The prior is image-adapted, not measured individual anatomy. A failed prior fit can still produce an experimental photo/native result, explicitly marked partial. No runtime anatomical quality gate is introduced. Existing pipeline behavior is not replaced.
+
+
+## Real-photo audit and priority revision
+
+First user Windows CPU run 0a7050c5: grid 1024, 756438 vertices / 1512872 triangles, 255.892 s total, native silhouette IoU 0.8896064, final 0.9554282; not a 3D quality pass. The report exposed missing/misclassified arm regions, six saturated 0.5 morph controls, negligible angular energy relative to positional terms, and one static correspondence solve. The P0-P2 revision implements the architecture checkpoint above; controlled regression and actual CPU fixture qualification are distinct from a new private real-photo test. A rear normal calibration may remain ambiguous: this is reported, not silently treated as a measured rear photograph.

@@ -171,7 +171,9 @@ def _mean(scores, weights=None):
 
 
 def _optimize(body, score, controls, supported, steps, *, weights=None, measurement_penalty=None,
-              checkpoint=lambda: None):
+              checkpoint=lambda: None, control_limit=.5):
+    if not 0 < control_limit <= 1:
+        raise ValueError("invalid_morph_control_limit")
     checkpoint()
     initial = deform_vertices(body, controls)
     best = score(initial)
@@ -186,7 +188,7 @@ def _optimize(body, score, controls, supported, steps, *, weights=None, measurem
             checkpoint()
             center = controls.get(name, 0)
             for value in (center - step, center + step):
-                if abs(value) > 0.5:
+                if abs(value) > control_limit:
                     continue
                 candidate = controls | {name: value}
                 vertices = deform_vertices(body, candidate)
@@ -267,7 +269,8 @@ def _refine_silhouette_cameras(body, vertices, masks, alignments, *, checkpoint=
     return refined
 
 
-def fit_shared(body, evidence, *, checkpoint=lambda: None, preview=lambda vertices: None):
+def fit_shared(body, evidence, *, checkpoint=lambda: None, preview=lambda vertices: None,
+               control_limit=.5):
     checkpoint()
     alignments, _ = refine_views(body, evidence, checkpoint=checkpoint)
     masks = {view.ref.photo_id: view.mask for view in evidence.views
@@ -288,11 +291,17 @@ def fit_shared(body, evidence, *, checkpoint=lambda: None, preview=lambda vertic
     coarse = _scorer(body, masks, alignments, neutral, edge=128, evidence=evidence)
     objective = _scorer(body, masks, alignments, neutral, evidence=evidence)
     seed, _ = _optimize(body, coarse, {}, supported, (0.25,), weights=weights,
-                        measurement_penalty=measurement_penalty, checkpoint=checkpoint)
+                        measurement_penalty=measurement_penalty, checkpoint=checkpoint,
+                        control_limit=control_limit)
     if _mean(scorer(deform_vertices(body, seed)), weights) < _mean(baseline_scores, weights):
         seed = {}
-    controls, _ = _optimize(body, objective, seed, supported, (0.25, 0.125), weights=weights,
-                            measurement_penalty=measurement_penalty, checkpoint=checkpoint)
+    # The legacy lane retains exactly its previous search schedule.
+    # URP can use the full signed range of verified morphs instead of
+    # saturating at the historical half-range for the independent prior.
+    steps=(.25,.25,.25,.125,.0625) if control_limit>.5 else (.25,.125)
+    controls, _ = _optimize(body, objective, seed, supported, steps, weights=weights,
+                            measurement_penalty=measurement_penalty, checkpoint=checkpoint,
+                            control_limit=control_limit)
     vertices = deform_vertices(body, controls)
     best = _scorer(body, masks, alignments, vertices)(vertices)
     if _mean(best) < _mean(baseline_scores):
@@ -306,8 +315,10 @@ def fit_shared(body, evidence, *, checkpoint=lambda: None, preview=lambda vertic
     refined, _ = refine_views(adjusted, evidence, checkpoint=checkpoint)
     if masks.keys() <= refined.keys():
         second = _scorer(body, masks, refined, vertices, evidence=evidence)
-        candidate, _ = _optimize(body, second, controls, supported, (0.125,), weights=weights,
-                                 measurement_penalty=measurement_penalty, checkpoint=checkpoint)
+        candidate, _ = _optimize(body, second, controls, supported,
+                                 (.125,.0625) if control_limit>.5 else (.125,), weights=weights,
+                                 measurement_penalty=measurement_penalty, checkpoint=checkpoint,
+                                 control_limit=control_limit)
         revised = deform_vertices(body, candidate)
         scores = _scorer(body, masks, refined, revised)(revised)
         if _mean(scores) > _mean(best) + 1e-6:

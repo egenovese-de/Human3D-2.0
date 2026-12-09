@@ -374,6 +374,23 @@ def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,p
     diagnostics["initial_region_counts"]={name:int((evidence.groups==i).sum()) for i,name in enumerate(REGIONS)}
     diagnostics["region_assignment_changes"]=int(np.count_nonzero(evidence.groups!=final_evidence.groups))
     diagnostics["linear_iterations_total"]=sum(h["linear_iterations"] for h in history)
+    from .anatomy import vertex_normals
+    vn0=vertex_normals(anchor,faces)
+    vn1=vertex_normals(current,faces)
+    diagnostics["normal_alignment_fixed_initial_observations"]={}
+    if evidence.normal_sides is not None:
+        for i,name in ((1,"front"),(2,"back")):
+            ids=(evidence.normal_sides==i)&(evidence.detail_weight>0)
+            if ids.any():
+                target_n=evidence.detail_normals[ids]
+                def angles(vn):
+                    cos=np.clip(np.einsum("ij,ij->i",vn[ids],target_n),-1,1)
+                    angle=np.degrees(np.arccos(cos))
+                    return {"weighted_mean_degrees":float(np.average(angle,weights=evidence.detail_weight[ids])),
+                            "median_degrees":float(np.median(angle))}
+                diagnostics["normal_alignment_fixed_initial_observations"][name]={
+                    "vertices":int(ids.sum()),"before":angles(vn0),"after":angles(vn1),
+                    "scope":"same initially associated predicted normals, not measured 3D truth"}
     diagnostics["effective_weights"]={"anatomy_mean":float(final_evidence.anatomy_weight.mean()),
         "photo_mean":float(final_evidence.photo_weight.mean()),"normal_mean":float(final_evidence.detail_weight.mean()),
         "volume_mean":float(final_evidence.volume_weights.mean()) if final_evidence.volume_weights is not None else 0.}
