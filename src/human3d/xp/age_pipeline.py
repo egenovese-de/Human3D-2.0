@@ -5,6 +5,9 @@ import numpy as np
 from scipy import ndimage
 
 from .age import REVISION, Observation, scaffold, solve, cage_mesh, FEATURE_NAMES, FEATURES, attachments
+from .age_profiles import (profile_arrays, atlas_reference_mesh, ATLAS_NOTE, SOURCE_REVISION,
+                           STRUCTURAL_IDS,TISSUE_IDS)
+from .age_atlas_data import ATLAS
 from .backend import check_cancel
 from .highpoly_mesh import BLOCK
 from .highpoly_photo import project, rasterize
@@ -94,6 +97,7 @@ class AGEAttempt:
         self.vertices,self.faces=vertices,faces
         self.folder=Path(folder)
         self.entries=[]
+        self.joints=np.asarray(joints,float).copy()
         self.cancel=attempt.cancel
         attempt.progress("AGE: inferring pose-relative anatomical scaffold")
         self.structures,self.group,self.edges,self.lengths,self.graph=scaffold(
@@ -107,11 +111,34 @@ class AGEAttempt:
                             fallback_frame=np.array([s.inferred for s in self.structures]),
                             mobility=np.array([s.mobility for s in self.structures]),
                             anatomical_group=self.group,attachments=np.asarray(attachments(self.structures),dtype=np.int32).reshape(-1,2),
-                            feature_names=np.array(FEATURE_NAMES),landmarks=joints)
+                            feature_names=np.array(FEATURE_NAMES),landmarks=joints,
+                            **profile_arrays(self.structures))
         self.initial=attempt.publish("postXP AGE · Initial anatomical scaffold",cage_mesh(self.structures),
                                      self.metadata(visualization_only=True),raw.id,[data],
                                      processing_stage="AGE initial anatomical scaffold")
         attempt.regional.append(self.initial.id)
+        self.publish_atlas()
+
+    def publish_atlas(self,coefficients=None):
+        stage="Initial" if coefficients is None else "Adapted"
+        for kind,ids in (("structural",STRUCTURAL_IDS),("soft tissue",TISSUE_IDS)):
+            check_cancel(self.cancel)
+            reference=atlas_reference_mesh(self.structures,self.joints,kind,coefficients,FEATURES)
+            if reference is None:
+                continue
+            geometry,owners=reference
+            path=self.folder/f"age-atlas-{kind.replace(' ','-')}-{stage.lower()}.npz"
+            np.savez_compressed(path,face_fma_id=owners,source_ids=np.array(ids),
+                                source_blob_sha=np.array([ATLAS[id]["sha"] for id in ids]),
+                                source_triangles=np.array([ATLAS[id]["source_triangles"] for id in ids]),
+                                source_revision=np.asarray(SOURCE_REVISION))
+            artifact=self.attempt.publish(f"postXP AGE · {stage} {kind} atlas reference",geometry,
+                                         self.metadata(visualization_only=True,reference_only=True,
+                                                       atlas_reference_kind=kind,atlas_reference_stage=stage,
+                                                       atlas_source_ids=list(ids)),
+                                         self.initial.id,[path],
+                                         processing_stage=f"AGE {stage.lower()} {kind} atlas reference")
+            self.attempt.regional.append(artifact.id)
 
     def metadata(self,**kwargs):
         return dict(experimental_method="postXP",architecture="AGE",region=FULL,
@@ -119,7 +146,10 @@ class AGEAttempt:
                     surface_resolution=self.attempt.settings.resolution,
                     geometry_frame="target camera",
                     anatomical_structures=[s.name for s in self.structures],
-                    scaffold_note="Inferred reference frames/cross-sections; not measured internal anatomy.",
+                    scaffold_note="Shared asymmetric subject-derived cross-sections. "+ATLAS_NOTE,
+                    anatomical_atlas_revision=SOURCE_REVISION,
+                    anatomical_atlas_license="CC-BY-SA-2.1-JP",
+                    anatomical_atlas_attribution="BodyParts3D, © The Database Center for Life Science",
                     **kwargs)
 
     def collect(self,chart,candidate,front,camera,foreground,normal_map,transform):
@@ -190,6 +220,7 @@ class AGEAttempt:
                                  self.metadata(visualization_only=True,normal_term=normal_term,relational_guidance=relations),
                                  self.initial.id,[path],processing_stage="AGE adapted anatomical scaffold")
             attempt.regional.append(cage.id)
+            self.publish_atlas(coefficients)
         points,arrays,stats=solve(self.vertices,self.faces,self.structures,self.group,self.edges,self.lengths,
                                    self.graph,self.entries,self.cancel,attempt.progress,normal_term=normal_term,
                                    relations=relations,on_field=persist_field,

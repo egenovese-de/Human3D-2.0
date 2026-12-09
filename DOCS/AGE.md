@@ -4,8 +4,10 @@
 
 AGE is a third surface application method. Cut & Replace and Blender Shrinkwrap
 retain their original code paths. The photo view/normal/chart cache keys are shared.
-AGE does not load an anatomical template or MakeHuman; it works on the native mesh
-and the already integrated photographic charts.
+AGE v3 includes a small attributed BodyParts3D anatomical reference atlas, separate
+from the subject mesh. It does not fit/replace the subject using a population skin
+template or MakeHuman; it works on the native mesh and integrated photographic charts.
+See [AGE v3 anatomical representation](AGE_V3.md) for asset provenance, scope and limitations.
 
 Baseline: `348b0469ddadfa3c99c0df129fc94f299601f90a`.
 The first AGE revision `3c70f9651c159f751749900c6da660b6144db9ec` and
@@ -62,7 +64,8 @@ the exact scaffold and directional observations, and exports full AGE, without t
 additional constructive normals, and without the anatomical relationship mechanism.
 The already reconstructed photographic charts are unchanged in each ablation.
 Use `--intersections` explicitly for expensive full-resolution contact diagnostics.
-The module refuses an incompatible AGE revision rather than silently mixing algorithms.
+The module loads saved v2 or v3 frames, preserving the corresponding representation;
+other incompatible revisions are refused rather than silently mixing algorithms.
 Each case publishes a volumetric-field OBJ, adapted scaffold OBJ, final OBJ and
 numeric provenance; reports identify source artifacts and solver status.
 

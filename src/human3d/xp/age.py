@@ -1,21 +1,24 @@
-"""AGE v1: pose-relative, anatomically indexed volumetric displacement fields.
+"""AGE v3: atlas-informed subject-adaptive volumetric displacement fields.
 
-All lengths are native XP units. Internal axes and cross-sectional cages are
-inferred computational references, not measured skeleton or tissue boundaries.
-No template, anatomical acceptance gate, or population dimension is used.
+All lengths are native XP units. Atlas-derived structures are inferred
+reference anatomy, not measured skeleton or tissue boundaries. Subject geometry
+determines envelope dimensions. No template replacement or quality gate.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import numpy as np
 from scipy import sparse
 from scipy.sparse.csgraph import dijkstra
 from time import perf_counter
 from .age_solver import I3, pcg, solve_blocks, sufficient_memory
+from .age_profiles import (Profile, torso_pairs, torso_domains, build_profiles,
+                           profile_arrays, SOURCE_REVISION, trunk_reference_field)
 
 from .backend import check_cancel
 from .highpoly_mesh import BLOCK
 from .postxp_views import REGIONS, segments
 
-REVISION = "age-anatomical-field-v2"
+LEGACY_REVISION = "age-anatomical-field-v2"
+REVISION = "age-structural-profile-v3"
 TORSO = ("thorax", "abdomen", "pelvis")
 # Relational anatomy: attachments, not prescribed shape or displacement.
 RELATIONS = (("skull","neck"),("neck","thorax"),("thorax","abdomen"),("abdomen","pelvis")) + tuple(
@@ -74,6 +77,8 @@ class Structure:
     # Lower structural mobility means stronger reference regularization;
     # all tissue amplitudes are fitted, not anatomically prescribed.
     mobility: float
+    profile: Profile | None = None
+    profile_mode: bool = False
 
     def coordinates(self, points):
         return ((points-self.origin) @ self.axes.T) / self.scales
@@ -82,6 +87,14 @@ class Structure:
         return (coords*self.scales) @ self.axes + self.origin
 
     def basis(self, points):
+        if self.profile is not None:
+            local=(points-self.origin)@self.axes.T
+            t,u,v=self.profile.coordinates(local)
+            left=(1+np.tanh(2*u))/2
+            front,back=np.maximum(v,0)**2,np.maximum(-v,0)**2
+            sectors=np.column_stack((front*left,front*(1-left),back*left,back*(1-left)))
+            sectors*=self.profile.sector_windows(local[:,0])
+            return np.column_stack((np.ones_like(t),t,u,v,t*u,t*v,sectors))
         t,u,v = self.coordinates(points).T
         zero = np.zeros_like(t)
         if self.name in TORSO:
@@ -91,6 +104,20 @@ class Structure:
         else:
             sectors = (zero,zero,zero,zero)
         return np.column_stack((np.ones_like(t),t,u,v,t*u,t*v,*sectors))
+
+    def local_mobility(self,points):
+        if self.profile is None:
+            return np.full(len(points),self.mobility)
+        local=(points-self.origin)@self.axes.T
+        _,u,v=self.profile.coordinates(local)
+        # Numerical soft-tissue prior, not measured material stiffness.
+        # Atlas-supported superficial sectors remain more mobile than the
+        # inferred support axis. No prescribed volume, symmetry or amplitude.
+        windows=self.profile.sector_windows(local[:,0])
+        sector=np.where(v>=0,np.where(u>=0,0,1),np.where(u>=0,2,3))
+        support=windows[np.arange(len(local)),sector]
+        radial=np.minimum(1.,np.sqrt(u*u+v*v))
+        return self.mobility*(.75+.5*radial*support)
 
 
 @dataclass(frozen=True)
@@ -118,7 +145,7 @@ def graph_matrix(edges,length,n):
     return sparse.coo_matrix((np.tile(length,2),(np.r_[a,b],np.r_[b,a])),shape=(n,n)).tocsr()
 
 
-def scaffold(vertices,faces,joints,face_labels,cancel):
+def scaffold(vertices,faces,joints,face_labels,cancel,*,adaptive=True):
     """Infer pose axes from landmark segments and native cross-section support.
 
     Unlabelled surface samples inherit a reachable labelled anatomical domain
@@ -140,6 +167,8 @@ def scaffold(vertices,faces,joints,face_labels,cancel):
             pair = joints[[a+i,b+i]]
             if np.isfinite(pair).all() and np.linalg.norm(pair[1]-pair[0])>1e-12:
                 pairs[side+" "+name] = tuple(pair)
+    if adaptive:
+        pairs.update(torso_pairs(joints))
     # Derive anterior from anatomical left/right and cranio-caudal direction,
     # not from a fixed camera Z or global vertical.
     torso = joints[[11,12,23,24]]
@@ -177,6 +206,8 @@ def scaffold(vertices,faces,joints,face_labels,cancel):
     if not names:
         names=["unassigned"]
         group[:]=0
+    if adaptive:
+        group=torso_domains(points,group,names,joints)
     structures=[]
     for k,name in enumerate(names):
         check_cancel(cancel)
@@ -221,6 +252,8 @@ def scaffold(vertices,faces,joints,face_labels,cancel):
         scales=np.r_[half,np.maximum(radii,floor)]
         mobility=1. if name in TORSO else .5 if name=="skull" or "lower leg" in name else .75
         structures.append(Structure(name,origin,axes,scales,start,end,inferred,mobility))
+    if adaptive:
+        structures=build_profiles(structures,points,group,joints,floor,cancel)
     return structures,group,edges,lengths,graph
 
 
@@ -344,7 +377,16 @@ def anatomical_edge_weights(points,edges,lengths,structures,group,relations):
     longitudinal=(np.abs(np.einsum("ij,ij->i",direction,axes[group[i]]))+
                   np.abs(np.einsum("ij,ij->i",direction,axes[group[j]])))/2
     mobility=np.array([s.mobility for s in structures])
-    local_mobility=(mobility[group[i]]+mobility[group[j]])/2
+    if any(s.profile_mode for s in structures):
+        per_vertex=mobility[group].copy()
+        for k,s in enumerate(structures):
+            ids=np.flatnonzero(group==k)
+            for start in range(0,len(ids),BLOCK):
+                selected=ids[start:start+BLOCK]
+                per_vertex[selected]=s.local_mobility(points[selected])
+        local_mobility=(per_vertex[i]+per_vertex[j])/2
+    else:
+        local_mobility=(mobility[group[i]]+mobility[group[j]])/2
     metric=(scale/lengths)**2*(.5+longitudinal)
     if relations:
         linked=group[i]==group[j]
@@ -354,7 +396,7 @@ def anatomical_edge_weights(points,edges,lengths,structures,group,relations):
     return metric*local_mobility,metric/local_mobility
 
 
-def fit_field(points,B,structures,mass,delta,normals,edges,precision,force_data,cancel,*,normal_term=True,relations=True,strain=None):
+def fit_field(points,B,structures,mass,delta,normals,edges,precision,force_data,cancel,*,normal_term=True,relations=True,strain=None,group=None):
     """Fit vector-valued anatomical free-form deformation coefficients.
 
     Surface positions and edge tangency both contribute to the objective.
@@ -401,10 +443,24 @@ def fit_field(points,B,structures,mass,delta,normals,edges,precision,force_data,
             other=np.stack((t.start,t.end))
             a,b=np.unravel_index(np.argmin(np.linalg.norm(ends[:,None]-other[None],axis=2)),(2,2))
             p=(ends[a]+other[b])/2
-            row=np.zeros(k)
-            row[i*FEATURES:(i+1)*FEATURES]=s.basis(p[None])[0]
-            row[j*FEATURES:(j+1)*FEATURES]=-t.basis(p[None])[0]
-            H+=strength*8*np.outer(row,row)
+            anchors=p[None]
+            if group is not None and s.profile is not None and t.profile is not None:
+                # Fit continuity over actual native contact edges, not one
+                # arbitrary closest pair of segment endpoints. Sort by
+                # circumferential angle to retain independent front/back/side.
+                ea,eb=edges.T
+                seam=((group[ea]==i)&(group[eb]==j))|((group[ea]==j)&(group[eb]==i))
+                if seam.any():
+                    mid=(points[ea[seam]]+points[eb[seam]])/2
+                    local=(mid-p)@s.axes.T
+                    phi=np.arctan2(local[:,2],local[:,1])
+                    order=np.argsort(phi,kind="stable")
+                    selected=order[np.linspace(0,len(order)-1,min(len(order),24),dtype=int)]
+                    anchors=mid[selected]
+            row=np.zeros((len(anchors),k))
+            row[:,i*FEATURES:(i+1)*FEATURES]=s.basis(anchors)
+            row[:,j*FEATURES:(j+1)*FEATURES]=-t.basis(anchors)
+            H+=strength*8*(row.T@row)/len(anchors)
     system+=np.kron(np.eye(3),H)
     # Constructive radial adaptation: couple lateral and AP relative strain
     # in the inferred local cross-section. It is a soft direction-dependent
@@ -416,7 +472,10 @@ def fit_field(points,B,structures,mass,delta,normals,edges,precision,force_data,
         row[:,i*FEATURES+2]=s.axes[1]*scale/s.scales[1]
         row[:,i*FEATURES+3]=-s.axes[2]*scale/s.scales[2]
         row=row.ravel()
-        system+=strength*12*s.mobility*np.outer(row,row)
+        # v3 has independent subject-derived asymmetric cross-sections.
+        # Do not impose equal lateral and AP strain on that field.
+        if s.profile is None:
+            system+=strength*12*s.mobility*np.outer(row,row)
     if normal_term:
         chosen,norm,w=normal_edges(edges,normals,mass/normalizer)
         for start in range(0,len(chosen),BLOCK):
@@ -537,6 +596,10 @@ def decompose(points,delta,structures,group):
         ids=np.flatnonzero(group==k)
         local=s.coordinates(points[ids])
         transverse=local[:,1:]*s.scales[1:]
+        if s.profile is not None:
+            physical=(points[ids]-s.origin)@s.axes.T
+            center=s.profile.center(physical[:,0])
+            transverse=physical[:,1:]-center
         length=np.linalg.norm(transverse,axis=1)
         radial=np.divide(transverse,length[:,None],out=np.zeros_like(transverse),where=length[:,None]>0)
         # At the axis radial/tangential are undefined; use the local lateral
@@ -550,25 +613,57 @@ def decompose(points,delta,structures,group):
 
 
 def cage_mesh(structures,coefficients=None):
-    """Triangular visualization of inferred cross-sectional reference volumes.
+    """Actual subject profile envelopes; legacy frames only for v2 replay.
 
-    Not a measured internal structure or an alternative reconstructed body.
-    Coefficients define a volumetric displacement inside and around each cage.
+    No profile triangles are inserted into the reconstructed native shell.
     """
     points,faces=[],[]
+    offset=0
     angles=np.arange(16)*2*np.pi/16
+    names=[s.name for s in structures]
+    trunk=[structures[names.index(name)] for name in TORSO if name in names]
+    shared=len(trunk)==3 and all(s.profile is not None for s in trunk)
+    # One continuous torso envelope: exact same section field and no duplicated
+    # independent rings at the thorax/abdomen/pelvis transition.
+    if shared:
+        ref=trunk[0]
+        if not all(np.allclose(s.axes,ref.axes) and np.allclose(
+                s.profile.stations+(s.origin-ref.origin)@ref.axes[0],
+                ref.profile.stations) for s in trunk):
+            shared=False
+    if shared:
+        bounds=[s.profile.bounds+(s.origin-ref.origin)@ref.axes[0] for s in trunk]
+        full=replace(ref.profile,bounds=np.array([min(b[0] for b in bounds),max(b[1] for b in bounds)]))
+        coords,f=full.ring_mesh(ref.origin,ref.axes)
+        if coefficients is not None:
+            coords+=trunk_reference_field(coords,structures,coefficients,FEATURES)
+        points.append(coords);faces.append(f)
+        offset=len(coords)
     for k,s in enumerate(structures):
-        local=np.concatenate([np.column_stack((np.full(16,t),np.cos(angles),np.sin(angles))) for t in (-1.,0.,1.)])
-        coords=s.world(local)
+        if shared and s.name in TORSO:
+            continue
+        if s.profile is not None:
+            coords,f=s.profile.ring_mesh(s.origin,s.axes)
+        else:
+            if s.profile_mode:
+                # A landmark without attributed native geometry is not a
+                # measured volume. Do not display a fabricated cylinder.
+                continue
+            local=np.concatenate([np.column_stack((np.full(16,t),np.cos(angles),np.sin(angles))) for t in (-1.,0.,1.)])
+            coords=s.world(local)
+            f=[]
+            for ring in range(2):
+                for i in range(16):
+                    aa=ring*16+i;bb=ring*16+(i+1)%16
+                    f.extend(((aa,bb,bb+16),(aa,bb+16,aa+16)))
+            f=np.asarray(f,np.int32)
         if coefficients is not None:
             coords+=s.basis(coords)@coefficients[k*FEATURES:(k+1)*FEATURES]
-        offset=len(points)*48
-        for ring in range(2):
-            for i in range(16):
-                a=offset+ring*16+i;b=offset+ring*16+(i+1)%16
-                faces.extend(((a,b,b+16),(a,b+16,a+16)))
-        points.append(coords)
-    return np.concatenate(points),np.asarray(faces,np.int32)
+        points.append(coords);faces.append(f+offset)
+        offset+=len(coords)
+    if not points:
+        return np.empty((0,3)),np.empty((0,3),np.int32)
+    return np.concatenate(points),np.concatenate(faces)
 
 
 def solve(vertices,faces,structures,group,edges,lengths,graph,entries,cancel,progress=lambda _:None,
@@ -582,7 +677,7 @@ def solve(vertices,faces,structures,group,edges,lengths,graph,entries,cancel,pro
     progress("AGE: fitting volumetric anatomical field")
     weights=anatomical_edge_weights(points,edges,lengths,structures,group,relations)
     coefficients,base=fit_field(points,B,structures,mass,delta,normals,edges,precision,force,cancel,
-                                normal_term=normal_term,relations=relations,strain=weights[1])
+                                normal_term=normal_term,relations=relations,strain=weights[1],group=group)
     del B
     if on_field is not None:
         on_field(points+base,coefficients,influence)
@@ -623,4 +718,13 @@ def solve(vertices,faces,structures,group,edges,lengths,graph,entries,cancel,pro
                 influence_indices=influence.indices,influence_indptr=influence.indptr,
                 influence_shape=np.array(influence.shape),source_photos=np.array([e.source for e in entries]),
                 source_regions=np.array([e.region for e in entries]))
+    if any(s.profile_mode for s in structures):
+        arrays.update(profile_arrays(structures))
+        stats.update(anatomical_reference_source="BodyParts3D 3.0",anatomical_reference_revision=SOURCE_REVISION,
+                     adaptive_profiles=True,profile_support=[
+                         dict(name=s.name,vertices=int((group==k).sum()),
+                              angular_sample_fraction=float((s.profile.support>0).mean()) if s.profile is not None else 0.,
+                              shared_trunk_profile=s.name in TORSO and s.profile is not None,
+                              reference_volume_available=s.profile is not None)
+                         for k,s in enumerate(structures)])
     return after,arrays,stats

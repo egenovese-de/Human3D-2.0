@@ -143,6 +143,22 @@ def run(output):
                          sampled_peak_process_tree_bytes=peak,difference_from_full_rms=rms(points-base),
                          transverse_displacement_rms=rms((points-v)[:,:2]),
                          component_rms=np.sqrt(np.mean(data["anatomical_displacement_components"]**2,axis=0)).tolist())
+    legacy_state=scaffold(v,f,j,labels,cancel,adaptive=False)
+    (legacy,legacy_data,legacy_stats),duration,peak=measured(lambda:solve(v,f,*legacy_state,entries,cancel))
+    write_obj(folder/"legacy-v2.obj",legacy,f)
+    c,cf=cage_mesh(legacy_state[0]);write_obj(folder/"legacy-v2-scaffold.obj",c,cf)
+    torso["legacy-v2"]=dict(**legacy_stats,**measure(legacy,f,cancel,intersections=True),
+                            elapsed_seconds=duration,sampled_peak_process_tree_bytes=peak,
+                            difference_from_full_rms=rms(legacy-base),
+                            transverse_displacement_rms=rms((legacy-v)[:,:2]))
+    torso["full"]["self_intersections"]=measure(base,f,cancel,intersections=True)["self_intersections"]
+    from human3d.xp.age_profiles import atlas_reference_mesh
+    for kind in ("structural","soft tissue"):
+        ref=atlas_reference_mesh(state[0],j,kind)
+        if ref is not None:
+            (av,af),owners=ref
+            write_obj(folder/("atlas-"+kind.replace(" ","-")+".obj"),av,af)
+            np.savez_compressed(folder/("atlas-"+kind.replace(" ","-")+".npz"),face_fma_id=owners)
     report["connected_torso_fixture"]=torso
     report["resource_note"]="Sampled total working set at 50 ms intervals, including observable subprocesses; not exact peak or isolated incremental allocation."
     write_json(output/"report.json",report)

@@ -11,7 +11,8 @@ from time import perf_counter
 import numpy as np
 
 from ..reconstruction import write_json
-from .age import REVISION, Structure, Observation, graph_edges, graph_matrix, solve, cage_mesh
+from .age import REVISION, LEGACY_REVISION, Structure, Observation, graph_edges, graph_matrix, solve, cage_mesh
+from .age_profiles import read_profile
 from .backend import check_cancel
 from .highpoly import HighPolyService
 from .highpoly_mesh import mapped_mesh,write_obj
@@ -21,16 +22,17 @@ from .service import verified
 
 def read_evidence(result,lookup):
     details=result.metadata["diagnostics"]
-    if details.get("surface_application_revision")!=REVISION or details.get("processing_stage")!="Final SuperMesh":
+    if details.get("surface_application_revision") not in (REVISION,LEGACY_REVISION) or details.get("processing_stage")!="Final SuperMesh":
         raise ValueError("Select a final AGE result produced by the current AGE revision.")
     raw=lookup[details["reference_result"]]
     initial=next(lookup[r] for r in details["regional_results"]
                  if "age-scaffold.npz" in lookup[r].metadata["artifacts"])
     with np.load(verified(initial,"age-scaffold.npz"),allow_pickle=False) as data:
-        structures=[Structure(str(name),origin,axes,scales,endpoints[0],endpoints[1],bool(fallback),float(mobility))
-                    for name,origin,axes,scales,endpoints,fallback,mobility in zip(
+        structures=[Structure(str(name),origin,axes,scales,endpoints[0],endpoints[1],bool(fallback),float(mobility),
+                              read_profile(data,i),bool(data["profile_mode"][i]) if "profile_mode" in data else False)
+                    for i,(name,origin,axes,scales,endpoints,fallback,mobility) in enumerate(zip(
                         data["names"],data["origins"],data["axes"],data["scales"],data["endpoints"],
-                        data["fallback_frame"],data["mobility"])]
+                        data["fallback_frame"],data["mobility"]))]
         group=data["anatomical_group"]
     entries=[]
     for source in details["replacement_sources"]:

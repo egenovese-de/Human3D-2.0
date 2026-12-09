@@ -689,6 +689,7 @@ class SuperMeshDesktopTests(unittest.TestCase):
                 result=window.active_result
                 details=result.metadata["diagnostics"]
                 self.assertEqual(details["surface_application_method"],ANATOMICAL_GUIDANCE)
+                self.assertTrue(details["age_statistics"]["adaptive_profiles"])
                 self.assertGreater(details["age_statistics"]["observed_vertices"],0)
                 self.assertTrue(window.actions["Export 3D"].isEnabled())
                 lookup={r.id:r for r in window.highpoly_service.results()}
