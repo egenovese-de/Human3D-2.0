@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$WithHistoricalAssets)
+param([switch]$WithHistoricalAssets, [switch]$PoseOnly)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $local = Join-Path $PSScriptRoot 'local-data'
@@ -31,10 +31,15 @@ try {
     $env:OPENBLAS_NUM_THREADS = '1'
     $env:OMP_NUM_THREADS = '1'
     $runtime = Join-Path $local 'm7-runtime'
+    if ($WithHistoricalAssets -and $PoseOnly) { throw "Choose one asset scope." }
     if ($WithHistoricalAssets) {
         & $python tools/provision_m7_assets.py $runtime
-    } else {
+    } elseif ($PoseOnly) {
         & $python tools/provision_m7_assets.py $runtime --pose-only
+    } else {
+        # URP needs the small verified baseline mesh, rig and morph assets.
+        # The historical full native target archive remains opt-in.
+        & $python tools/provision_m7_assets.py $runtime --baseline-only
     }
     Confirm-Exit 'Runtime asset provisioning'
     & $python -c "from pathlib import Path; from human3d.vision import _NativePoseLandmarker; detector = _NativePoseLandmarker(Path('local-data/m7-runtime/pose.task'), segmentation=True); detector.close()"

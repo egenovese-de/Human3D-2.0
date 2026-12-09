@@ -32,4 +32,5 @@
 | URP-P1-02 | Calibrate front/rear normal coordinate hypotheses and weight inferred rear evidence | IMPLEMENTED; MODEL VALIDATION PENDING |
 | URP-P1-03 | Introduce independent radial anatomical shape constraints | IMPLEMENTED |
 | URP-P2-01 | Display complete run duration and manifest diagnostics | IMPLEMENTED |
-| URP-P2-02 | Qualify controlled and real-photo regressions | AUTOMATED TESTS ADDED; CI AND REAL PHOTO PENDING |
+| URP-P2-02 | Qualify controlled and real-photo regressions | 213 CONTROLLED TESTS PASS; ACTUAL CPU PARTIAL; FINAL CI AND REAL PHOTO PENDING |
+| URP-P2-03 | Provision minimal verified anatomical assets in ordinary URP installation | IMPLEMENTED |
