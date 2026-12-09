@@ -30,3 +30,16 @@ All cases: two components, no boundary/nonmanifold edges, no zero-area/duplicate
 ## Actual full comparison
 
 tools/qualify_urp_full.py runs actual PIFuHD, URP, B00 and U00–U05 ablations from stored evidence, optionally B01 Cut & Replace, B02 Shrinkwrap and B03 AGE with their existing dependencies. Separate lab/urp-full workflow on identical smoke fixture and grid 128. Run 48358239131 failed during Windows USDZ test cleanup due to open package mapping; fixed via disposable verification process. Run 48358787085 passed 206 regression tests and executed geometric variants but failed while serializing NumPy implicit grid integers. Corrected in b5e623a and lab 78faff1. Retest run 48359627467 started; full actual-model comparison has not yet been verified. Private real-photo ground truth is unavailable.
+
+## Controlled sensitivity checks
+
+Same ellipsoid fixture and objective settings; local execution of the integrated solver.
+
+| Condition | Initial IoU | Final IoU | Initial candidate RMS | Final candidate RMS |
+|---|---:|---:|---:|---:|
+| Distorted native, no prior | 0.788188 | 0.923023 | 0.045557 | 0.034796 |
+| Prior displaced +0.15 X/+0.10 Z (segments unchanged) | 0.788188 | 0.899599 | 0.045557 | 0.045265 |
+| Exact native reference, imperfect prior | 1.000000 | 0.984221 | 0 | 0.006389 |
+| Missing normal map | 0.788188 | 0.934134 | 0.045557 | 0.030260 |
+
+A badly registered prior can nearly eliminate the geometric benefit even as silhouette agreement improves. An initially exact surface can be degraded by regularized photo/prior constraints. This is a material limitation of one-pass correspondence and imperfect prior evidence. No universal improvement claim or runtime quality gate follows from these experiments; assess actual input cases and retain independently inspectable native geometry.
