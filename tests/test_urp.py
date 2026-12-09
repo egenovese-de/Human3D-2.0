@@ -296,3 +296,101 @@ class URPRegistrationTests(unittest.TestCase):
         self.assertGreater(fit_camera(points, pixels, np.ones(33))["weighted_rms"], 10)
         with self.assertRaises(ValueError):
             fit_camera(points * [1, 1, 0], pixels, np.ones(33))
+
+
+class URPUnifiedGeometryTests(unittest.TestCase):
+    def test_shared_objective_recovers_supported_translation(self):
+        from human3d.urp.anatomy import REGIONS
+        from human3d.urp.geometry import ObjectiveSettings, UnifiedEvidenceModel, solve
+        v=np.array([[0.,0.,0.],[1,0,0],[0,1,0],[0,0,1]])
+        f=np.array([[0,2,1],[0,1,3],[1,2,3],[2,0,3]])
+        n=len(v)
+        groups=np.zeros(n,dtype=np.int16)
+        membership=np.zeros((n,len(REGIONS)),dtype=np.float32)
+        membership[:,0]=1
+        direction=np.tile([0.,0.,1.],(n,1))
+        evidence=UnifiedEvidenceModel(np.tile([.1,-.05],(n,1)),np.ones(n),
+            v+[0,0,.2],direction,np.ones(n),membership,groups,
+            np.zeros_like(v),np.zeros(n),np.ones(n,bool),{})
+        settings=ObjectiveSettings(native=.25,photo=1,anatomy=1,continuity=.8,detail=0)
+        result=solve(v,f,evidence,settings,Event())
+        np.testing.assert_allclose(result.final_delta,np.tile([.08,-.04,.16],(n,1)),atol=1e-8)
+        np.testing.assert_array_equal(result.faces,f)
+        self.assertTrue(result.diagnostics["converged"])
+        self.assertLess(sum(result.diagnostics["energies"]["detail"].values()),
+                        sum(result.diagnostics["energies"]["native"].values()))
+
+    def test_normal_constraint_is_constructive_not_depth_raster(self):
+        from human3d.urp.anatomy import REGIONS
+        from human3d.urp.geometry import ObjectiveSettings, UnifiedEvidenceModel, solve
+        v=np.array([[0.,0.,.1],[1,0,-.1],[0,1,.1],[1,1,-.1]])
+        f=np.array([[0,1,2],[1,3,2]])
+        n=len(v)
+        membership=np.zeros((n,len(REGIONS)),dtype=np.float32)
+        membership[:,-1]=1
+        evidence=UnifiedEvidenceModel(np.zeros((n,2)),np.zeros(n),v.copy(),np.zeros_like(v),
+            np.zeros(n),membership,np.full(n,len(REGIONS)-1),np.tile([0,0,1.],(n,1)),
+            np.ones(n),np.ones(n,bool),{})
+        result=solve(v,f,evidence,ObjectiveSettings(native=.1,photo=0,anatomy=0,continuity=.1,detail=1),Event())
+        self.assertLess(np.ptp(result.vertices[:,2]),np.ptp(v[:,2]))
+        self.assertGreater(result.diagnostics["normal_edge_constraints"],0)
+        self.assertTrue(result.diagnostics["converged"])
+
+    def test_topology_removes_only_degenerate_duplicate_and_disconnected_fan(self):
+        from human3d.urp.topology import complete
+        v=np.array([[0.,0.,0.],[1,0,0],[0,1,0],[0,0,1],[-1,0,0],[0,-1,0],[0,0,-1]])
+        f=np.array([[0,2,1],[0,1,3],[1,2,3],[2,0,3],[0,4,5],[0,6,4],[4,6,5],[0,5,6],[0,0,1],[0,2,1]])
+        points,faces,source,face_source,report=complete(v,f,Event())
+        self.assertEqual(len(faces),8)
+        self.assertEqual(report["zero_area_or_repeated_removed"],1)
+        self.assertEqual(report["duplicate_faces_removed"],1)
+        self.assertEqual(report["disconnected_vertex_fans_split"],1)
+        self.assertEqual(len(points),8)
+        np.testing.assert_array_equal(points,v[source])
+        np.testing.assert_array_equal(source[faces],f[face_source])
+        self.assertFalse(set(faces[:4].ravel())&set(faces[4:].ravel()))
+
+    def test_independent_camera_mapping_uses_one_global_frame(self):
+        from human3d.alignment import Camera
+        from human3d.urp.anatomy import camera_matrix
+        from human3d.urp.registration import native_projection
+        camera=Camera(67,complex(150,20),complex(101,94),1)
+        crop=(-20,10,220,250)
+        rot,scale,shift=camera_matrix(camera,crop)
+        v=np.array([[.2,.3,.4],[-1,2,-.5],[1,-.1,2]])
+        p=v@rot.T*scale+shift
+        matrix=native_projection(crop)
+        projected=p@matrix[:,:3].T+matrix[:,3]
+        expected=np.array([[camera.project(x).real,camera.project(x).imag] for x in v])
+        np.testing.assert_allclose(projected,expected,atol=1e-12)
+        np.testing.assert_allclose(rot@rot.T,np.eye(3),atol=1e-12)
+        self.assertAlmostEqual(np.linalg.det(rot),1)
+
+    def test_full_run_persists_checkpoint_and_usdz_without_decimation(self):
+        from human3d.urp.experiments import load_run
+        from human3d.urp.publication import export_urp
+        from pxr import Usd,UsdGeom
+        with TemporaryDirectory() as work:
+            root=Path(work)
+            source=root/"source.png"
+            Image.new("RGB",(64,64)).save(source)
+            project=Session(root/"project",create=True)
+            project.ingest([str(source)])
+            target,=project.store.load().photos.photos
+            provider=Provider()
+            base=HighPolyService(project.store.directory,provider,"test")
+            result=URPService.from_highpoly(base,grid=128).generate(target,Event(),lambda _:None)
+            self.assertEqual(result.metadata["stage"],FINAL_STAGE)
+            run=result.metadata["diagnostics"]["run_id"]
+            manifest,raw,v,f,ev,observation,load=load_run(project.store.directory,run)
+            self.assertEqual(manifest["final_result"],result.id)
+            self.assertEqual(manifest["stages"][-1]["status"],"published")
+            self.assertEqual(manifest["anatomy"]["status"],"unavailable")
+            self.assertEqual(load("geometry-checkpoints.npz")["final_delta"].shape,v.shape)
+            self.assertEqual(provider.calls,1)
+            path=root/"body.usdz"
+            export_urp(result,path)
+            stage=Usd.Stage.Open(str(path))
+            mesh=UsdGeom.Mesh(stage.GetDefaultPrim())
+            self.assertEqual(len(mesh.GetPointsAttr().Get()),len(v))
+            self.assertEqual(len(mesh.GetFaceVertexCountsAttr().Get()),len(f))
