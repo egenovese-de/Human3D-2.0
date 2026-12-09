@@ -43,3 +43,7 @@ Same ellipsoid fixture and objective settings; local execution of the integrated
 | Missing normal map | 0.788188 | 0.934134 | 0.045557 | 0.030260 |
 
 A badly registered prior can nearly eliminate the geometric benefit even as silhouette agreement improves. An initially exact surface can be degraded by regularized photo/prior constraints. This is a material limitation of one-pass correspondence and imperfect prior evidence. No universal improvement claim or runtime quality gate follows from these experiments; assess actual input cases and retain independently inspectable native geometry.
+
+## Windows integration retest
+
+Run 48359627467 completed controlled explicit/implicit/hybrid comparisons successfully, matching the local numerical results. Actual-model step stopped at native worker launch: a relative job directory was interpreted twice after changing the child process working directory. Fixed in f615a80 (resolve job directory and harness output root), with a dedicated locally passing regression in 7f4f247. Corrected lab run 48360783588 started. No final actual-model geometry score from this failed run.
