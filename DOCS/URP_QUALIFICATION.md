@@ -1,14 +1,35 @@
 # URP qualification
 
-Initial implementation checkpoint. Not a completed or qualified pipeline.
-Native-only path reuses the existing CPU inference adapter, with no legacy
-repair/anatomy/refinement. Windows end-to-end inference, real photographs,
-GPU execution, registration, independent anatomy, fusion, unified geometry,
-topology and comparative evaluation are unqualified. Private photographs
-and model caches are not available in the connector environment.
+## Controlled checkpoint 311522c
 
-Controlled tests in tests/test_urp.py cover isolated storage, native cache,
-full OBJ export, cancellation after publication, explicit GPU rejection,
-and actual Qt CTA/inspector availability with an injected tetrahedron provider.
-Tests are authored but not yet verified by execution. No CI run was returned
-for the initial push; existing workflow branch filters exclude development/urp.
+Required checks run 48346185981: Ubuntu foundation PASS (197 tests, 7 URP
+tests passed); Windows unittest step PASS; security scan PASS. The Windows
+foundation job was still running when inspected. These are controlled
+fixture tests and do not load PIFuHD model weights. The initial standalone
+workflow and a later optional actual-model job both failed before scheduling
+any jobs; the established Required checks workflow has been restored.
+
+## Runtime checkpoint
+
+The URP-native worker executes common CPU/CUDA model encoding and queries,
+CPU segmentation and CPU field extraction. Device selection is probed in
+the actual model interpreter; there is no silent fallback after a CUDA
+execution failure. Existing CPU XP runtime remains the default. To use
+a separate CUDA-enabled Python environment with compatible Torch,
+Torchvision and XP image dependencies, set HUMAN3D_URP_PYTHON to its
+absolute Python executable path before launching the desktop application.
+Do not replace the legacy CPU environment. The existing pinned PIFuHD
+assets and license terms still apply. CUDA hardware and PyTorch kernel
+compatibility must be tested on the actual device.
+
+```powershell
+python tools/qualify_urp_native.py --runtime local-data/xp --photo local-data/xp/smoke-target.png --output qualification/urp-cpu --grid 128 --device CPU
+```
+
+Use a new output directory, and use GPU with a separately provisioned
+CUDA-enabled interpreter only when hardware is available. The comparison
+runs both actual model paths, not a mock. It has not been executed here.
+Private photographs, model weights, a usable local checkout and GPU
+hardware are unavailable to the connector execution environment. Stage 02
+still lacks distinct photographic evidence and supporting-view extraction;
+Stages 04–08 remain unimplemented. No geometric improvement is claimed.
