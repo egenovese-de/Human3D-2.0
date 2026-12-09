@@ -15,6 +15,7 @@ import os
 from ..originals import OriginalStore
 from ..xp.backend import Cancelled, LocalPIFuHD, check_cancel, sha
 from .device import DeviceProvider, choose_device
+from .evidence import EvidenceStore, PhotographicEvidence, associate_target_pose
 from ..xp.highpoly import HighPolyService, RAW
 from ..xp.highpoly_settings import HighPolySettings
 
@@ -35,13 +36,6 @@ class ReconstructionContext:
     effective_device: str
     grid: int
     coordinate_frame: str = "PIFuHD native normalized coordinates; absolute scale unknown"
-
-
-@dataclass(frozen=True)
-class PhotographicEvidence:
-    target_digest: str
-    supporting_digests: tuple[str, ...]
-    status: str = "input inventory only; native segmentation acquired during Stage 03"
 
 
 class URPNativeStore(HighPolyService):
@@ -174,9 +168,37 @@ class URPService:
             end(current, tick)
             current = 2
             tick = begin(current)
-            evidence = PhotographicEvidence(target.digest, tuple(p.digest for p in self.supporting))
+            store = EvidenceStore(native.directory)
+            views = []
+            target_detection = None
+
+            def optional(operation):
+                try:
+                    return operation()
+                except (OSError, ValueError, RuntimeError, TypeError, KeyError) as error:
+                    check_cancel(cancel)
+                    return {"status": "unavailable", "reason": str(error)}
+
+            for index, photo in enumerate((target, *self.supporting)):
+                check_cancel(cancel)
+                view, detection = store.pose(photo, originals.path(photo.digest),
+                                             native.pose_model, index != 0, cancel, progress)
+                if index == 0:
+                    target_detection = detection
+                    view["mask"] = {"status": "deferred_to_native_inference"}
+                else:
+                    view["mask"] = optional(lambda: store.support_mask(view, detection, cancel))
+                    view["pose_association"] = (
+                        {"status": "provisional", "candidate": 0, "reason": "Cross-view identity unverified"}
+                        if detection is not None and len(detection.candidates) == 1
+                        else {"status": "unassociated", "reason": "No unique supporting candidate"})
+                views.append(view)
+            evidence = PhotographicEvidence(target.digest, tuple(p.digest for p in self.supporting),
+                                            tuple(views))
             record["evidence"] = asdict(evidence)
-            end(current, tick, "inventory_only")
+            record["evidence"]["store"] = "urp-evidence"
+            end(current, tick, "source_observations_available" if any(
+                view["pose"]["status"] == "available" for view in views) else "partial_source_observations")
             current = 3
             tick = begin(current)
             result = native.generate(target, cancel, progress, raw_only=True)
@@ -184,7 +206,16 @@ class URPService:
             record["native_stage"] = result.metadata["stage"]
             record["native_artifacts"] = result.metadata["artifacts"]
             record["native_diagnostics"] = result.metadata["diagnostics"]
-            record["evidence"]["native_normals"] = result.metadata["diagnostics"].get("backend", {}).get("native_normals", {})
+            backend = result.metadata["diagnostics"].get("backend", {})
+            record["evidence"]["native_normals"] = backend.get("native_normals", {})
+            save()  # A cancellation during evidence completion must retain the native checkpoint reference.
+            check_cancel(cancel)
+            target_view = record["evidence"]["views"][0]
+            target_view["mask"] = optional(lambda: store.native_mask(result, cancel))
+            target_view["pose_association"] = associate_target_pose(
+                target_detection, backend.get("subject_isolation", {}))
+            target_view["native_crop_xyxy"] = backend.get("subject_isolation", {}).get("crop_xyxy")
+            record["evidence"]["status"] = "source-frame observations; registration pending"
             end(current, tick)
             current = 9
             tick = begin(current)
