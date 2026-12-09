@@ -455,6 +455,7 @@ class SuperMeshDesktopTests(unittest.TestCase):
                     self.assertTrue({"Native mesh before surface application", "Native mesh after surface application",
                                      "Selected native surface region", "Adapted native surface region",
                                      "Native surface after Shrinkwrap (before transitions)",
+                                     "Selected native region after Shrinkwrap (before transitions)",
                                      "Native mesh after transition reconciliation",
                                      "Final SuperMesh"}.issubset(stages))
                     proposal = next(r for r in window.highpoly_service.results()

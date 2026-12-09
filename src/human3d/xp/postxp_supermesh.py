@@ -346,7 +346,7 @@ class _Attempt:
                                 observation_group=np.asarray(group))
             published = self.publish(f"postXP Blender Shrinkwrap · {details['region']} · Immediate projection",
                                      (immediate, reindex.reshape(selected_faces.shape)), details, artifact,
-                                     [provenance], processing_stage="Native surface after Shrinkwrap (before transitions)")
+                                     [provenance], processing_stage="Selected native region after Shrinkwrap (before transitions)")
         self.regional.append(published.id)
         self.proposals.append(proposal)
         self.group_info.append({**details, "source": proposal.photo, "surface_artifact": artifact,
