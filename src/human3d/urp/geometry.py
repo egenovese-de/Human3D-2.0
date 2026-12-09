@@ -14,7 +14,7 @@ from scipy import sparse
 from scipy.sparse.linalg import LinearOperator, cg
 
 from ..xp.backend import check_cancel
-from .anatomy import REGIONS, correspondence, volumetric_constraints
+from .anatomy import REGIONS, correspondence, volumetric_constraints, StructuralReference, profile_constraints, vertex_normals
 from .visibility import silhouette_constraints, calibrated_normals, vertex_visibility
 
 
@@ -29,7 +29,7 @@ class ObjectiveSettings:
     volume: float = .25
     normal_length_fraction: float = .012
     continuity_length_fraction: float = .008
-    outer_iterations: int = 4
+    outer_iterations: int = 2
     outer_tolerance_fraction: float = .0002
 
     def __post_init__(self):
@@ -57,6 +57,7 @@ class UnifiedEvidenceModel:
     volume_offsets: np.ndarray | None = None
     volume_weights: np.ndarray | None = None
     normal_sides: np.ndarray | None = None
+    local_active: np.ndarray | None = None
 
     def persist(self, path):
         np.savez_compressed(path, photo_delta=self.photo_delta, photo_weight=self.photo_weight,
@@ -65,16 +66,24 @@ class UnifiedEvidenceModel:
             detail_normals=self.detail_normals, detail_weight=self.detail_weight,
             visible=self.visible, **{name:value for name,value in (
                 ('volume_directions',self.volume_directions),('volume_offsets',self.volume_offsets),
-                ('volume_weights',self.volume_weights),('normal_sides',self.normal_sides)) if value is not None})
+                ('volume_weights',self.volume_weights),('normal_sides',self.normal_sides),('local_active',self.local_active)) if value is not None})
 
 
-def fuse(vertices, faces, target, prior, cancel, *, calibration=None):
+def fuse(vertices, faces, target, prior, cancel, *, calibration=None, local=False):
     photo, photo_weight, summary = silhouette_constraints(vertices,target)
     _,_,visible,back = vertex_visibility(vertices,target)
     normals, normal_weight, normal_sides, normal_calibration = calibrated_normals(vertices,faces,target,cancel,calibration=calibration)
     volume_n=volume_d=volume_w=None
     volume_summary={}
-    if prior is not None:
+    structural=isinstance(prior,StructuralReference)
+    if structural:
+        volume_n,volume_d,volume_w,membership,groups,volume_summary=profile_constraints(
+            vertices,prior,photo,photo_weight,normals,normal_weight,cancel)
+        # No point-to-plane attraction to a generic or scaffold skin.
+        points=np.asarray(vertices,dtype=float).copy()
+        directions=np.zeros_like(points)
+        weights=np.zeros(len(vertices))
+    elif prior is not None:
         points,directions,weights,membership,groups = correspondence(vertices,faces,prior,cancel)
         # Native geometry and learned photo predictions are correlated.
         # Prior is also photo-adapted. Downweight its visible-surface shape
@@ -91,6 +100,33 @@ def fuse(vertices, faces, target, prior, cancel, *, calibration=None):
         membership = np.zeros((len(vertices),len(REGIONS)),np.float32)
         membership[:,-1]=1.
         groups = np.full(len(vertices),len(REGIONS)-1,np.int16)
+    active_mask=None
+    if local or structural:
+        # Seed changes only where the image actually disagrees with native
+        # geometry. The deadband is one observation pixel, not a quality gate.
+        pixel=2/target.size
+        magnitude=np.linalg.norm(photo,axis=1)
+        photo_weight=photo_weight*np.clip((magnitude-pixel)/(2*pixel),0,1)
+        vn=vertex_normals(vertices,faces)
+        angle=np.einsum("ij,ij->i",vn,normals)
+        # Predictions are correlated with native geometry. Avoid rewriting
+        # already consistent detail. Posterior normals stay low-confidence.
+        normal_weight=normal_weight*np.clip((np.cos(np.deg2rad(20))-angle)/.3,0,1)
+        active_mask=(photo_weight>.025)|(normal_weight>.15)
+        if volume_w is not None:
+            active_mask |= volume_w>.025
+        # Respect topological neighborhoods, including narrow inter-limb gaps.
+        # Two rings provide a local transition; no global rigid body motion.
+        edges=unique_edges(faces)
+        for _ in range(2):
+            check_cancel(cancel)
+            near=active_mask[edges].any(1)
+            active_mask[edges[near].ravel()]=True
+        # Explicitly zero unsupported forces.
+        photo_weight*=active_mask
+        normal_weight*=active_mask
+        if volume_w is not None:
+            volume_w*=active_mask
     return UnifiedEvidenceModel(photo,photo_weight,points,directions,weights,membership,groups,
         normals,normal_weight,visible,{"photo":summary,"visible_vertices":int(visible.sum()),
         "posterior_zbuffer_vertices":int(back.sum()),"prior_correspondences":int((weights>1e-8).sum()),
@@ -100,8 +136,11 @@ def fuse(vertices, faces, target, prior, cancel, *, calibration=None):
         "back_normal_vertices":int((normal_sides==2).sum()),
         "volume_regions":volume_summary,
         "correlation":"native occupancy and front normals share PIFuHD; pose and anatomy are photo-derived",
-        "support":"canonical prior fitting only; direct surface transfer disabled"},
-        volume_n,volume_d,volume_w,normal_sides)
+        "support":"target-only structural inference; direct supporting surface transfer disabled",
+        "surface_attraction":"none" if structural or local else "controlled analytic reference",
+        "active_vertices":int(active_mask.sum()) if active_mask is not None else len(vertices),
+        "protected_vertices":int((~active_mask).sum()) if active_mask is not None else 0},
+        volume_n,volume_d,volume_w,normal_sides,active_mask)
 
 
 def unique_edges(faces):
@@ -241,6 +280,9 @@ def solve(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,ancho
     started=perf_counter()
     op=Objective(vertices,faces,evidence,settings,cancel,anchor=anchor)
     n=op.n
+    local=evidence.local_active is not None
+    if local:
+        hierarchy=False
     zero=np.zeros((n,3))
     center=op.vertices.mean(0)
     centered=op.vertices-center
@@ -262,9 +304,20 @@ def solve(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,ancho
             lambda d:(basis.T@d).ravel(),3*len(active))
     check_cancel(cancel)
     progress("URP unified objective · full-resolution surface detail")
-    rhs=op.rhs().ravel()
-    operator=LinearOperator((3*n,3*n),matvec=lambda x:op.matvec(x).ravel(),dtype=np.float64)
-    diagonal=(op.diag+op.detail_diag).ravel()
+    # Exact Dirichlet constraints on protected native vertices. The reduced
+    # matrix is still SPD and carries boundary continuity in the same graph.
+    free=np.flatnonzero(np.repeat(evidence.local_active,3)) if local else None
+    def expand_free(x):
+        if free is None:
+            return x
+        full=np.zeros(3*n)
+        full[free]=x
+        return full
+    def restrict_free(x):
+        return x if free is None else x[free]
+    rhs=restrict_free(op.rhs().ravel())
+    diagonal=restrict_free((op.diag+op.detail_diag).ravel())
+    operator=LinearOperator((len(rhs),len(rhs)),matvec=lambda x:restrict_free(op.matvec(expand_free(x)).ravel()),dtype=np.float64)
     preconditioner=LinearOperator(operator.shape,matvec=lambda x:x/diagonal,dtype=np.float64)
     iterations=0
     history=[]
@@ -286,9 +339,9 @@ def solve(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,ancho
         flat=np.zeros_like(rhs)
         info=0
     else:
-        flat,info=cg(operator,rhs,x0=regional.ravel(),rtol=settings.tolerance,atol=0,
+        flat,info=cg(operator,rhs,x0=restrict_free(regional.ravel()),rtol=settings.tolerance,atol=0,
                      M=preconditioner,callback=callback,maxiter=3*n)
-    final=flat.reshape(n,3)
+    final=expand_free(flat).reshape(n,3)
     if not np.isfinite(final).all():
         # A nonfinite solve is a technical failure, not a quality threshold.
         raise RuntimeError("Unified solver returned nonfinite displacement.")
@@ -304,7 +357,8 @@ def solve(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,ancho
                 "rms_displacement":{stage:float(np.sqrt(np.mean(np.sum(d[ids]**2,axis=1))))
                     for stage,d in (("global",global_delta),("regional",regional),("detail",final))}}
     diagnostics={"settings":asdict(settings),"solver":"CPU SciPy conjugate gradient on common SPD objective",
-        "global_basis":"translation + isotropic scale","regional_basis":[REGIONS[i] for i in active],
+        "global_basis":"disabled; native-local correction" if local else "translation + isotropic scale",
+        "regional_basis":[] if local else [REGIONS[i] for i in active],
         "iterations":iterations,"relative_residual":relative,"solver_info":int(info),"converged":info==0,
         "residual_history":history,"energies":energies,"normal_edge_constraints":len(op.di),
         "regions":regions,"seconds":perf_counter()-started,
@@ -328,6 +382,8 @@ def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,p
     history=[]
     current_evidence=evidence
     calibration=evidence.metadata.get("normal_calibration")
+    local=evidence.local_active is not None
+    initial_active=evidence.local_active
     height=max(float(np.ptp(anchor,axis=0).max()),1e-8)
     global_delta=regional_delta=None
     for i in range(settings.outer_iterations):
@@ -342,7 +398,15 @@ def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,p
         # the nonlinear correspondence update to avoid raster oscillation.
         damping=1. if i==0 else .7
         update=step.final_delta*damping
-        current=current+update
+        if local:
+            # Protect original geometry and constrain local face flips.
+            from ..xp.highpoly_mesh import stable_step
+            proposed=current+update
+            candidate, step_report=stable_step(current,faces,proposed,cancel,4)
+            current=candidate
+            update=current-(proposed-update)
+        else:
+            current=current+update
         rms=float(np.sqrt(np.mean(np.sum(update**2,axis=1))))
         record={"outer_iteration":i+1,"linear_iterations":step.diagnostics["iterations"],
                 "linear_relative_residual":step.diagnostics["relative_residual"],
@@ -355,11 +419,17 @@ def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,p
             break
         if i+1<settings.outer_iterations:
             projection=target.reproject(current,faces,cancel)
-            current_evidence=fuse(current,faces,projection,prior,cancel,calibration=calibration)
+            current_evidence=fuse(current,faces,projection,prior,cancel,calibration=calibration,local=local)
+            if local:
+                # The same initial physical correction neighborhood remains
+                # active; a second pass cannot spread into unrelated regions.
+                current_evidence.local_active=initial_active
     # Recompute evidence at the actual published geometry, so reported
     # final energies are not stale linearized-optimum measurements.
     projection=target.reproject(current,faces,cancel)
-    final_evidence=fuse(current,faces,projection,prior,cancel,calibration=calibration)
+    final_evidence=fuse(current,faces,projection,prior,cancel,calibration=calibration,local=local)
+    if local:
+        final_evidence.local_active=initial_active
     final_objective=Objective(current,faces,final_evidence,settings,cancel,anchor=anchor)
     delta=current-anchor
     diagnostics=dict(step.diagnostics)
@@ -400,6 +470,11 @@ def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,p
     diagnostics["interpretation"]="Recomputed correspondence and visibility; convergence is numerical, not measured anatomical accuracy."
     diagnostics["converged"]=all(h["linear_converged"] for h in history)
     diagnostics["total_rms_displacement"]=float(np.sqrt(np.mean(np.sum(delta**2,axis=1))))
+    if local:
+        diagnostics["protected_vertices"]=int((~initial_active).sum())
+        diagnostics["active_vertices"]=int(initial_active.sum())
+        diagnostics["protected_vertices_unchanged"]=bool(np.array_equal(current[~initial_active],anchor[~initial_active]))
+        diagnostics["changed_vertices"]=int(np.count_nonzero(np.any(delta!=0,axis=1)))
     diagnostics["final_fusion"]=final_evidence.metadata
     diagnostics["regions"]={}
     for i,name in enumerate(REGIONS):

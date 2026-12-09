@@ -24,11 +24,11 @@ from ..xp.highpoly_settings import HighPolySettings
 
 NATIVE_STAGE = "URP Native Geometry"
 FINAL_STAGE = "URP Unified Geometry"
-PRIOR_STAGE = "URP Anatomical Prior"
+PRIOR_STAGE = "URP Anatomical Scaffold"
 STAGES = (
     "Input and compute initialization", "Photographic evidence extraction",
     "Native geometry reconstruction", "Spatial registration",
-    "Independent anatomical representation", "Geometric evidence fusion",
+    "Subject-relative anatomical scaffold", "Geometric evidence fusion",
     "Unified geometry reconstruction", "Surface and topology completion",
     "Persistence and publication",
 )
@@ -90,8 +90,20 @@ class URPNativeStore(HighPolyService):
             {"pipeline":"URP","processing_stage":PRIOR_STAGE,"reference_result":raw.id,
              "geometry_frame":"native PIFuHD normalized coordinates","anatomy":prior.metadata,
              "debug_artifact":True,"outcome":"partial",
-             "warnings":{"prior":"Independent posed reference, not final reconstructed subject."}},
+             "warnings":{"prior":"Subject-relative scaffold, not reconstructed outer skin or measured internal anatomy."}},
             [artifact],raw.id,raw.metadata["raw_cache_key"],started,cancel)
+
+    def publish_atlas(self,target,attempt,kind,mesh,artifact,prior,raw,started,cancel):
+        stage="URP "+kind.title()+" Atlas"
+        return super().publish(target,attempt,stage,mesh,
+            {"pipeline":"URP","processing_stage":stage,"reference_result":raw.id,
+             "geometry_frame":"native PIFuHD normalized coordinates","debug_artifact":True,
+             "outcome":"partial","atlas_reference_kind":kind,
+             "anatomical_atlas_revision":prior.metadata["anatomical_atlas_revision"],
+             "anatomical_atlas_license":prior.metadata["anatomical_atlas_license"],
+             "anatomical_atlas_attribution":prior.metadata["anatomical_atlas_attribution"],
+             "warnings":{"atlas":"Attributed reference proxy, not measured individual anatomy."}},
+             [artifact],raw.id,raw.metadata["raw_cache_key"],started,cancel)
 
     def publish_final(self, target, attempt, mesh, details, files, raw, started, cancel, *, reuse=None):
         return super().publish(target, attempt, FINAL_STAGE, mesh,
@@ -127,18 +139,15 @@ class URPService:
     native: URPNativeStore
     supporting: tuple = ()
     requested_device: str = "AUTO"
-    anatomy_assets: Path | None = None
     objective: ObjectiveSettings = ObjectiveSettings()
 
     @classmethod
     def from_highpoly(cls, base, *, grid=1024, supporting=(), requested_device="AUTO",
-                      anatomy_assets=None, objective=None):
+                      objective=None):
         settings = HighPolySettings(grid=grid, repair=False, anatomy=False, refine=False)
         native = URPNativeStore(base.directory, base.provider, base.revision,
                                 settings=settings, pose_model=base.pose_model)
-        return cls(native, tuple(supporting), requested_device,
-                   Path(anatomy_assets) if anatomy_assets is not None else None,
-                   objective or ObjectiveSettings())
+        return cls(native, tuple(supporting), requested_device, objective or ObjectiveSettings())
 
     def generate(self, target, cancel, progress, *, native_only=False):
         from dataclasses import asdict
@@ -146,7 +155,7 @@ class URPService:
         path = self.native.directory / "urp-runs" / run_id / "run.json"
         started = perf_counter()
         record = {
-            "schema_version": 1, "pipeline": "URP", "algorithm_revision":"URP-P0-P1-P2-v2", "run_id": run_id,
+            "schema_version": 1, "pipeline": "URP", "algorithm_revision":"URP-AGE-structural-local-v1", "run_id": run_id,
             "application_revision": self.native.revision,
             "target": target.digest, "supporting": [p.digest for p in self.supporting],
             "requested_device": self.requested_device, "status": "running", "run_artifacts": {},
@@ -298,15 +307,22 @@ class URPService:
                 tick = begin(current)
                 prior = None
                 try:
-                    prior = fit_prior(self.anatomy_assets, store, record["evidence"]["views"],
-                                      raw, target_evidence, cancel, progress)
+                    prior = fit_prior(vertices,faces,record["registration"],
+                                      target_evidence,cancel,progress)
                     record["anatomy"] = prior.metadata
                     prior_path=artifact("anatomical-prior.npz", prior.persist)
-                    record["registration"]["articulated_cameras"] = prior.metadata["articulated_cameras"]
                     prior_result=native.publish_prior(target,run_id,prior,prior_path,raw,tick,cancel)
                     record["prior_result"]=prior_result.id
                     save()
                     progress(prior_result)
+                    record["atlas_results"]={}
+                    for kind,(mesh,owners) in getattr(prior,"atlas",{}).items():
+                        name="atlas-"+kind.replace(" ","-")+".npz"
+                        data=artifact(name,lambda path:np.savez_compressed(path,face_fma_id=owners))
+                        reference=native.publish_atlas(target,run_id,kind,mesh,data,prior,raw,tick,cancel)
+                        record["atlas_results"][kind]=reference.id
+                        save()
+                        progress(reference)
                 except (OSError, ValueError, RuntimeError, TypeError, KeyError, IndexError,
                         ArithmeticError, MemoryError, np.linalg.LinAlgError) as error:
                     check_cancel(cancel)
@@ -317,7 +333,7 @@ class URPService:
 
                 current = 6
                 tick = begin(current)
-                fused = fuse(vertices, faces, target_evidence, prior, cancel)
+                fused = fuse(vertices, faces, target_evidence, prior, cancel,local=True)
                 record["fusion"] = fused.metadata
                 artifact("fused-evidence.npz", fused.persist)
                 end(current, tick)
@@ -357,7 +373,7 @@ class URPService:
                 if geometry.diagnostics.get("outer_stop")=="iteration_budget":
                     warnings["outer_solver"]="Outer relinearization reached its experimental iteration budget; finite result retained."
                 if self.supporting:
-                    warnings["support"] = "Supporting photographs adapt canonical prior; direct articulated surface transfer is not qualified."
+                    warnings["support"] = "Supporting photographs are retained; direct articulated transfer remains unqualified."
                 if fused.metadata["photo"]["status"] != "available":
                     warnings["photographic"] = fused.metadata["photo"]["reason"]
                 if prior is not None and prior.metadata.get("fallback"):
@@ -385,7 +401,7 @@ class URPService:
                     "regional_names": list(REGIONS), "run_artifacts": record["run_artifacts"],
                     "total_seconds_before_publication":perf_counter()-started,
                     "algorithm_revision":record["algorithm_revision"],
-                    "prior_result":record.get("prior_result")}
+                    "prior_result":record.get("prior_result"),"atlas_results":record.get("atlas_results",{})}
                 same = np.array_equal(vertices, final_vertices) and np.array_equal(faces, final_faces)
                 final = native.publish_final(target,run_id,(final_vertices,final_faces),details,
                                              [provenance],raw,started,cancel,reuse=raw if same else None)

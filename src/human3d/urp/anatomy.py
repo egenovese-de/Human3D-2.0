@@ -1,64 +1,22 @@
-"""Independent MakeHuman prior, adapted to photographs using the existing rig.
+"""Subject-derived AGE anatomy for URP. No population skin template.
 
-The prior is not an estimate of individual internal tissue. Its source mesh,
-joint definitions and morph basis are independent of PIFuHD. The native
-surface is used only to set the unobserved translation along camera depth.
+The generic analytic reference helpers below are retained for controlled
+experiments only. Production uses StructuralReference and direct profiles.
 """
 from dataclasses import dataclass
-from io import BytesIO
-from pathlib import Path
-import json
 import numpy as np
-from PIL import Image
 from scipy.spatial import cKDTree
-
-from ..alignment import initialize_alignment
-from ..bootstrap import freeze_neutral
-from ..frozen_body import load_frozen_body, deform_vertices
-from ..fusion import REGIONS as POSE_REGIONS, SharedEvidence, ViewEvidence
-from ..mask_review import SubjectMask
-from ..native_rig import pose_transforms, rebind_joints, skin_vertices
-from ..observations import ObservationRef
 from ..xp.backend import check_cancel
-from ..xp.service import verified
-from .registration import to_native_xy
+from ..xp.age import scaffold,cage_mesh,attachments
+from ..xp.age_profiles import (profile_arrays,atlas_reference_mesh,ATLAS_NOTE,
+    SOURCE_REVISION,STRUCTURAL_IDS,TISSUE_IDS,ATLAS,ANGLES,TAU)
+from ..xp.postxp_views import segments,label_points
 from .visibility import sample
-
+from ..xp.highpoly_photo import project
 
 REGIONS = ("head/face", "neck", "thorax", "abdomen", "pelvis",
            "left upper arm", "right upper arm", "left forearm/hand", "right forearm/hand",
            "left thigh", "right thigh", "left calf/foot", "right calf/foot", "unassigned")
-
-
-def bone_region(name):
-    """Complete semantic mapping for the pinned default MakeHuman rig.
-
-    Facial auxiliaries, metacarpals and breast attachments must not silently
-    fall into torso or unassigned domains. Clavicles belong to thorax.
-    """
-    key = name.lower().split(".")[0]
-    side = "left" if name.endswith(".L") else "right" if name.endswith(".R") else None
-    if key.startswith(("head","jaw","eye","tongue","face","levator","oculi",
-                       "orbicularis","oris","risorius","special","temporalis")):
-        return "head/face"
-    if key.startswith("neck"):
-        return "neck"
-    if key.startswith(("spine01","spine02","breast","chest","rib","clavicle")):
-        return "thorax"
-    if key.startswith("spine03"):
-        return "abdomen"
-    if key.startswith(("spine04","spine05","root","pelvis","hip")):
-        return "pelvis"
-    if side:
-        if key.startswith(("upperarm","shoulder")):
-            return side+" upper arm"
-        if key.startswith(("lowerarm","wrist","finger","hand","metacarpal")):
-            return side+" forearm/hand"
-        if key.startswith("upperleg"):
-            return side+" thigh"
-        if key.startswith(("lowerleg","foot","toe")):
-            return side+" calf/foot"
-    return "unassigned"
 
 
 def vertex_normals(vertices, faces):
@@ -73,18 +31,6 @@ def vertex_normals(vertices, faces):
     return normals / np.maximum(length[:, None], 1e-15)
 
 
-def camera_matrix(camera, crop):
-    yaw = np.deg2rad(camera.yaw_degrees)
-    right = camera.horizontal_sign * np.array([np.cos(yaw), 0., np.sin(yaw)])
-    down = np.array([0., -1., 0.])
-    a, b = camera.similarity.real, camera.similarity.imag
-    scale = abs(camera.similarity)
-    first, second = (a*right-b*down)/scale, -(b*right+a*down)/scale
-    rotation = np.vstack((first, second, np.cross(first, second)))
-    return rotation, 2*scale/(crop[2]-crop[0]), np.r_[to_native_xy(
-        [[camera.origin.real, camera.origin.imag]], crop)[0], 0.]
-
-
 @dataclass
 class AnatomicalRepresentation:
     vertices: np.ndarray
@@ -97,128 +43,6 @@ class AnatomicalRepresentation:
         np.savez_compressed(path, vertices=self.vertices, faces=self.faces, membership=self.membership,
                             segment_groups=np.asarray([g for g,_ in self.segments],dtype=np.int16),
                             segments=np.asarray([s for _,s in self.segments],dtype=float).reshape(-1,2,3))
-
-
-def make_views(store, views, raw, cancel):
-    output = []
-    for view in views:
-        check_cancel(cancel)
-        association = view.get("pose_association", {})
-        if association.get("status") not in ("associated", "provisional"):
-            continue
-        ref = ObservationRef(view["photo_id"], view["photo_digest"], view["pose"]["observation"])
-        detection = store.observations.read_detection(ref)
-        candidate = association["candidate"]
-        pose = detection.visible_pose(candidate)
-        mask = None
-        if view["role"] == "target" and "subject-mask.png" in raw.metadata["artifacts"]:
-            threshold = raw.metadata["diagnostics"]["backend"]["subject_isolation"].get("mask_threshold", .5)
-            with Image.open(verified(raw, "subject-mask.png")) as image:
-                binary = (np.asarray(image.convert("L")) >= threshold*255).astype(np.uint8)*255
-            if binary.any() and not binary.all():
-                stream = BytesIO()
-                Image.fromarray(binary).save(stream, format="PNG")
-                mask = SubjectMask(ref.photo_digest, candidate, stream.getvalue())
-        elif candidate < len(detection.masks) and detection.masks[candidate]:
-            mask = SubjectMask(ref.photo_digest, candidate, detection.masks[candidate])
-        regions = tuple(name for name, ids in POSE_REGIONS.items()
-                        if all(i < len(pose) and pose[i].observed for i in ids))
-        output.append(ViewEvidence(ref, detection, candidate, mask, regions))
-    return output
-
-
-def fit_prior(assets, store, views, raw, evidence, cancel, progress):
-    if assets is None or not Path(assets).is_dir():
-        raise ValueError("Verified MakeHuman assets unavailable; run desktop asset setup.")
-    assets = Path(assets)
-    progress("Loading independent MakeHuman neutral rig and morph assets")
-    digest = freeze_neutral(assets, store.directory / "anatomy", with_morphs=True)
-    body = load_frozen_body(store.directory / "anatomy" / (digest + ".json"))
-    usable = make_views(store, views, raw, cancel)
-    target = next((v for v in usable if v.ref.photo_id == views[0]["photo_id"]), None)
-    if target is None:
-        raise ValueError("No associated target pose for anatomical prior.")
-    # Existing shared fit uses the canonical rig and one articulated pose per view.
-    # It does not consume any PIFuHD surface vertices.
-    from ..fitting import fit_shared
-    check = lambda: check_cancel(cancel)
-    controls, scores, alignments = {}, {}, {}
-    note = None
-    fit_scores={}
-    try:
-        progress("Adapting independent canonical body to available photographs")
-        fitted = fit_shared(body, SharedEvidence(digest, tuple(usable), ()), checkpoint=check,
-                            control_limit=1.)
-        controls, scores, alignments = fitted.fit.controls, fitted.scores, fitted.alignments
-        fit_scores={"bootstrap_iou":fitted.fit.bootstrap_iou,"fitted_iou":fitted.fit.fitted_iou}
-    except (ValueError, RuntimeError, OSError, np.linalg.LinAlgError) as error:
-        check_cancel(cancel)
-        note = str(error)
-    alignment = alignments.get(target.ref.photo_id)
-    if alignment is None:
-        alignment = initialize_alignment(body, target.detection, target.candidate, refine=True)
-    canonical = np.asarray(deform_vertices(body, controls), dtype=float)
-    rig = body["rig"]
-    joints = rebind_joints(rig, canonical)
-    transforms = pose_transforms(rig, joints, alignment)
-    posed = skin_vertices(canonical, rig["skin"], transforms)
-    rot, scale, shift = camera_matrix(alignment.camera, evidence.crop)
-    points = posed @ rot.T * scale + shift
-    placed = {}
-    for name, bone in rig["bones"].items():
-        r, t = transforms[name]
-        placed[name] = np.array([(r @ joints[bone[k]] + t) @ rot.T * scale + shift for k in ("head", "tail")])
-    # Depth is not measured. Estimate only the common translation gauge from
-    # native front/back intervals under independently posed torso joints.
-    samples = []
-    for name in ("spine01", "spine02", "spine03", "spine04", "spine05"):
-        if name not in placed:
-            continue
-        joint = placed[name].mean(0)
-        xy = (joint[:2] * [.5,-.5] + .5)*evidence.size - .5
-        i = np.rint(xy).astype(int)
-        if (i >= 0).all() and (i < evidence.size).all():
-            f, b = evidence.front[i[1], i[0]], evidence.back[i[1], i[0]]
-            if np.isfinite(f) and np.isfinite(b) and f >= b:
-                samples.append(float((f+b)/2-joint[2]))
-    if not samples:
-        raise ValueError("Unable to resolve common prior/native depth translation from supported torso intervals.")
-    z = float(np.median(samples))
-    points[:, 2] += z
-    for segment in placed.values():
-        segment[:, 2] += z
-    faces = np.array([[face["corners"][0][0], face["corners"][i][0], face["corners"][i+1][0]]
-                      for face in body["mesh"]["faces"] if face["group"] == "body"
-                      for i in range(1,len(face["corners"])-1)], dtype=np.int32)
-    used, remapped = np.unique(faces, return_inverse=True)
-    membership = np.zeros((len(used), len(REGIONS)), dtype=np.float32)
-    for i, index in enumerate(used):
-        for name, weight in rig["skin"][index].items():
-            membership[i, REGIONS.index(bone_region(name))] += weight
-    membership[:, -1] += np.maximum(0, 1-membership.sum(1))
-    segments = tuple((REGIONS.index(bone_region(name)), pair) for name, pair in placed.items()
-                     if bone_region(name) != "unassigned")
-    cameras = {}
-    for key, aligned in alignments.items():
-        camera = aligned.camera
-        cameras[key] = {"yaw": camera.yaw_degrees, "similarity": [camera.similarity.real,camera.similarity.imag],
-                        "origin": [camera.origin.real,camera.origin.imag], "horizontal_sign": camera.horizontal_sign,
-                        "limb_angles": aligned.limb_angles, "limb_depth_ratios": aligned.limb_depth_ratios,
-                        "torso_rms_pixels": aligned.torso_rms_pixels}
-    return AnatomicalRepresentation(points[used], remapped.reshape(-1,3), membership, segments,
-        {"status": "available", "source": "verified MakeHuman neutral mesh, rig and native morph basis",
-         "frozen_body_digest": digest, "source_asset_digests": body["source_asset_digests"],
-         "controls": controls, "canonical_fit_scores": scores, "articulated_cameras": cameras,
-         "fit_summary":fit_scores,"control_limit":1.,
-         "saturated_controls":[name for name,value in controls.items() if abs(value)>=.999],
-         "controls_beyond_legacy_limit":[name for name,value in controls.items() if abs(value)>.5],
-         "unmapped_bones": sorted(name for name in rig["bones"] if bone_region(name)=="unassigned"),
-         "prior_region_vertices": {name:int((membership.argmax(1)==i).sum()) for i,name in enumerate(REGIONS)},
-         "target_camera": {"rotation": rot.tolist(), "scale": scale, "translation": (shift+[0,0,z]).tolist()},
-         "depth_gauge": {"method": "median native torso interval midpoint minus independent prior joint",
-                         "translation": z, "samples": samples},
-         "correlation": "prior adapted to the same photographs; not independent measured anatomy",
-         "fallback": note, "unobserved_internal_anatomy": "not reconstructed"})
 
 
 def surface_samples(prior):
@@ -372,3 +196,231 @@ def volumetric_constraints(vertices,prior,groups,cancel):
         summaries[name]={"supported_vertices":count,"prior_radius":radius,
                          "axial_extent":float(np.ptp(t))}
     return directions,offsets,weights,summaries
+
+
+# AGE retains finer limb identities internally. Mapping to the historic URP
+# report names is for reporting only, never for a nearest-surface attraction.
+def report_region(name):
+    if name=="skull":
+        return "head/face"
+    if name in REGIONS:
+        return name
+    for side in ("left","right"):
+        if name==side+" shoulder":
+            return side+" upper arm"
+        if name in (side+" forearm",side+" hand"):
+            return side+" forearm/hand"
+        if name in (side+" lower leg",side+" foot"):
+            return side+" calf/foot"
+    return "unassigned"
+
+
+def place_joints(registration,target):
+    """Use observed XY and learned relative depth, with a single native gauge.
+
+    Clamp only an inferred joint depth to an observed local shell interval.
+    The subject mesh is never displaced by this operation. Missing joints
+    remain missing; neither atlas dimensions nor a skin template set size.
+    """
+    pose=registration.get("target_pose",{})
+    if pose.get("status")!="provisional":
+        raise ValueError("No registered target pose for anatomical scaffold.")
+    def array(rows,n):
+        return np.asarray([row if row is not None else [np.nan]*n for row in rows],float)
+    learned=array(pose["learned_joints_xyz"],3)
+    xy=array(pose["observed_native_xy"],2)
+    if learned.shape!=(33,3) or xy.shape!=(33,2):
+        raise ValueError("Invalid pose dimensions.")
+    valid=np.isfinite(learned).all(1)&np.isfinite(xy).all(1)
+    ids=np.asarray(pose["fit"]["correspondence_ids"],dtype=int)
+    valid &= np.isin(np.arange(33),ids)
+    joints=np.column_stack((xy,learned[:,2]))
+    joints[~valid]=np.nan
+    # Prefer interval medians over nearest single pixel; registration is a
+    # geometric inference, not a medical estimate of a bone centre.
+    intervals={}
+    def interval(point):
+        pixel=np.rint(project(point[None],target.size)[0]).astype(int)
+        x,y=pixel
+        radius=max(1,int(round(target.size*.008)))
+        if not (0<=x<target.size and 0<=y<target.size):
+            return None
+        sl=(slice(max(0,y-radius),min(target.size,y+radius+1)),
+            slice(max(0,x-radius),min(target.size,x+radius+1)))
+        f,b=target.front[sl],target.back[sl]
+        good=np.isfinite(f)&np.isfinite(b)&(f>=b)&target.observed[sl]
+        if target.foreground is not None:
+            good &= target.foreground[sl]
+        if not good.any():
+            return None
+        return float(np.median(b[good])),float(np.median(f[good]))
+    # Torso centre is less likely to intersect an unrelated limb than
+    # an individual shoulder/hip landmark.
+    gauges=[]
+    if valid[[11,12,23,24]].all():
+        shoulder=learned[[11,12]].mean(0)
+        hip=learned[[23,24]].mean(0)
+        shoulder[:2]=xy[[11,12]].mean(0)
+        hip[:2]=xy[[23,24]].mean(0)
+        for t in (.15,.35,.55,.75,.9):
+            point=shoulder*(1-t)+hip*t
+            span=interval(point)
+            if span is not None:
+                gauges.append((span[0]+span[1])/2-point[2])
+    if not gauges:
+        raise ValueError("No supported torso depth intervals for scaffold placement.")
+    gauge=float(np.median(gauges))
+    joints[:,2]+=gauge
+    for i in np.flatnonzero(valid):
+        span=interval(joints[i])
+        if span is None:
+            continue
+        lo,hi=span
+        old=float(joints[i,2])
+        # Do not place an internal reference exactly on the outer skin.
+        margin=.12*(hi-lo)
+        joints[i,2]=np.clip(old,lo+margin,hi-margin)
+        intervals[str(i)]={"interval":[lo,hi],"depth_adjustment":float(joints[i,2]-old)}
+    return joints,{"method":"observed native XY; learned relative Z; common torso interval gauge and local depth bounds",
+                   "translation":gauge,"gauge_samples":gauges,"local_intervals":intervals,
+                   "metric_calibration":False}
+
+
+@dataclass
+class StructuralReference:
+    vertices: np.ndarray
+    faces: np.ndarray
+    structures: tuple
+    native_groups: np.ndarray
+    joints: np.ndarray
+    metadata: dict
+    atlas: dict
+
+    def persist(self,path):
+        np.savez_compressed(path,vertices=self.vertices,faces=self.faces,
+            native_groups=self.native_groups,landmarks=self.joints,
+            names=np.asarray([s.name for s in self.structures]),
+            origins=np.asarray([s.origin for s in self.structures]),
+            axes=np.asarray([s.axes for s in self.structures]),
+            endpoints=np.asarray([[s.start,s.end] for s in self.structures]),
+            scales=np.asarray([s.scales for s in self.structures]),
+            attachments=np.asarray(attachments(self.structures),dtype=np.int32).reshape(-1,2),
+            **profile_arrays(self.structures))
+
+
+def fit_prior(vertices,faces,registration,target,cancel,progress):
+    """Reuse the actual AGE scaffold, shared profiles and atlas references.
+
+    This is not a separate reconstruction of the skin: native-derived profile
+    radii are correlated geometric evidence. Atlas geometry supplies region
+    transitions and attachment windows, never outer skin targets.
+    """
+    progress("URP: placing pose-relative anatomical scaffold")
+    joints,gauge=place_joints(registration,target)
+    parts=segments(joints)
+    if not parts:
+        raise ValueError("No supported anatomical segments.")
+    labels=np.empty(len(faces),np.int16)
+    for start in range(0,len(faces),32768):
+        check_cancel(cancel)
+        f=faces[start:start+32768]
+        labels[start:start+len(f)]=label_points(vertices[f].mean(1),parts)
+    structures,groups,edges,lengths,graph=scaffold(vertices,faces,joints,labels,cancel)
+    del edges,lengths,graph
+    geometry=cage_mesh(structures)
+    if not len(geometry[1]):
+        raise ValueError("No supported subject cross-sections.")
+    atlas={}
+    for kind in ("structural","soft tissue"):
+        check_cancel(cancel)
+        reference=atlas_reference_mesh(structures,joints,kind)
+        if reference is not None:
+            atlas[kind]=reference
+    info={"status":"available","source":"AGE v3 pose-relative subject profiles + BodyParts3D",
+          "representation":"native-derived asymmetric scaffold, not generic skin",
+          "anatomical_atlas_revision":SOURCE_REVISION,"anatomical_atlas_license":"CC-BY-SA-2.1-JP",
+          "anatomical_atlas_attribution":"BodyParts3D, © The Database Center for Life Science",
+          "atlas_source_ids":list(STRUCTURAL_IDS+TISSUE_IDS),
+          "profile_scope":ATLAS_NOTE,"depth_gauge":gauge,
+          "structures":[{"name":s.name,"vertices":int((groups==k).sum()),
+            "profile":s.profile is not None,"inferred":bool(s.inferred),
+            "supported_sectors":int((s.profile.support>0).sum()) if s.profile is not None else 0}
+            for k,s in enumerate(structures)],
+          "atlas_parts_published":{kind:int(len(np.unique(value[1]))) for kind,value in atlas.items()},
+          "individual_internal_anatomy":"not measured","fallback":None}
+    return StructuralReference(*geometry,tuple(structures),groups,joints,info,atlas)
+
+
+def profile_constraints(vertices,prior,photo,photo_weight,normals,normal_weight,cancel):
+    """Anatomical envelope regularizer only where evidence indicates a defect.
+
+    Preserve the local native radius inside a robust tolerance band. Outside
+    it, supported profile sectors can help a silhouette discrepancy or
+    substantial learned-normal disagreement; unsupported/interpolated sectors
+    cannot pull geometry. Atlas attachment windows protect anatomical bulges.
+    """
+    n=len(vertices)
+    direction=np.zeros((n,3))
+    offset=np.zeros(n)
+    weight=np.zeros(n)
+    groups=np.full(n,len(REGIONS)-1,np.int16)
+    membership=np.zeros((n,len(REGIONS)),np.float32)
+    height=max(float(np.ptp(vertices,axis=0).max()),1e-8)
+    summaries={}
+    for k,s in enumerate(prior.structures):
+        check_cancel(cancel)
+        ids=np.flatnonzero(prior.native_groups==k)
+        group=REGIONS.index(report_region(s.name))
+        groups[ids]=group
+        membership[ids,group]=1
+        # A radial tube is not an adequate reference for hands, feet,
+        # the face or articulations. Their native geometry is preserved.
+        if s.profile is None or s.inferred or s.name in ("skull","neck","unassigned") or s.name.endswith((" hand"," foot"," shoulder")):
+            continue
+        profile=s.profile
+        supported=0
+        for start in range(0,len(ids),32768):
+            check_cancel(cancel)
+            sel=ids[start:start+32768]
+            local=(vertices[sel]-s.origin)@s.axes.T
+            axial=local[:,0]
+            center,radii=profile.section(axial)
+            radial=local[:,1:]-center
+            r=np.linalg.norm(radial,axis=1)
+            angle=np.mod(np.arctan2(radial[:,1],radial[:,0]),TAU)*ANGLES/TAU
+            k0=np.floor(angle).astype(int)%ANGLES
+            k1=(k0+1)%ANGLES
+            fraction=angle-np.floor(angle)
+            row=np.arange(len(sel))
+            target_r=radii[row,k0]*(1-fraction)+radii[row,k1]*fraction
+            station=np.clip(np.searchsorted(profile.stations,axial),1,len(profile.stations)-1)
+            previous=station-1
+            near=np.where(abs(axial-profile.stations[previous])<abs(axial-profile.stations[station]),previous,station)
+            # Observed sector support is required at both neighboring angles.
+            counts=np.minimum(profile.support[near,k0],profile.support[near,k1])
+            confidence=np.minimum(counts/8.,1.)
+            inside=(axial>=profile.stations[0])&(axial<=profile.stations[-1])&(r>height*1e-6)
+            # Near the atlas's actual attachment windows, allow larger
+            # individual soft-tissue variation rather than flatten a bulge.
+            sector=np.where(radial[:,1]>=0,np.where(radial[:,0]>=0,0,1),np.where(radial[:,0]>=0,2,3))
+            windows=profile.sector_windows(axial)
+            anatomical_window=np.isfinite(profile.tissue_windows[sector]).all(1)
+            protection=np.where(anatomical_window,windows[row,sector],0.)
+            tolerance=np.maximum(.12*target_r,height*.0025)*(1+.75*protection)
+            error=target_r-r
+            # Only the excess beyond the native variation band is corrected.
+            excess=np.sign(error)*np.maximum(abs(error)-tolerance,0.)
+            radial_unit=radial/np.maximum(r[:,None],1e-12)
+            world=radial_unit@s.axes[1:]
+            # The correction must agree with the silhouette direction.
+            # Native-derived profiles alone never assert a wrong 3D volume.
+            xy_force=np.einsum("ij,ij->i",world[:,:2],photo[sel])
+            agreement=np.sign(excess)*xy_force
+            evidence=np.clip(photo_weight[sel]*np.maximum(agreement,0)/(height*.0025),0,1)
+            confidence*=inside*evidence*(1-.5*protection)
+            direction[sel]=world
+            offset[sel]=excess
+            weight[sel]=confidence*(abs(excess)>0)
+            supported+=int((weight[sel]>1e-8).sum())
+        summaries[s.name]={"supported_vertices":supported,"source":"observed AGE radial sectors; contour-consistent excess only"}
+    return direction,offset,weight,membership,groups,summaries

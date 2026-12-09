@@ -34,12 +34,9 @@ try {
     if ($WithHistoricalAssets -and $PoseOnly) { throw "Choose one asset scope." }
     if ($WithHistoricalAssets) {
         & $python tools/provision_m7_assets.py $runtime
-    } elseif ($PoseOnly) {
-        & $python tools/provision_m7_assets.py $runtime --pose-only
     } else {
-        # URP needs the small verified baseline mesh, rig and morph assets.
-        # The historical full native target archive remains opt-in.
-        & $python tools/provision_m7_assets.py $runtime --baseline-only
+        # URP uses bundled AGE references and the photo runtime only.
+        & $python tools/provision_m7_assets.py $runtime --pose-only
     }
     Confirm-Exit 'Runtime asset provisioning'
     & $python -c "from pathlib import Path; from human3d.vision import _NativePoseLandmarker; detector = _NativePoseLandmarker(Path('local-data/m7-runtime/pose.task'), segmentation=True); detector.close()"

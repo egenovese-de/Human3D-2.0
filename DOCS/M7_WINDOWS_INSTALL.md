@@ -31,4 +31,4 @@ Choose a new sibling folder name if `Human3D-M7` already exists. For a revision-
 Physical workstation qualification requires the Project Lead to run setup, generate with one and several locally authorized real photos, cancel and retry, reopen the project, and import the posed export into Blender. Capture stage timings and any errors through Export Evidence.
 
 
-On the URP development branch, ordinary setup provisions the verified minimal MakeHuman prior (neutral mesh, rig and baseline morphs) and MediaPipe. The full historical native target archive remains opt-in with `-WithHistoricalAssets`. `-PoseOnly` explicitly requests a photo-only installation; URP can publish a partial result without the independent prior. Existing complete assets are reused by SHA-256 verification. Run setup again only if those assets are missing.
+On the URP development branch, ordinary setup provisions MediaPipe. The AGE structural atlas is bundled in the source; URP does not need the legacy anatomical template assets. Historical assets remain opt-in with `-WithHistoricalAssets`.

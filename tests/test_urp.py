@@ -369,22 +369,6 @@ class URPUnifiedGeometryTests(unittest.TestCase):
         np.testing.assert_array_equal(source[faces],f[face_source])
         self.assertFalse(set(faces[:4].ravel())&set(faces[4:].ravel()))
 
-    def test_independent_camera_mapping_uses_one_global_frame(self):
-        from human3d.alignment import Camera
-        from human3d.urp.anatomy import camera_matrix
-        from human3d.urp.registration import native_projection
-        camera=Camera(67,complex(150,20),complex(101,94),1)
-        crop=(-20,10,220,250)
-        rot,scale,shift=camera_matrix(camera,crop)
-        v=np.array([[.2,.3,.4],[-1,2,-.5],[1,-.1,2]])
-        p=v@rot.T*scale+shift
-        matrix=native_projection(crop)
-        projected=p@matrix[:,:3].T+matrix[:,3]
-        expected=np.array([[camera.project(x).real,camera.project(x).imag] for x in v])
-        np.testing.assert_allclose(projected,expected,atol=1e-12)
-        np.testing.assert_allclose(rot@rot.T,np.eye(3),atol=1e-12)
-        self.assertAlmostEqual(np.linalg.det(rot),1)
-
     def test_full_run_persists_checkpoint_and_usdz_without_decimation(self):
         from human3d.urp.experiments import load_run
         from human3d.urp.publication import export_urp
@@ -417,15 +401,6 @@ class URPUnifiedGeometryTests(unittest.TestCase):
 
 
 class URPPriorityRegressionTests(unittest.TestCase):
-    def test_pinned_rig_semantics(self):
-        from human3d.urp.anatomy import bone_region
-        for bone,region in (("metacarpal1.L","left forearm/hand"),
-                            ("lowerarm02.R","right forearm/hand"),
-                            ("breast.R","thorax"),("spine02","thorax"),
-                            ("clavicle.L","thorax"),("oris06.R","head/face"),
-                            ("temporalis01.L","head/face"),("toe4-2.R","right calf/foot")):
-            self.assertEqual(bone_region(bone),region)
-
     def test_surface_membership_does_not_prefer_large_torso(self):
         from human3d.urp.anatomy import REGIONS, AnatomicalRepresentation, correspondence
         # Three nearby but separated surfaces: two smaller limb regions and a
@@ -549,19 +524,8 @@ class URPPriorityRegressionTests(unittest.TestCase):
             info=final.metadata["diagnostics"]
             manifest=json.loads((base.directory/info["run_manifest"]).read_text())
             self.assertGreaterEqual(final.metadata["duration_seconds"],manifest["stages"][2]["seconds"])
-            self.assertEqual(manifest["algorithm_revision"],"URP-P0-P1-P2-v2")
+            self.assertEqual(manifest["algorithm_revision"],"URP-AGE-structural-local-v1")
             self.assertIn("final-fused-evidence.npz",manifest["run_artifacts"])
             self.assertGreaterEqual(manifest["reconstruction"]["outer_iterations"],1)
 
 
-    def test_expanded_prior_morph_range_is_opt_in(self):
-        from unittest.mock import patch
-        from human3d.fitting import _optimize
-        def deform(_body,controls):
-            return controls.get("bust",0.)
-        score=lambda v:{"target":1.-(v-.875)**2}
-        with patch("human3d.fitting.deform_vertices",side_effect=deform),patch("human3d.fitting.validate_rebind"):
-            legacy,_=_optimize({},score,{},("bust",),(.25,.25,.25,.125))
-            urp,_=_optimize({},score,{},("bust",),(.25,.25,.25,.125),control_limit=1.)
-        self.assertEqual(legacy["bust"],.5)
-        self.assertEqual(urp["bust"],.875)

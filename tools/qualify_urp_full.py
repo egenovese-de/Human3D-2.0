@@ -149,8 +149,7 @@ def actual(args):
     settings=HighPolySettings(grid=args.grid,repair=False,anatomy=False,refine=False)
     base=HighPolyService(project.store.directory,provider,"urp-full-qualification",
                          settings=settings,pose_model=args.assets/"pose.task")
-    service=URPService.from_highpoly(base,grid=args.grid,supporting=supporting,requested_device=args.device,
-                                     anatomy_assets=args.assets/"makehuman")
+    service=URPService.from_highpoly(base,grid=args.grid,supporting=supporting,requested_device=args.device)
     cancel=Event()
     tick=perf_counter()
     result=service.generate(target,cancel,progress)
@@ -174,15 +173,9 @@ def actual(args):
     reconstructed=ReconstructedGeometry(v+checkpoints["final_delta"],f,
         checkpoints["global_delta"],checkpoints["regional_delta"],checkpoints["final_delta"],
         manifest["reconstruction"])
-    prior=None
-    if "anatomical-prior.npz" in manifest["run_artifacts"]:
-        independent=load("anatomical-prior.npz")
-        if "segments" in independent:
-            prior=AnatomicalRepresentation(independent["vertices"],independent["faces"],
-                independent["membership"],tuple(zip(independent["segment_groups"],independent["segments"])),
-                manifest["anatomy"])
-    meshes,config=ablations(v,f,ev,ObjectiveSettings(),cancel,progress,full=reconstructed,
-                            target=observation,prior=prior)
+    # Replay the persisted initial evidence for component ablations. The
+    # full mesh is the actual production result, not a substitute solve.
+    meshes,config=ablations(v,f,ev,ObjectiveSettings(),cancel,progress,full=reconstructed)
     report["ablation"]=config
     for name,(points,triangles) in meshes.items():
         report["cases"][name]=metrics(points,triangles,cancel,target=observation)
