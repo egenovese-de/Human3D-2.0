@@ -12,6 +12,9 @@ from PIL import Image
 
 from human3d.session import Session
 from human3d.urp.pipeline import NATIVE_STAGE, URPService, resolve_device
+from human3d.urp.device import choose_device
+from human3d.urp.worker import capture_normals, initial_batch
+from human3d.xp.highpoly_settings import HighPolySettings
 from human3d.xp.backend import Cancelled
 from human3d.xp.highpoly import HighPolyService
 from human3d.xp.highpoly_mesh import export
@@ -33,7 +36,10 @@ class Provider:
         np.save(job / "native-faces.npy", np.array(
             [[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]], dtype=np.int32))
         Image.new("L", (64, 64), 255).save(job / "subject-mask.png")
-        return {"subject_isolation": {"crop_xyxy": [0, 0, 64, 64], "subject_xyxy": [0, 0, 64, 64]}}
+        np.save(job / "native-normal-front.npy", np.zeros((1, 3, 8, 8), dtype=np.float32))
+        return {"subject_isolation": {"crop_xyxy": [0, 0, 64, 64], "subject_xyxy": [0, 0, 64, 64]},
+                "native_normals": {"front": {"artifact": "native-normal-front.npy",
+                                             "shape": [1, 3, 8, 8]}}}
 
 
 class URPTests(unittest.TestCase):
@@ -65,6 +71,7 @@ class URPTests(unittest.TestCase):
         self.assertEqual(len(self.service.native.results()), 1)
         self.assertTrue(first.file("native-vertices.npy").is_file())
         self.assertTrue(first.file("subject-mask.png").is_file())
+        self.assertTrue(first.file("native-normal-front.npy").is_file())
         out = self.root / "native.obj"
         export(first, out)
         self.assertEqual(sum(l.startswith("f ") for l in out.read_text().splitlines()), 4)
@@ -140,3 +147,41 @@ class URPDesktopTests(unittest.TestCase):
             finally:
                 window.close()
                 app.processEvents()
+
+
+class URPDeviceTests(unittest.TestCase):
+    def test_device_policy(self):
+        for available in (False, True):
+            self.assertEqual(choose_device("CPU", available), "cpu")
+        self.assertEqual(choose_device("AUTO", False), "cpu")
+        self.assertEqual(choose_device("AUTO", True), "cuda:0")
+        self.assertEqual(choose_device("GPU", True), "cuda:0")
+        with self.assertRaises(RuntimeError):
+            choose_device("GPU", False)
+
+    def test_initial_batch_does_not_change_requested_grid(self):
+        settings = HighPolySettings(grid=1024)
+        self.assertEqual(initial_batch(settings, 3 * 2**30), 4096)
+        self.assertEqual(initial_batch(settings, 16 * 2**30, 2 * 2**30), 4096)
+        self.assertEqual(initial_batch(settings, 16 * 2**30, 8 * 2**30), 8192)
+        self.assertEqual(settings.grid, 1024)
+
+    def test_native_normals_are_persisted_without_new_inference(self):
+        from types import SimpleNamespace
+        class Tensor:
+            def __init__(self, value):
+                self.value = value
+            def detach(self):
+                return self
+            def cpu(self):
+                return self
+            def numpy(self):
+                return self.value
+        array = np.arange(48, dtype=np.float32).reshape(1, 3, 4, 4)
+        model = SimpleNamespace(net=SimpleNamespace(netG=SimpleNamespace(nmlF=Tensor(array), nmlB=None)))
+        with TemporaryDirectory() as work:
+            folder = Path(work)
+            records = capture_normals(model, folder)
+            self.assertEqual(set(records), {"front"})
+            np.testing.assert_array_equal(np.load(folder / records["front"]["artifact"]), array)
+            self.assertEqual(records["front"]["correlation_group"], "PIFuHD target inference")
