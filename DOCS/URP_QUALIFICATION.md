@@ -3,11 +3,13 @@
 ## Controlled checkpoint 311522c
 
 Required checks run 48346185981: Ubuntu foundation PASS (197 tests, 7 URP
-tests passed); Windows unittest step PASS; security scan PASS. The Windows
-foundation job was still running when inspected. These are controlled
+tests passed); Windows foundation PASS (197 tests, 7 URP tests passed);
+security scan and required summary PASS. These are controlled
 fixture tests and do not load PIFuHD model weights. The initial standalone
 workflow and a later optional actual-model job both failed before scheduling
 any jobs; the established Required checks workflow has been restored.
+The later runtime telemetry and parity harness commits are not covered by
+that completed run; run 48347078486 for ee29fbb is still in progress.
 
 ## Runtime checkpoint
 
