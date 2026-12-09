@@ -46,3 +46,9 @@
 | URP-MV-03 | Direct front-visible support rays in common objective and preserve target front | IMPLEMENTED |
 | URP-MV-04 | Per-photo source and registered geometry provenance and replay | IMPLEMENTED |
 | URP-MV-05 | Demonstrate rear-view contribution against identical native target | CONTROLLED SOLVER AND ORCHESTRATOR TESTS ADDED; CI/REAL PHOTOS PENDING |
+
+| URP-RS-01 | Restore original independent photographic and regional surface solver and configuration | IMPLEMENTED |
+| URP-RS-02 | Publish all source and registered surfaces before assembly | IMPLEMENTED |
+| URP-RS-03 | Integrate original explicit cut/replace with target priority and multi-view support | IMPLEMENTED |
+| URP-RS-04 | Preserve native fusion and mixed-geometry provenance; expose seams | IMPLEMENTED |
+| URP-RS-05 | Qualify original-chart parity, actual triangle insertion and real-photo quality | TESTS PENDING |

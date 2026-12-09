@@ -22,9 +22,12 @@ from .topology import complete
 from ..xp.highpoly_mesh import mapped_mesh
 from ..xp.highpoly import HighPolyService, RAW
 from ..xp.highpoly_settings import HighPolySettings
+from ..xp.postxp import PostXPSettings
+from .regional import build_charts,assemble
 
 NATIVE_STAGE = "URP Native Geometry"
 FINAL_STAGE = "URP Unified Geometry"
+NATIVE_FUSION_STAGE = "URP Native Fusion (before regional assembly)"
 PRIOR_STAGE = "URP Anatomical Scaffold"
 STAGES = (
     "Input and compute initialization", "Photographic evidence extraction",
@@ -115,6 +118,17 @@ class URPNativeStore(HighPolyService):
              "registration":details,"debug_artifact":True,"outcome":"partial"},
              [artifact],raw.id,raw.metadata["raw_cache_key"],started,cancel)
 
+    def publish_regional(self,photo,attempt,stage,mesh,details,parent,raw,started,cancel):
+        return super().publish(photo,attempt,"URP · "+stage,mesh,
+            {**details,"pipeline":"URP","processing_stage":stage,
+             "target_reference_result":raw.id},[],parent,raw.metadata["raw_cache_key"],started,cancel)
+
+    def publish_native_fusion(self,target,attempt,mesh,details,raw,started,cancel):
+        return super().publish(target,attempt,NATIVE_FUSION_STAGE,mesh,
+            {**details,"pipeline":"URP","processing_stage":NATIVE_FUSION_STAGE,
+             "reference_result":raw.id,"geometry_frame":"target camera","outcome":"partial"},
+             [],raw.id,raw.metadata["raw_cache_key"],started,cancel)
+
     def publish_final(self, target, attempt, mesh, details, files, raw, started, cancel, *, reuse=None):
         return super().publish(target, attempt, FINAL_STAGE, mesh,
             {**details, "pipeline": "URP", "processing_stage": FINAL_STAGE,
@@ -150,14 +164,16 @@ class URPService:
     supporting: tuple = ()
     requested_device: str = "AUTO"
     objective: ObjectiveSettings = ObjectiveSettings()
+    regional: PostXPSettings = PostXPSettings()
 
     @classmethod
     def from_highpoly(cls, base, *, grid=1024, supporting=(), requested_device="AUTO",
-                      objective=None):
+                      objective=None,regional=None):
         settings = HighPolySettings(grid=grid, repair=False, anatomy=False, refine=False)
         native = URPNativeStore(base.directory, base.provider, base.revision,
                                 settings=settings, pose_model=base.pose_model)
-        return cls(native, tuple(supporting), requested_device, objective or ObjectiveSettings())
+        return cls(native, tuple(supporting), requested_device, objective or ObjectiveSettings(),
+                   regional or PostXPSettings())
 
     def generate(self, target, cancel, progress, *, native_only=False):
         from dataclasses import asdict
@@ -165,10 +181,11 @@ class URPService:
         path = self.native.directory / "urp-runs" / run_id / "run.json"
         started = perf_counter()
         record = {
-            "schema_version": 1, "pipeline": "URP", "algorithm_revision":"URP-AGE-multiview-v1", "run_id": run_id,
+            "schema_version": 1, "pipeline": "URP", "algorithm_revision":"URP-regional-recovery-v1", "run_id": run_id,
             "application_revision": self.native.revision,
             "target": target.digest, "supporting": [p.digest for p in self.supporting],
             "requested_device": self.requested_device, "status": "running", "run_artifacts": {},
+            "regional_settings":asdict(self.regional),
             "stages": [{"id": i, "name": name, "status": "not_implemented"}
                        for i, name in enumerate(STAGES, 1)],
         }
@@ -415,6 +432,40 @@ class URPService:
 
                 current = 6
                 tick = begin(current)
+                # Restore the original independent photographic surfaces
+                # before changing the native geometry, including all sources.
+                charts=[]
+                record["regional_surfaces"]=[]
+                def publish_chart(photo,stage,mesh,details,parent):
+                    check_cancel(cancel)
+                    result=native.publish_regional(photo,run_id,stage,mesh,details,parent,raw,started,cancel)
+                    progress(result)
+                    return result
+                def collect_charts(photo,source_raw,sv,sf,index,support=None):
+                    try:
+                        found,rows=build_charts(native,source_raw,photo,sv,sf,store,
+                            record["evidence"]["views"][index],self.regional,cancel,progress,publish_chart,
+                            support=support,is_target=index==0)
+                        charts.extend(found)
+                        record["regional_surfaces"].extend(rows)
+                        for row in rows:
+                            if row["status"]!="available":
+                                warnings["chart_"+photo.digest[:8]+"_"+row["region"]]=row.get("reason","Chart unavailable")
+                    except (OSError,ValueError,RuntimeError,TypeError,KeyError,IndexError,ArithmeticError,MemoryError) as error:
+                        check_cancel(cancel)
+                        warnings["chart_"+photo.digest[:8]]=str(error)
+                        record["regional_surfaces"].append({"photo_digest":photo.digest,"status":"unavailable","reason":str(error)})
+                    save()
+                collect_charts(target,raw,vertices,faces,0)
+                seen={target.digest}
+                for index,photo in enumerate(self.supporting,1):
+                    if photo.digest in seen or photo.digest not in support_raw:
+                        continue
+                    seen.add(photo.digest)
+                    source_raw=support_raw[photo.digest]
+                    support=next((s for s in registered_support if s.digest==photo.digest),None)
+                    with mapped_mesh(source_raw) as (sv,sf):
+                        collect_charts(photo,source_raw,sv,sf,index,support)
                 fused = fuse(vertices, faces, target_evidence, prior, cancel,local=True,supporting=registered_support)
                 record["fusion"] = fused.metadata
                 artifact("fused-evidence.npz", fused.persist)
@@ -431,13 +482,43 @@ class URPService:
 
                 current = 8
                 tick = begin(current)
+                assembled=None
+                if charts:
+                    base_result=native.publish_native_fusion(target,run_id,(geometry.vertices,geometry.faces),
+                        {"reconstruction":geometry.diagnostics,"debug_artifact":True},raw,started,cancel)
+                    record["native_fusion_result"]=base_result.id
+                    save()
+                    progress(base_result)
+                    photo_by_digest={photo.digest:photo for photo in (target,*self.supporting)}
+                    from ..xp.postxp import compact
+                    def debug(chart,stage,v,f):
+                        if not len(f):
+                            return
+                        # Debug geometry is in the target frame. Preserve
+                        # original chart and source provenance independently.
+                        publish_chart(photo_by_digest[chart.details["photo_digest"]],stage,compact(v,f),
+                            {**chart.details,"geometry_frame":"target camera",
+                             "chart_artifact":chart.result},chart.result)
+                    try:
+                        assembled=assemble(geometry.vertices,geometry.faces,vertices,faces,target_evidence,
+                                           charts,cancel,progress,debug)
+                        record["regional_assembly"]=assembled.reports
+                        for row in assembled.reports:
+                            if row["status"]!="applied" or row.get("unmatched_boundary_edges",0):
+                                warnings["assembly_"+str(row["source_index"])]=row.get("reason",
+                                    f"{row.get('unmatched_boundary_edges',0)} unmatched boundary edges; independent surface retained.")
+                    except (OSError,ValueError,RuntimeError,TypeError,KeyError,IndexError,ArithmeticError,MemoryError) as error:
+                        check_cancel(cancel)
+                        warnings["regional_assembly"]=str(error)
+                mixed=assembled is not None and assembled.changed
+                input_vertices,input_faces=(assembled.vertices,assembled.faces) if mixed else (geometry.vertices,geometry.faces)
                 try:
                     final_vertices, final_faces, vertex_source, face_source, topology = complete(
-                        geometry.vertices, geometry.faces, cancel)
+                        input_vertices,input_faces,cancel)
                 except (OSError, ValueError, RuntimeError, MemoryError) as error:
                     check_cancel(cancel)
-                    final_vertices, final_faces = geometry.vertices, geometry.faces
-                    vertex_source, face_source = np.arange(len(vertices)), np.arange(len(faces))
+                    final_vertices, final_faces = input_vertices,input_faces
+                    vertex_source, face_source = np.arange(len(input_vertices)), np.arange(len(input_faces))
                     topology = {"status":"partial","reason":str(error),"retained":"finite reconstructed geometry"}
                     warnings["topology"] = str(error)
                 record["topology"] = topology
@@ -473,13 +554,30 @@ class URPService:
                 if prior is not None and prior.metadata.get("fallback"):
                     warnings["prior_fit"] = prior.metadata["fallback"]
                 warnings["qualification"] = "Experimental reconstruction; real-photo anatomical fidelity is not qualified."
-                provenance = artifact("native-vertex-provenance-urp.npz", lambda path: np.savez_compressed(path,
-                    local_mesh_native_vertex_ids=vertex_source, native_face_ids=face_source,
-                    anatomical_group=final_evidence.groups[vertex_source], observation_weight=final_evidence.photo_weight[vertex_source],
-                    application_weights=final_evidence.anatomy_weight[vertex_source],
-                    applied_displacement=geometry.final_delta[vertex_source],
-                    **({"support_weight":final_evidence.support_weight[vertex_source],
-                        "support_owner":final_evidence.support_owner[vertex_source]} if final_evidence.support_weight is not None else {})))
+                if mixed:
+                    provenance=artifact("postxp-face-provenance.npz",lambda path:np.savez_compressed(path,
+                        final_native_face=assembled.face_native[face_source],
+                        final_face_source=assembled.face_source[face_source],
+                        final_face_kind=assembled.face_kind[face_source],
+                        final_face_kind_labels=np.asarray(["native","clipped_native","independent","transition"]),
+                        native_vertex_origin=assembled.vertex_native[vertex_source],
+                        source_photos=np.asarray([c.details["photo_digest"] for c in charts]),
+                        source_regions=np.asarray([c.details["region"] for c in charts])))
+                else:
+                    provenance = artifact("native-vertex-provenance-urp.npz", lambda path: np.savez_compressed(path,
+                        local_mesh_native_vertex_ids=vertex_source, native_face_ids=face_source,
+                        anatomical_group=final_evidence.groups[vertex_source], observation_weight=final_evidence.photo_weight[vertex_source],
+                        application_weights=final_evidence.anatomy_weight[vertex_source],
+                        applied_displacement=geometry.final_delta[vertex_source],
+                        **({"support_weight":final_evidence.support_weight[vertex_source],
+                            "support_owner":final_evidence.support_owner[vertex_source]} if final_evidence.support_weight is not None else {})))
+                record["regional_geometry_used"]=bool(mixed)
+                record["regional_assembly_summary"]={"inserted_faces":int((assembled.face_kind[face_source]==2).sum()) if mixed else 0,
+                    "transition_faces":int((assembled.face_kind[face_source]==3).sum()) if mixed else 0,
+                    "native_faces":int((assembled.face_native[face_source]>=0).sum()) if mixed else len(final_faces),
+                    "scope":"final assembled triangles; native solver diagnostics describe pre-assembly checkpoint"}
+                if not mixed:
+                    warnings["regional_geometry"]="No independent photographic chart triangles were assembled; retained native fusion."
                 end(current, tick, topology["status"])
 
                 current = 9
@@ -498,7 +596,12 @@ class URPService:
                     "total_seconds_before_publication":perf_counter()-started,
                     "algorithm_revision":record["algorithm_revision"],
                     "prior_result":record.get("prior_result"),"atlas_results":record.get("atlas_results",{}),
-                    "support_surfaces":record.get("support_surfaces",[]),"support_effect":record.get("support_effect",{})}
+                    "support_surfaces":record.get("support_surfaces",[]),"support_effect":record.get("support_effect",{}),
+                    "native_fusion_result":record.get("native_fusion_result"),
+                    "regional_surfaces":record.get("regional_surfaces",[]),
+                    "regional_assembly":record.get("regional_assembly",[]),
+                    "regional_assembly_summary":record["regional_assembly_summary"],
+                    "native_connectivity_preserved":not mixed}
                 same = np.array_equal(vertices, final_vertices) and np.array_equal(faces, final_faces)
                 final = native.publish_final(target,run_id,(final_vertices,final_faces),details,
                                              [provenance],raw,started,cancel,reuse=raw if same else None)

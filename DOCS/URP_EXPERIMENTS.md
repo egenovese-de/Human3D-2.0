@@ -62,3 +62,7 @@ Use the same target photo, native grid and immutable PIFuHD checkpoint as the pr
 
 ### Direct multiview ablation
 The qualification harness now produces `without_support_full` and U04 with the same target, scaffold and solver settings. Compare them on the posterior and the target-observed front; the actual published U04 is not substituted with a synthetic solve. Manifest reports source-native/registered IDs, per-photo visible and posterior counts, strongest source attribution, changed vertex counts and fixed-initial-ray RMS before/after. The latter is agreement with the second model's photo-conditioned estimate, not proof of anatomical truth.
+
+
+## Regional recovery
+Compare independently generated source surfaces against the same source, settings and original postXP `solve_chart` baseline, not just silhouette or vertex count. U04/U05 remain the pre-assembly native controls; U06_regional_assembly is the actual final published mesh. Inspect each independent chart, anatomical excerpt, registered chart, cut/stitch checkpoint and final surface. Report inserted and transition triangle counts, unmatched boundary edges, native protection and geometry differences. Historical postXP results remain immutable in their existing store.

@@ -45,3 +45,7 @@ The second user real-photo result did not demonstrate a visual quality improveme
 
 ## Multiview recovery
 The user observed that the added rear photograph did not contribute to URP-AGE-structural-local-v1. That implementation performed target-only geometry reconstruction. URP-AGE-multiview-v1 reconstructs each included source and transfers front-visible independent source geometry in compatible pose domains. Tests include a proper 180 degree rear registration, visible rear-depth observations and no support attraction of target front. The previous foundation suite passed; the Windows real-model lab run stopped on a legacy desktop test timeout/file-lock error before actual model qualification. New revision qualification is pending; direct articulated transfer remains unqualified.
+
+
+## Regional recovery qualification
+The user reported that useful independent surfaces had disappeared from URP. No legacy geometric engine source was removed; the URP path omitted its chart generator. Restore actual postXP chart generation and explicit assembly, retain independent surfaces even if registration/cut fails, and distinguish solver qualification from assembled geometry. Last preceding multiview foundation revision bd1396d passed both platforms. Revision 03ce483 passed Ubuntu and Windows source tests; Windows clean-wheel legacy postXP desktop test failed on a publication file lock/timeout. Do not equate any previous numerical result with real-photo quality. The new mixed-geometry path requires its own controlled and empirical qualification.

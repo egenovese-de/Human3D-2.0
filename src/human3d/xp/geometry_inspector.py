@@ -351,7 +351,9 @@ def compare_native(before, after, faces, arrays, cancel):
 
 def is_native(result):
     info, d = result.metadata, result.metadata.get("diagnostics", {})
-    return info.get("stage") == "Raw HighPoly" or (d.get("pipeline") == "URP" and info.get("stage") in ("URP Native Geometry","URP Unified Geometry")) or (
+    return info.get("stage") == "Raw HighPoly" or (d.get("pipeline") == "URP" and
+        info.get("stage") in ("URP Native Geometry","URP Unified Geometry","URP Native Fusion (before regional assembly)")
+        and d.get("native_connectivity_preserved",True)) or (
         d.get("surface_application_method") in ("blender_shrinkwrap","anatomical_guidance") and d.get("processing_stage") in
         ("Final SuperMesh", "AGE volumetric field surface", "Native mesh before surface application", "Native mesh after surface application",
          "Native mesh after transition reconciliation", "Native surface after Shrinkwrap (before transitions)"))
@@ -553,6 +555,8 @@ def inspect_artifact(result, reference, results, cancel, progress=lambda _: None
                                  "volumetric_displacement","residual_displacement"):
                         if name in data and len(data[name]) == len(vertices):
                             arrays[name] = data[name]
+                    if "final_face_kind" in data and len(data["final_face_kind"]) == len(faces):
+                        arrays["geometry_provenance"] = data["final_face_kind"]
                     if "final_face_source" in data and len(data["final_face_source"]) == len(faces):
                         arrays["observation_owner"] = data["final_face_source"]
                     elif "vertex_source" in arrays:

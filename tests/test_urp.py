@@ -524,7 +524,7 @@ class URPPriorityRegressionTests(unittest.TestCase):
             info=final.metadata["diagnostics"]
             manifest=json.loads((base.directory/info["run_manifest"]).read_text())
             self.assertGreaterEqual(final.metadata["duration_seconds"],manifest["stages"][2]["seconds"])
-            self.assertEqual(manifest["algorithm_revision"],"URP-AGE-multiview-v1")
+            self.assertEqual(manifest["algorithm_revision"],"URP-regional-recovery-v1")
             self.assertIn("final-fused-evidence.npz",manifest["run_artifacts"])
             self.assertGreaterEqual(manifest["reconstruction"]["outer_iterations"],1)
 

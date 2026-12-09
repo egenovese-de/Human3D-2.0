@@ -774,7 +774,7 @@ class EmpiricalWindow(QMainWindow):
         unified = self.actions["Generate Unified 3D"]
         unified.setEnabled(ready and writable and self.urp_native_store is not None
                            and self.photos.currentItem() is not None)
-        unified.setToolTip("Experimental URP: native geometry, AGE anatomy and evidence-supported local surface correction.")
+        unified.setToolTip("Experimental URP: native geometry, AGE anatomy, independent postXP photographic surfaces and multi-view assembly.")
         self.urp_device.setEnabled(ready)
         self.urp_grid.setEnabled(ready)
         self.postxp_options.setEnabled(ready)
@@ -985,7 +985,8 @@ class EmpiricalWindow(QMainWindow):
                 service = URPService.from_highpoly(
                     self.highpoly_service, grid=self.urp_grid.currentData(),
                     requested_device=self.urp_device.currentData(),
-                    objective=ObjectiveSettings(**json.loads(self.settings.value("urp/objective", "{}"))))
+                    objective=ObjectiveSettings(**json.loads(self.settings.value("urp/objective", "{}"))),
+                    regional=self.postxp_configuration())
                 self.start_xp_worker(service)
             self.guard(start)
 

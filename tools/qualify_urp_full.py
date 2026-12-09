@@ -166,6 +166,9 @@ def actual(args):
     manifest,raw,v,f,ev,observation,load=load_run(project.store.directory,result.metadata["diagnostics"]["run_id"])
     export_urp(raw,out/"B00.obj")
     report["cases"]["B00"]=metrics(v,f,cancel,target=observation)
+    fv,ff=base.mesh(result)
+    report["cases"]["U06_regional_assembly"]=metrics(fv,ff,cancel,target=observation)
+    report["regional_assembly_summary"]=manifest.get("regional_assembly_summary",{})
     # Native geometry is unchanged between the stored stages. The following
     # uses the exact same persisted evidence and native arrays for ablation.
     from human3d.urp.geometry import ReconstructedGeometry
