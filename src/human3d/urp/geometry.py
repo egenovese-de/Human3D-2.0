@@ -68,10 +68,10 @@ class UnifiedEvidenceModel:
                 ('volume_weights',self.volume_weights),('normal_sides',self.normal_sides)) if value is not None})
 
 
-def fuse(vertices, faces, target, prior, cancel):
+def fuse(vertices, faces, target, prior, cancel, *, calibration=None):
     photo, photo_weight, summary = silhouette_constraints(vertices,target)
     _,_,visible,back = vertex_visibility(vertices,target)
-    normals, normal_weight, normal_sides, normal_calibration = calibrated_normals(vertices,faces,target,cancel)
+    normals, normal_weight, normal_sides, normal_calibration = calibrated_normals(vertices,faces,target,cancel,calibration=calibration)
     volume_n=volume_d=volume_w=None
     volume_summary={}
     if prior is not None:
@@ -327,6 +327,7 @@ def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,p
     current=anchor.copy()
     history=[]
     current_evidence=evidence
+    calibration=evidence.metadata.get("normal_calibration")
     height=max(float(np.ptp(anchor,axis=0).max()),1e-8)
     global_delta=regional_delta=None
     for i in range(settings.outer_iterations):
@@ -354,11 +355,11 @@ def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,p
             break
         if i+1<settings.outer_iterations:
             projection=target.reproject(current,faces,cancel)
-            current_evidence=fuse(current,faces,projection,prior,cancel)
+            current_evidence=fuse(current,faces,projection,prior,cancel,calibration=calibration)
     # Recompute evidence at the actual published geometry, so reported
     # final energies are not stale linearized-optimum measurements.
     projection=target.reproject(current,faces,cancel)
-    final_evidence=fuse(current,faces,projection,prior,cancel)
+    final_evidence=fuse(current,faces,projection,prior,cancel,calibration=calibration)
     final_objective=Objective(current,faces,final_evidence,settings,cancel,anchor=anchor)
     delta=current-anchor
     diagnostics=dict(step.diagnostics)
@@ -367,6 +368,17 @@ def reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,p
     diagnostics["outer_stop"]="update_tolerance" if history[-1]["rms_update"]<=height*settings.outer_tolerance_fraction else "iteration_budget"
     diagnostics["initial_energy"]=history[0]["energies_before"]
     diagnostics["final_relinearized_energy"]=final_objective.energy(np.zeros_like(current))
+    diagnostics["energy_per_vertex"]={"initial":{k:v/len(anchor) for k,v in diagnostics["initial_energy"].items()},
+        "final":{k:v/len(anchor) for k,v in diagnostics["final_relinearized_energy"].items()}}
+    diagnostics["energy_comparison_note"]="Relinearized weights and observations may differ between outer steps; not a fixed global cost."
+    diagnostics["initial_region_counts"]={name:int((evidence.groups==i).sum()) for i,name in enumerate(REGIONS)}
+    diagnostics["region_assignment_changes"]=int(np.count_nonzero(evidence.groups!=final_evidence.groups))
+    diagnostics["linear_iterations_total"]=sum(h["linear_iterations"] for h in history)
+    diagnostics["effective_weights"]={"anatomy_mean":float(final_evidence.anatomy_weight.mean()),
+        "photo_mean":float(final_evidence.photo_weight.mean()),"normal_mean":float(final_evidence.detail_weight.mean()),
+        "volume_mean":float(final_evidence.volume_weights.mean()) if final_evidence.volume_weights is not None else 0.}
+    diagnostics["surface_displacement_percentiles"]={str(k):float(x) for k,x in zip(
+        (50,90,95,99,100),np.percentile(np.linalg.norm(delta,axis=1),(50,90,95,99,100)))}
     diagnostics["seconds"]=perf_counter()-started
     diagnostics["interpretation"]="Recomputed correspondence and visibility; convergence is numerical, not measured anatomical accuracy."
     diagnostics["converged"]=all(h["linear_converged"] for h in history)

@@ -414,3 +414,141 @@ class URPUnifiedGeometryTests(unittest.TestCase):
             probe = "from pxr import Usd,UsdGeom; import sys; s=Usd.Stage.Open(sys.argv[1]); m=UsdGeom.Mesh(s.GetDefaultPrim()); print(len(m.GetPointsAttr().Get()),len(m.GetFaceVertexCountsAttr().Get()))"
             receipt=subprocess.check_output([sys.executable,"-c",probe,str(path)],text=True)
             self.assertEqual(receipt.strip(),f"{len(v)} {len(f)}")
+
+
+class URPPriorityRegressionTests(unittest.TestCase):
+    def test_pinned_rig_semantics(self):
+        from human3d.urp.anatomy import bone_region
+        for bone,region in (("metacarpal1.L","left forearm/hand"),
+                            ("lowerarm02.R","right forearm/hand"),
+                            ("breast.R","thorax"),("spine02","thorax"),
+                            ("clavicle.L","thorax"),("oris06.R","head/face"),
+                            ("temporalis01.L","head/face"),("toe4-2.R","right calf/foot")):
+            self.assertEqual(bone_region(bone),region)
+
+    def test_surface_membership_does_not_prefer_large_torso(self):
+        from human3d.urp.anatomy import REGIONS, AnatomicalRepresentation, correspondence
+        # Three nearby but separated surfaces: two smaller limb regions and a
+        # large torso. The semantic assignment must follow the actual skin.
+        torso=np.array([[-.24,-.3,0],[.24,-.3,0],[.24,.3,0],[-.24,.3,0]])
+        arm=np.array([[.32,-.1,0],[.38,-.1,0],[.38,.1,0],[.32,.1,0]])
+        hand=arm+[-.7,0,0]
+        v=np.vstack((torso,arm,hand))
+        f=np.vstack([np.array([[0,1,2],[0,2,3]])+k for k in (0,4,8)])
+        m=np.zeros((len(v),len(REGIONS)),np.float32)
+        groups=[REGIONS.index(k) for k in ("thorax","left forearm/hand","right forearm/hand")]
+        for i,k in enumerate(groups):
+            m[i*4:(i+1)*4,k]=1
+        prior=AnatomicalRepresentation(v,f,m,(),{})
+        _,_,confidence,weights,assigned=correspondence(v+[0,0,.005],f,prior,Event())
+        np.testing.assert_array_equal(assigned,np.repeat(groups,4))
+        np.testing.assert_allclose(weights.sum(1),1,atol=1e-6)
+        self.assertTrue((confidence>0).all())
+
+    def test_radial_constraints_are_independent_of_native_radius(self):
+        from human3d.urp.anatomy import REGIONS, AnatomicalRepresentation, volumetric_constraints
+        from human3d.urp.geometry import ObjectiveSettings, UnifiedEvidenceModel, solve
+        group=REGIONS.index("left thigh")
+        a=np.arange(32)*2*np.pi/32
+        ring=np.column_stack((.2*np.cos(a),np.zeros(len(a)),.2*np.sin(a)))
+        points=np.vstack([ring+[0,y,0] for y in np.linspace(-.4,.4,9)])
+        faces=[]
+        for k in range(8):
+            for i in range(32):
+                u=k*32+i;v=k*32+(i+1)%32
+                faces.extend(((u,v,v+32),(u,v+32,u+32)))
+        f=np.asarray(faces)
+        n=len(points)
+        m=np.zeros((n,len(REGIONS)),np.float32);m[:,group]=1
+        prior=AnatomicalRepresentation(points,f,m,((group,np.array([[0,-.4,0],[0,.4,0]])),),{})
+        raw=points*[.6,1,.6]
+        groups=np.full(n,group)
+        direction,offset,weight,summary=volumetric_constraints(raw,prior,groups,Event())
+        np.testing.assert_allclose(offset,.08,atol=1e-8)
+        self.assertGreater(summary["left thigh"]["supported_vertices"],0)
+        ev=UnifiedEvidenceModel(np.zeros((n,2)),np.zeros(n),raw,np.zeros_like(raw),
+            np.zeros(n),m,groups,np.zeros_like(raw),np.zeros(n),np.zeros(n,bool),{},
+            direction,offset,weight)
+        result=solve(raw,f,ev,ObjectiveSettings(native=.1,photo=0,anatomy=0,continuity=.1,detail=0,volume=1),Event())
+        self.assertGreater(np.mean(np.linalg.norm(result.vertices[:,[0,2]],axis=1)),.17)
+
+    def test_area_length_normalization_and_fixed_native_anchor(self):
+        from human3d.urp.anatomy import REGIONS
+        from human3d.urp.geometry import ObjectiveSettings, UnifiedEvidenceModel, Objective, solve
+        v=np.array([[0.,0.,0.],[1,0,0],[0,1,0],[1,1,0]])
+        f=np.array([[0,1,2],[1,3,2]])
+        n=len(v);m=np.zeros((n,len(REGIONS)),np.float32);m[:,-1]=1
+        current=v+[.1,0,0]
+        ev=UnifiedEvidenceModel(np.zeros((n,2)),np.zeros(n),current,np.zeros_like(v),
+            np.zeros(n),m,np.full(n,len(REGIONS)-1),np.zeros_like(v),np.zeros(n),np.zeros(n,bool),{})
+        settings=ObjectiveSettings()
+        op=Objective(current,f,ev,settings,Event(),anchor=v)
+        self.assertGreater(op.energy(np.zeros_like(v))["native"],0)
+        result=solve(current,f,ev,settings,Event(),anchor=v,hierarchy=False)
+        np.testing.assert_allclose(result.vertices,v,atol=1e-8)
+
+    def test_posterior_normal_calibration_and_reuse(self):
+        from human3d.urp.visibility import TargetEvidence,calibrated_normals
+        from human3d.xp.highpoly_photo import rasterize
+        size=96
+        a=np.linspace(-.7,.7,15)
+        x,y=np.meshgrid(a,a)
+        xy=np.column_stack((x.ravel(),y.ravel()))
+        front=np.column_stack((xy,.3+.15*xy[:,0]+.12*xy[:,1]))
+        back=np.column_stack((xy,-.3+.15*xy[:,0]+.12*xy[:,1]))
+        n=len(xy)
+        f=[]
+        for i in range(14):
+            for j in range(14):
+                k=i*15+j;f.extend(((k,k+1,k+15),(k+1,k+16,k+15)))
+        f=np.asarray(f)
+        points=np.vstack((front,back));faces=np.vstack((f,f[:,::-1]+n))
+        cancel=Event()
+        fd=rasterize(points,faces,size,cancel)
+        bd=-rasterize(points*[1,1,-1],faces,size,cancel)
+        mask=np.isfinite(fd)
+        forward=np.array([-.15,-.12,1.]);forward/=np.linalg.norm(forward)
+        rear=-forward
+        # Deliberately encode rear Z with opposite sign.
+        frontmap=np.broadcast_to(forward,(size,size,3)).copy()
+        backmap=np.broadcast_to(rear*[1,1,-1],(size,size,3)).copy()
+        ev=TargetEvidence(size,mask.astype(float),np.ones_like(mask),mask,fd,bd,frontmap,
+                          (0,0,size,size),128,backmap)
+        _,weight,sides,cal=calibrated_normals(points,faces,ev,cancel)
+        self.assertEqual(cal["back"]["status"],"compatible")
+        self.assertGreater((sides==2).sum(),32)
+        self.assertLessEqual(weight[sides==2].max(),.25)
+        _,_,second,again=calibrated_normals(points,faces,ev,cancel,calibration=cal)
+        np.testing.assert_array_equal(sides,second)
+        self.assertTrue(again["back"]["calibration_reused"])
+
+    def test_prior_publication_is_separately_selectable(self):
+        from human3d.urp.pipeline import PRIOR_STAGE
+        from human3d.urp.anatomy import REGIONS, AnatomicalRepresentation
+        from human3d.xp.postxp_artifacts import entries_for
+        from unittest.mock import patch
+        with TemporaryDirectory() as work:
+            root=Path(work);source=root/"source.png"
+            Image.new("RGB",(64,64)).save(source)
+            project=Session(root/"project",create=True)
+            project.ingest([str(source)])
+            target,=project.store.load().photos.photos
+            provider=Provider()
+            base=HighPolyService(project.store.directory,provider,"test")
+            v=np.array([[-.6,-.6,.1],[.6,-.6,.1],[0,.6,.1],[0,0,.4]])
+            f=np.array([[0,1,2],[0,3,1],[1,3,2],[2,3,0]])
+            m=np.zeros((4,len(REGIONS)),np.float32);m[:,0]=1
+            prior=AnatomicalRepresentation(v,f,m,(),{"articulated_cameras":{},"fallback":None})
+            service=URPService.from_highpoly(base,grid=128)
+            with patch("human3d.urp.pipeline.fit_prior",return_value=prior):
+                final=service.generate(target,Event(),lambda _:None)
+            results=service.native.results()
+            self.assertEqual(len(results),3)
+            stages={row["stage"] for row,_ in entries_for(base.directory,results,final)}
+            self.assertEqual(stages,{NATIVE_STAGE,PRIOR_STAGE,FINAL_STAGE})
+            info=final.metadata["diagnostics"]
+            manifest=json.loads((base.directory/info["run_manifest"]).read_text())
+            self.assertGreaterEqual(final.metadata["duration_seconds"],manifest["stages"][2]["seconds"])
+            self.assertEqual(manifest["algorithm_revision"],"URP-P0-P1-P2-v2")
+            self.assertIn("final-fused-evidence.npz",manifest["run_artifacts"])
+            self.assertGreaterEqual(manifest["reconstruction"]["outer_iterations"],1)

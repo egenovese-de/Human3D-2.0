@@ -8,7 +8,7 @@ from scipy.spatial import cKDTree
 
 from ..xp.backend import check_cancel
 from ..xp.highpoly_photo import rasterize
-from .geometry import ObjectiveSettings, solve
+from .geometry import ObjectiveSettings, solve, reconstruct_iterative
 from .topology import complete
 from .visibility import TargetEvidence
 
@@ -62,11 +62,16 @@ def metrics(vertices,faces,cancel,*,target=None,truth=None):
     return report
 
 
-def ablations(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,full=None):
+def ablations(vertices,faces,evidence,settings,cancel,progress=lambda _:None,*,full=None,target=None,prior=None):
     """Nested DOF checkpoints plus matched-full-DOF component ablations."""
     p=solve(vertices,faces,evidence,replace(settings,anatomy=0,detail=0,volume=0),cancel,progress)
     a=solve(vertices,faces,evidence,replace(settings,detail=0),cancel,progress)
-    r=full if full is not None else solve(vertices,faces,evidence,settings,cancel,progress)
+    if full is not None:
+        r=full
+    elif target is not None:
+        r,_=reconstruct_iterative(vertices,faces,target,prior,evidence,settings,cancel,progress)
+    else:
+        r=solve(vertices,faces,evidence,settings,cancel,progress)
     fv,ff,source,_,topology=complete(r.vertices,faces,cancel)
     meshes={"U00":(vertices,faces),"U01":(vertices+p.global_delta,faces),
             "U02":(vertices+a.global_delta,faces),"U03":(vertices+a.regional_delta,faces),

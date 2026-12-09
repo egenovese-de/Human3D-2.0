@@ -140,7 +140,8 @@ def silhouette_constraints(vertices, evidence):
     # Do not constrain cropped boundaries or match remote unrelated contours.
     # These are continuous weights, not a reconstruction acceptance gate.
     known_distance = sample(ndimage.distance_transform_edt(evidence.observed), xy)
-    weight[good] = np.exp(-.5 * (rim[good] / 2.)**2) * np.minimum(1., known_distance[good] / 3)
+    rim_band=max(1.,evidence.size*.003)
+    weight[good] = np.exp(-.5 * (rim[good] / rim_band)**2) * np.minimum(1., known_distance[good] / max(1.,evidence.size*.003))
     weight /= 1 + (distance / max(2., evidence.size * .04))**2
     delta[good] = (-distance[good, None] * gradient[good] / length[good, None]) * [2/evidence.size, -2/evidence.size]
     union = (predicted | mask) & evidence.observed
@@ -167,7 +168,7 @@ def normal_observations(vertices, evidence):
     return vectors, weight
 
 
-def calibrated_normals(vertices,faces,evidence,cancel):
+def calibrated_normals(vertices,faces,evidence,cancel,*,calibration=None):
     """Choose rear raster/channel convention by held-out orientation agreement.
 
     Source predicts a rear image aligned to the input; training-camera
@@ -194,14 +195,6 @@ def calibrated_normals(vertices,faces,evidence,cancel):
         if array is None:
             records[side]={"status":"unavailable"}
             continue
-        ids=np.flatnonzero(valid&visible&interior&(vn[:,2]*sign>.45))
-        if len(ids)<32:
-            records[side]={"status":"insufficient_facing_samples","count":len(ids)}
-            continue
-        # Deterministic disjoint fit/validation partitions. Cap calibration
-        # samples only, never the geometry or the constraint population.
-        ids=ids[::max(1,len(ids)//24000)]
-        train,test=ids[::2],ids[1::2]
         h,w=array.shape[:2]
         def prediction(indices,flip,axes):
             q=(xy[indices]+.5)*[w/evidence.size,h/evidence.size]-.5
@@ -210,28 +203,62 @@ def calibrated_normals(vertices,faces,evidence,cancel):
             m=np.column_stack([sample(array[:,:,i],q) for i in range(3)])*axes
             length=np.linalg.norm(m,axis=1)
             return m/np.maximum(length[:,None],1e-12),length>1e-5
-        choices=[]
-        for flip in (False,True):
-            for sx in (-1,1):
-                for sy in (-1,1):
-                    for sz in (-1,1):
-                        axes=(sx,sy,sz)
-                        m,good=prediction(train,flip,axes)
-                        score=float(np.sum(np.einsum("ij,ij->i",m,vn[train])*good)/len(train))
-                        choices.append((score,flip,axes))
-        choices.sort(reverse=True)
-        score,flip,axes=choices[0]
-        m,good=prediction(test,flip,axes)
-        held=float(np.sum(np.einsum("ij,ij->i",m,vn[test])*good)/len(test))
-        margin=score-choices[1][0]
-        record={"status":"compatible" if held>.35 and margin>.005 else "ambiguous",
-                "fit_cosine":score,"heldout_cosine":held,"margin":margin,"fit_samples":len(train),
-                "heldout_samples":len(test),"raster_horizontal_flip":bool(flip),"channel_signs":list(axes),
-                "candidates":[{"cosine":float(s),"flip":bool(f),"signs":list(a)} for s,f,a in choices],
-                "source":"native compatibility, not measured backside"}
-        records[side]=record
-        if record["status"]!="compatible":
-            continue
+        if calibration is not None:
+            # One immutable coordinate decision per run; changing the mesh
+            # must not silently change the camera convention.
+            record=dict(calibration.get(side,{"status":"unavailable"}))
+            record["calibration_reused"]=True
+            records[side]=record
+            if record["status"]!="compatible":
+                continue
+            flip,axes=record["raster_horizontal_flip"],record["channel_signs"]
+        else:
+            ids=np.flatnonzero(valid&visible&interior&(vn[:,2]*sign>.45))
+            if len(ids)<32:
+                records[side]={"status":"insufficient_facing_samples","count":len(ids)}
+                continue
+            # Deduplicate projected pixels, then split spatial tiles.
+            pixel=np.clip(np.rint(xy[ids]).astype(int),0,evidence.size-1)
+            _,first=np.unique(pixel[:,1]*evidence.size+pixel[:,0],return_index=True)
+            ids=ids[first]
+            ids=ids[::max(1,len(ids)//24000)]
+            tiles=np.floor(xy[ids]/max(1,evidence.size/16)).astype(int)
+            split=(tiles[:,0]+tiles[:,1])%2==0
+            train,test=ids[split],ids[~split]
+            if min(len(train),len(test))<16:
+                train,test=ids[::2],ids[1::2]
+            if min(len(train),len(test))<8:
+                records[side]={"status":"insufficient_distinct_pixels","count":len(ids)}
+                continue
+            choices=[]
+            for flip in (False,True):
+                for sx in (-1,1):
+                    for sy in (-1,1):
+                        for sz in (-1,1):
+                            axes=(sx,sy,sz)
+                            m,good=prediction(train,flip,axes)
+                            score=float(np.sum(np.einsum("ij,ij->i",m,vn[train])*good)/len(train))
+                            choices.append((score,flip,axes))
+            choices.sort(key=lambda c:(c[0],not c[1],sum(x==1 for x in c[2])),reverse=True)
+            score,flip,axes=choices[0]
+            m,good=prediction(test,flip,axes)
+            held=float(np.sum(np.einsum("ij,ij->i",m,vn[test])*good)/len(test))
+            # Equivalent hypotheses (e.g. constant normal field reflected
+            # horizontally) are not a material coordinate ambiguity.
+            distinct=[]
+            for other,of,oa in choices[1:]:
+                om,og=prediction(test,of,oa)
+                if float(np.mean(np.linalg.norm(m-om,axis=1)))>.08 or not np.array_equal(good,og):
+                    distinct.append(other)
+            margin=score-max(distinct) if distinct else 1.
+            record={"status":"compatible" if held>.35 and margin>.005 else "ambiguous",
+                    "fit_cosine":score,"heldout_cosine":held,"margin":margin,"fit_samples":len(train),
+                    "heldout_samples":len(test),"raster_horizontal_flip":bool(flip),"channel_signs":list(axes),
+                    "candidates":[{"cosine":float(s),"flip":bool(f),"signs":list(a)} for s,f,a in choices],
+                    "source":"native compatibility, not measured backside"}
+            records[side]=record
+            if record["status"]!="compatible":
+                continue
         select=np.flatnonzero(valid&visible&interior&(vn[:,2]*sign>.08))
         for start in range(0,len(select),65536):
             check_cancel(cancel)
@@ -240,7 +267,7 @@ def calibrated_normals(vertices,faces,evidence,cancel):
             # Do not impose opposite vectors or compare front/back across an
             # occlusion boundary. Back predictions remain low-confidence.
             dot=np.einsum("ij,ij->i",m,vn[sel])
-            confidence=prior_weight*np.clip((dot+.1)/1.1,0,1)*good
+            confidence=prior_weight*(.25+.75*np.clip(dot,0,1))*good*(m[:,2]*sign>0)
             take=confidence>weight[sel]
             chosen=sel[take]
             vectors[chosen]=m[take]

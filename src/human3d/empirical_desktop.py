@@ -236,10 +236,10 @@ class EmpiricalWindow(QMainWindow):
             action.triggered.connect(handler)
             self.actions[text] = action
         primary = toolbar.widgetForAction(self.actions["Generate Unified 3D"])
-        primary.setObjectName("generatePostXP")
+        primary.setObjectName("generateUnified")
         primary.setStyleSheet(
-            "QToolButton#generatePostXP:enabled {background:#1769ad;color:white;padding:6px 9px;border-radius:3px;}"
-            "QToolButton#generatePostXP:hover {background:#105685;}"
+            "QToolButton#generateUnified:enabled {background:#1769ad;color:white;padding:6px 9px;border-radius:3px;}"
+            "QToolButton#generateUnified:hover {background:#105685;}"
         )
 
         split = QSplitter()

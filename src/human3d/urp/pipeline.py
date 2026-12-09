@@ -380,6 +380,7 @@ class URPService:
                     "backend": backend, "run_id": run_id, "run_manifest": "urp-runs/"+run_id+"/run.json",
                     "warnings": warnings, "anatomy": record["anatomy"],
                     "fusion": record["fusion"], "reconstruction": record["reconstruction"],
+                    "final_fusion":final_evidence.metadata,
                     "topology": topology, "photo_metrics": record.get("photo_metrics",{}),
                     "regional_names": list(REGIONS), "run_artifacts": record["run_artifacts"],
                     "total_seconds_before_publication":perf_counter()-started,

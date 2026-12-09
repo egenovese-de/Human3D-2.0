@@ -114,7 +114,7 @@ def controlled(output,implicit_grid):
     cancel=Event()
     truth,raw,faces,prior,target=fixture()
     ev=fuse(raw,faces,target,prior,cancel)
-    meshes,configuration=ablations(raw,faces,ev,ObjectiveSettings(),cancel,progress)
+    meshes,configuration=ablations(raw,faces,ev,ObjectiveSettings(),cancel,progress,target=target,prior=prior)
     report={"scope":"analytic two-component controlled fixture; not human anatomy",
             "configuration":configuration,"cases":{},"fusion":ev.metadata}
     write_obj(output/"truth.obj",truth,faces)
@@ -169,7 +169,12 @@ def actual(args):
     report["cases"]["B00"]=metrics(v,f,cancel,target=observation)
     # Native geometry is unchanged between the stored stages. The following
     # uses the exact same persisted evidence and native arrays for ablation.
-    meshes,config=ablations(v,f,ev,ObjectiveSettings(),cancel,progress)
+    from human3d.urp.geometry import ReconstructedGeometry
+    checkpoints=load("geometry-checkpoints.npz")
+    reconstructed=ReconstructedGeometry(v+checkpoints["final_delta"],f,
+        checkpoints["global_delta"],checkpoints["regional_delta"],checkpoints["final_delta"],
+        manifest["reconstruction"])
+    meshes,config=ablations(v,f,ev,ObjectiveSettings(),cancel,progress,full=reconstructed)
     report["ablation"]=config
     for name,(points,triangles) in meshes.items():
         report["cases"][name]=metrics(points,triangles,cancel,target=observation)
