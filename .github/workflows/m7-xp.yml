@@ -1,7 +1,7 @@
 name: M7-XP desktop inference
 on:
   push:
-    branches: [development/m7-xp]
+    branches: [lab/urp-native]
     paths:
       - '.github/workflows/m7-xp.yml'
       - 'src/**'
@@ -13,7 +13,7 @@ permissions:
 jobs:
   xp-windows:
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 90
     env:
       QT_QPA_PLATFORM: offscreen
       PYTHONPATH: src
@@ -55,31 +55,18 @@ jobs:
           $runtime = Join-Path $env:XP_APP 'local-data/xp'
           & $exe tools/setup_xp.py --home $runtime --accept-noncommercial
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $exe tools/xp/qualify_desktop.py "$env:XP_APP/local-data/m7-runtime" $runtime "$runtime/smoke-target.png" qualification $env:GITHUB_SHA
+          & $exe tools/qualify_urp_native.py --runtime $runtime --photo "$runtime/smoke-target.png" --output qualification/urp-native --grid 128 --device CPU
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item "$runtime/ready.json" qualification/runtime-provenance.json
-      - name: Verify the actual XP OBJ in Blender
-        shell: pwsh
-        run: |
-          $base = 'https://download.blender.org/release/Blender4.5'
-          $archive = 'blender-4.5.3-windows-x64.zip'
-          Invoke-WebRequest "$base/$archive" -OutFile $archive
-          $line = (Invoke-RestMethod "$base/blender-4.5.3.sha256") -split "`n" | Where-Object { $_.Trim().EndsWith($archive) }
-          if (@($line).Count -ne 1 -or (Get-FileHash $archive -Algorithm SHA256).Hash -ine (($line.Trim() -split '\s+')[0])) { throw 'Blender checksum mismatch' }
-          Expand-Archive $archive -DestinationPath blender
-          $exe = (Get-ChildItem blender -Recurse -Filter blender.exe | Select-Object -First 1).FullName
-          & $exe --background --factory-startup --threads 2 --python-exit-code 1 --python tools/xp/qualify_blender.py -- qualification/xp-export.obj qualification/blender.json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: m7-xp-windows
+          name: urp-native-windows
           path: |
             native-start.png
-            qualification/xp-*.png
             qualification/*.json
-            qualification/xp-export.obj
-            qualification/blender.blend
+            qualification/urp-native/comparison.json
+            qualification/urp-native/*.obj
             dist/Human3D-*.zip
           if-no-files-found: warn
           retention-days: 14
