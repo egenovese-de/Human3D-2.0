@@ -113,13 +113,6 @@ class EvidenceStore:
         with Image.open(BytesIO(mask)) as image:
             probability = np.asarray(image.convert("L"), dtype=np.float32) / 255
         foreground = probability >= threshold
-        # Boundary is inside the binary foreground; mark frame contact separately.
-        contour = foreground & ~ndimage.binary_erosion(foreground, border_value=0)
-        horizontal = (np.maximum.accumulate(foreground, axis=1)
-                      & np.maximum.accumulate(foreground[:, ::-1], axis=1)[:, ::-1])
-        vertical = (np.maximum.accumulate(foreground, axis=0)
-                    & np.maximum.accumulate(foreground[::-1, :], axis=0)[::-1, :])
-        gap = (horizontal | vertical) & ~foreground
         key = identity("mask-geometry", sha256(mask).hexdigest(), float(threshold),
                        sha(Path(__file__)))
         folder = self.directory / "mask-geometry"
@@ -132,11 +125,19 @@ class EvidenceStore:
             if sha(path, cancel) != entry["sha256"]:
                 raise ValueError("Mask geometry integrity mismatch.")
             with np.load(path, allow_pickle=False) as data:
-                if any(data[n].shape != foreground.shape or data[n].dtype != np.bool_
-                       for n in ("contour", "negative_space")):
+                contour, gap = data["contour"], data["negative_space"]
+                if any(a.shape != foreground.shape or a.dtype != np.bool_ for a in (contour, gap)):
                     raise ValueError("Mask geometry shape mismatch.")
         except (OSError, ValueError, KeyError, TypeError):
             cache = "miss"
+            # Boundary lies inside foreground; bracketed background is
+            # projected negative space, never a depth or anatomy estimate.
+            contour = foreground & ~ndimage.binary_erosion(foreground, border_value=0)
+            horizontal = (np.maximum.accumulate(foreground, axis=1)
+                          & np.maximum.accumulate(foreground[:, ::-1], axis=1)[:, ::-1])
+            vertical = (np.maximum.accumulate(foreground, axis=0)
+                        & np.maximum.accumulate(foreground[::-1, :], axis=0)[::-1, :])
+            gap = (horizontal | vertical) & ~foreground
             temp = None
             try:
                 with NamedTemporaryFile(dir=folder, delete=False) as stream:
@@ -168,6 +169,9 @@ class EvidenceStore:
             return {"status": "unassociated", "reason": "Exactly one pose candidate required for provisional support association"}
         if not detection.masks or detection.masks[0] is None:
             return {"status": "unavailable", "reason": "Pose model returned no usable segmentation"}
+        with Image.open(BytesIO(detection.masks[0])) as image:
+            if image.size != detection.image_size:
+                raise ValueError("Supporting mask does not match the oriented source frame.")
         return self.mask_geometry(detection.masks[0], .5, {
             "source": "MediaPipe pose segmentation", "association": "single candidate; cross-view identity unverified",
             "model_sha256": detection.model_digest, "observation": view["pose"]["observation"],
@@ -180,6 +184,10 @@ class EvidenceStore:
         if "subject-mask.png" not in info["artifacts"]:
             return {"status": "unavailable", "reason": "Native inference returned no subject mask"}
         mask = verified(result, "subject-mask.png").read_bytes()
+        oriented = info["diagnostics"].get("preprocessing", {}).get("oriented_wh")
+        with Image.open(BytesIO(mask)) as image:
+            if oriented is not None and list(image.size) != oriented:
+                raise ValueError("Native mask does not match the oriented source frame.")
         return self.mask_geometry(mask, isolation.get("mask_threshold", .5), {
             "source": "native inference subject mask", "native_result": result.id,
             "artifact": "subject-mask.png", "artifact_sha256": info["artifacts"]["subject-mask.png"]["sha256"],
